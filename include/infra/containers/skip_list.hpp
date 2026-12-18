@@ -8,6 +8,7 @@
 #include <memory_resource>
 #include <optional>
 #include <shared_mutex>
+#include <stdexcept>
 #include <utility>
 #include <vector>
 
@@ -39,7 +40,7 @@ public:
     explicit SkipList(std::pmr::memory_resource* resource =
                           std::pmr::get_default_resource(),
                       Compare compare = Compare{})
-        : allocator_(resource), compare_(std::move(compare)) {}
+        : allocator_(CheckedResource(resource)), compare_(std::move(compare)) {}
 
     // Destruction requires exclusive ownership of the object; no lock is needed.
     ~SkipList() { DestroyChain(head_[0]); }
@@ -145,6 +146,13 @@ public:
     }
 
 private:
+    static std::pmr::memory_resource* CheckedResource(
+        std::pmr::memory_resource* resource) {
+        if (resource == nullptr)
+            throw std::invalid_argument("SkipList memory_resource must not be null");
+        return resource;
+    }
+
     [[nodiscard]] bool Equivalent(const Key& lhs, const Key& rhs) const {
         return !compare_(lhs, rhs) && !compare_(rhs, lhs);
     }
