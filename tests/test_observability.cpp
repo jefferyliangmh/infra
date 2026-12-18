@@ -107,10 +107,12 @@ void TestFileLogSink() {
     auto opened = FileLogSink::Open(temporary.Path());
     INFRA_CHECK(opened.has_value());
 
-    Logger logger({*opened}, LogLevel::info);
-    INFRA_CHECK(logger.Log(LogLevel::info, "hello"));
-    INFRA_CHECK(logger.Log(LogLevel::warning, "careful"));
-    INFRA_CHECK(logger.Flush());
+    {
+        Logger logger({*opened}, LogLevel::info);
+        INFRA_CHECK(logger.Log(LogLevel::info, "hello"));
+        INFRA_CHECK(logger.Log(LogLevel::warning, "careful"));
+        INFRA_CHECK(logger.Flush());
+    } // Release Logger's shared sink owner before reading/removing the file.
 
     opened->reset();
     std::ifstream input(temporary.Path(), std::ios::binary);
