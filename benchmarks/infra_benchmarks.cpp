@@ -26,7 +26,7 @@ namespace {
 
 using Clock = std::chrono::steady_clock;
 constexpr std::size_t kItems = 4096;
-constexpr std::size_t kRounds = 9;
+constexpr std::size_t kRounds = 21;
 constexpr std::size_t kSerialIterations = 30000;
 constexpr std::size_t kParallelIterationsPerThread = 20000;
 
@@ -51,7 +51,7 @@ std::vector<std::string> MakeKeys() {
 double Percentile(std::vector<double> samples, double percentile) {
     std::sort(samples.begin(), samples.end());
     const auto index = static_cast<std::size_t>(
-        percentile * static_cast<double>(samples.size() - 1));
+        percentile * static_cast<double>(samples.size()));
     return samples[index];
 }
 
