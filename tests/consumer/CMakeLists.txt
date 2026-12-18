@@ -8,29 +8,37 @@ target_compile_features(infra_consumer PRIVATE cxx_std_23)
 set_target_properties(infra_consumer PROPERTIES
     CXX_STANDARD 23 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
 
-# Each exported component is consumed in isolation. This verifies that its
-# imported target carries the include paths and transitive dependencies needed
-# by a downstream project, rather than relying on infra::infra or sibling
-# component targets to supply them accidentally.
-set(_infra_exported_components
-    core
-    memory
-    concurrency
-    io
-    observability
-    execution
-    codec
-    hash
-    filter
-    cache
-    containers
-    compression
-    encoding
+# Compile one representative public header through each installed component
+# target in isolation. This checks the target's exported include paths and
+# transitive usage requirements without relying on infra::infra.
+set(_infra_component_headers
+    "core|infra/core/error.hpp"
+    "memory|infra/memory/arena.hpp"
+    "concurrency|infra/concurrency/thread_pool.hpp"
+    "io|infra/io/native_file_system.hpp"
+    "observability|infra/observability/logger.hpp"
+    "execution|infra/execution/rate_limiter.hpp"
+    "codec|infra/codec/crc32c.hpp"
+    "hash|infra/hash/xxh64.hpp"
+    "filter|infra/filter/bloom_filter.hpp"
+    "cache|infra/cache/sharded_lru_cache.hpp"
+    "containers|infra/containers/skip_list.hpp"
+    "compression|infra/compression/registry.hpp"
+    "encoding|infra/encoding/byte_codec.hpp"
 )
 
-foreach(_component IN LISTS _infra_exported_components)
+set(_infra_exported_components)
+foreach(_entry IN LISTS _infra_component_headers)
+    string(REPLACE "|" ";" _parts "${_entry}")
+    list(GET _parts 0 _component)
+    list(GET _parts 1 _header)
+    list(APPEND _infra_exported_components "${_component}")
+
+    set(_source "${CMAKE_CURRENT_BINARY_DIR}/component_${_component}.cpp")
+    file(WRITE "${_source}" "#include <${_header}>\nint main() { return 0; }\n")
+
     set(_target "infra_consumer_${_component}")
-    add_executable(${_target} component_targets.cpp)
+    add_executable(${_target} "${_source}")
     target_link_libraries(${_target} PRIVATE infra::${_component})
     target_compile_features(${_target} PRIVATE cxx_std_23)
     set_target_properties(${_target} PROPERTIES
