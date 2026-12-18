@@ -21,6 +21,7 @@
 #include <infra/observability/logger.hpp>
 #include <infra/observability/metrics.hpp>
 #include <infra/observability/trace_context.hpp>
+#include <infra/observability/tracing.hpp>
 
 #include <array>
 #include <chrono>
@@ -93,10 +94,17 @@ static_assert(std::is_abstract_v<infra::observability::ILogSink>);
 static_assert(std::has_virtual_destructor_v<infra::observability::ILogSink>);
 static_assert(!std::copy_constructible<infra::observability::Logger>);
 
-// Trace propagation is a fixed-size, value-semantic API with no hidden generator.
 static_assert(std::is_trivially_copyable_v<infra::observability::TraceId>);
 static_assert(std::is_trivially_copyable_v<infra::observability::SpanId>);
 static_assert(std::is_trivially_copyable_v<infra::observability::TraceContext>);
 static_assert(std::same_as<infra::observability::TraceParent, std::array<char, 55>>);
 static_assert(noexcept(std::declval<const infra::observability::TraceContext&>().IsValid()));
 static_assert(noexcept(std::declval<const infra::observability::TraceContext&>().IsSampled()));
+static_assert(std::is_abstract_v<infra::observability::ITraceSink>);
+static_assert(std::has_virtual_destructor_v<infra::observability::ITraceSink>);
+static_assert(!std::copy_constructible<infra::observability::ScopedSpan>);
+static_assert(std::move_constructible<infra::observability::ScopedSpan>);
+static_assert(std::same_as<
+    decltype(std::declval<const infra::observability::Tracer&>().StartSpan(
+        std::declval<std::string_view>(), std::declval<infra::observability::TraceContext>())),
+    infra::Result<infra::observability::ScopedSpan>>);

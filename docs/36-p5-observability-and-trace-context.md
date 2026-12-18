@@ -6,19 +6,32 @@ The observability module exposes three deliberately separate concerns:
 
 - Metrics are in-process numeric instruments. Counter and Gauge use relaxed atomics; Histogram uses fixed buckets and performs no allocation in Observe after construction.
 - Logging dispatches borrowed text views to sinks. Logger owns an immutable sink list, while each sink owns its destination-specific synchronization and error behavior.
-- TraceContext carries distributed trace identity across process boundaries. It does not create IDs, own spans, export telemetry, or impose a runtime/SDK dependency.
+- Tracing carries distributed context and records scoped spans through an immutable sink list. It does not impose an ID generator, exporter, telemetry SDK, or transport.
 
-Adapters for OpenTelemetry, Prometheus, structured logging, network exporters, sampling policy, and background delivery belong in separately maintained integration packages. They must not be required to use infra's core library.
+Adapters for OpenTelemetry, Prometheus, structured logging, network exporters, sampling policy, and background delivery belong in separately maintained integration packages. They are not required to use infra's core library.
 
 ## W3C traceparent subset
 
-The new TraceContext value types represent 128-bit trace IDs, 64-bit span IDs, and the 8-bit trace flags field. ParseTraceParent and FormatTraceParent implement version 00 traceparent values. Parsing accepts upper- or lowercase hexadecimal; formatting emits lowercase hexadecimal.
+TraceId and SpanId are fixed-size value types. TraceContext carries a 128-bit trace ID, 64-bit current span ID, and the 8-bit trace flags field. ParseTraceParent and FormatTraceParent implement version 00 traceparent values. Parsing accepts upper- or lowercase hexadecimal; formatting emits lowercase hexadecimal.
 
 Both identifiers must be non-zero. Unknown flag bits are preserved for forward compatibility; IsSampled tests only bit zero. Unsupported versions, malformed delimiters, invalid hex, zero IDs, and incorrect lengths return invalid_argument.
 
-ID generation is intentionally caller-owned. This avoids silently choosing a random-number source, entropy policy, or process-global state in a low-level library. The parser/formatter use fixed-size storage and do not allocate on successful paths.
+ID generation is caller-owned. The caller supplies the new span ID and optional parent span ID, so the low-level library does not choose an RNG, entropy source, or global ID state.
 
-## Concurrency and cost contracts
+## Span lifecycle
+
+Tracer owns an immutable list of shared ITraceSink instances. StartSpan validates the name and context and creates a move-only ScopedSpan. ScopedSpan measures steady-clock elapsed nanoseconds and synchronously fans out a SpanRecord on explicit End() or destruction.
+
+- End() is idempotent and returns the first sink error after attempting every sink.
+- Sink exceptions are contained and converted to internal_error; later sinks still receive the span.
+- The destructor ends an unfinished span and suppresses sink errors because destructors cannot report them.
+- Each sink may be called concurrently and must synchronize its own state.
+- SpanRecord::name is borrowed only during OnSpanEnd; sinks must copy it if they need to retain it.
+- A ScopedSpan is a single-owner object; do not call End concurrently on the same instance.
+
+The caller is responsible for unique span IDs and correct parent/child relationships. A span's duration is an observational steady-clock duration, not a wall-clock timestamp.
+
+## Metrics and logging cost/concurrency
 
 Counter, Gauge, and Histogram observation remain relaxed atomic operations. Histogram Reset and Counter Reset require a quiescent boundary. Snapshot is observational, not a transactional multi-field snapshot.
 
@@ -26,4 +39,4 @@ Logger filtering happens before sink dispatch. Logger itself holds no global loc
 
 ## Deliberate non-goals
 
-This layer does not implement span lifecycle management, baggage/tracestate, metric labels/registry, dynamic histogram buckets, async logging, log rotation, sampling, exporters, or telemetry transport. Those concerns require separate ownership, buffering, backpressure, shutdown, and dependency decisions.
+Baggage/tracestate, metric labels/registry, dynamic histogram buckets, async logging, log rotation, sampling, exporters, and telemetry transport remain adapter-layer concerns. They require separate ownership, buffering, backpressure, shutdown, and dependency decisions.
