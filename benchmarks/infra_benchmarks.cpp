@@ -186,6 +186,8 @@ int main() {
     std::cout << "# compiler=" << compiler
               << ",cxx=23,hardware_threads=" << std::thread::hardware_concurrency()
               << ",clock=steady_clock\n";
+    // Parallel timings include both start and completion barrier overhead.
+    std::cout << "# parallel_timing_includes_start_and_completion_barriers=true\n";
     std::cout << "benchmark,threads,items,rounds,iterations,median_ns_op,"
                  "p95_ns_op,median_ops_second\n";
 
