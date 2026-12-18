@@ -73,7 +73,10 @@ int main() {
         prefix_builder.Add(Bytes(key), Bytes(value));
         bloom_builder.Add(Bytes(key));
         skip_list.Insert(key, i);
-        cache.Insert(key, std::make_shared<const std::uint64_t>(i), sizeof(i));
+        if (!cache.Insert(key, std::make_shared<const std::uint64_t>(i), sizeof(i))) {
+            std::cerr << "cache setup failed\\n";
+            return 2;
+        }
     }
     const auto prefix_bytes = prefix_builder.Finish();
     const infra::encoding::PrefixBlockReader prefix_reader(prefix_bytes);
