@@ -16,6 +16,13 @@ enum class Errc {
     cancelled,
     would_deadlock,
     construction_failed,
+    not_found,
+    already_exists,
+    permission_denied,
+    busy,
+    not_supported,
+    out_of_range,
+    io_error,
     internal_error
 };
 
