@@ -21,6 +21,16 @@ if((INFRA_ENABLE_ASAN_UBSAN OR INFRA_ENABLE_TSAN)
     message(FATAL_ERROR "Sanitizer configurations currently support GCC and Clang")
 endif()
 
+# Instrument library implementation objects as well as test/consumer translation units.
+# Applying flags at directory scope ensures static-library code is covered by sanitizers.
+if(INFRA_ENABLE_ASAN_UBSAN)
+    add_compile_options(-fsanitize=address,undefined -fno-omit-frame-pointer)
+    add_link_options(-fsanitize=address,undefined)
+elseif(INFRA_ENABLE_TSAN)
+    add_compile_options(-fsanitize=thread -fno-omit-frame-pointer)
+    add_link_options(-fsanitize=thread)
+endif()
+
 # Dependency direction: core <- memory / concurrency / io.
 add_library(infra_core INTERFACE)
 add_library(infra::core ALIAS infra_core)
@@ -163,14 +173,6 @@ if(INFRA_BUILD_TESTS)
         set_target_properties(${target} PROPERTIES
             CXX_STANDARD 23 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
 
-        if(INFRA_ENABLE_ASAN_UBSAN)
-            target_compile_options(${target} PRIVATE -fsanitize=address,undefined -fno-omit-frame-pointer)
-            target_link_options(${target} PRIVATE -fsanitize=address,undefined)
-        elseif(INFRA_ENABLE_TSAN)
-            target_compile_options(${target} PRIVATE -fsanitize=thread -fno-omit-frame-pointer)
-            target_link_options(${target} PRIVATE -fsanitize=thread)
-        endif()
-
         add_test(NAME ${target} COMMAND ${target})
     endfunction()
 
@@ -235,7 +237,7 @@ if(INFRA_BUILD_FUZZERS)
     endif()
 
     function(infra_add_fuzzer target source)
-        add_executable(${target} ${source})
+        add_executable(${target} ${source} ${ARGN})
         target_link_libraries(${target} PRIVATE infra::infra)
         target_compile_features(${target} PRIVATE cxx_std_23)
         target_compile_options(${target} PRIVATE
@@ -248,7 +250,11 @@ if(INFRA_BUILD_FUZZERS)
 
     infra_add_fuzzer(infra_fuzz_byte_codec fuzz/fuzz_byte_codec.cpp)
     infra_add_fuzzer(infra_fuzz_prefix_block fuzz/fuzz_prefix_block.cpp)
-    infra_add_fuzzer(infra_fuzz_compression_registry fuzz/fuzz_compression_registry.cpp)
+    # Compile the registry implementation as part of this instrumented target.
+    # Linking the normal STATIC archive alone would leave registry.cpp uninstrumented.
+    infra_add_fuzzer(infra_fuzz_compression_registry
+        fuzz/fuzz_compression_registry.cpp
+        src/compression/registry.cpp)
 endif()
 
 option(INFRA_BUILD_SOAK_TESTS "Build bounded concurrency soak tests" OFF)
@@ -258,14 +264,4 @@ if(INFRA_BUILD_SOAK_TESTS)
     target_compile_features(infra_soak_tests PRIVATE cxx_std_23)
     set_target_properties(infra_soak_tests PROPERTIES
         CXX_STANDARD 23 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
-
-    if(INFRA_ENABLE_ASAN_UBSAN)
-        target_compile_options(infra_soak_tests PRIVATE
-            -fsanitize=address,undefined -fno-omit-frame-pointer)
-        target_link_options(infra_soak_tests PRIVATE -fsanitize=address,undefined)
-    elseif(INFRA_ENABLE_TSAN)
-        target_compile_options(infra_soak_tests PRIVATE
-            -fsanitize=thread -fno-omit-frame-pointer)
-        target_link_options(infra_soak_tests PRIVATE -fsanitize=thread)
-    endif()
 endif()

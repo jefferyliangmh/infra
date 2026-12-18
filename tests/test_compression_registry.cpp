@@ -66,6 +66,7 @@ int main() {
     const Bytes repeated(1000, std::byte{0x2a});
     auto compressed = registry.Compress("pair", repeated);
     CHECK(compressed && compressed->compressed());
+    CHECK(compressed->codec_id == "pair");
     CHECK(compressed->bytes.size() < repeated.size());
     auto restored = registry.Decompress(compressed->codec_id, compressed->bytes,
                                         repeated.size(), repeated.size());

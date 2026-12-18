@@ -23,3 +23,24 @@ jobs:
         run: cmake --build build-bench --target infra_benchmarks --parallel 2
       - name: Run microbenchmarks
         run: ./build-bench/infra_benchmarks
+      - name: Smoke test configurable benchmark options and statistics
+        run: |
+          ./build-bench/infra_benchmarks --rounds 2 --serial-iterations 5 --parallel-iterations 5 --raw-samples build-bench/raw-samples.csv > build-bench/configurable-run.csv
+          python3 - <<'PY'
+          import csv
+
+          with open("build-bench/configurable-run.csv", newline="") as stream:
+              summary = next(csv.DictReader(stream.readlines()[2:]))
+          with open("build-bench/raw-samples.csv", newline="") as stream:
+              raw = list(csv.DictReader(stream))
+          samples = [
+              float(row["ns_op"])
+              for row in raw
+              if row["benchmark"] == summary["benchmark"] and row["threads"] == "1"
+          ]
+          assert len(samples) == 2, samples
+          expected_median = sum(samples) / 2
+          expected_p95 = max(samples)
+          assert abs(float(summary["median_ns_op"]) - expected_median) <= 0.011
+          assert abs(float(summary["p95_ns_op"]) - expected_p95) <= 0.011
+          PY

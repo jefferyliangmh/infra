@@ -8,6 +8,7 @@
 #include <memory_resource>
 #include <optional>
 #include <shared_mutex>
+#include <stdexcept>
 #include <utility>
 #include <vector>
 
@@ -39,10 +40,10 @@ public:
     explicit SkipList(std::pmr::memory_resource* resource =
                           std::pmr::get_default_resource(),
                       Compare compare = Compare{})
-        : allocator_(resource), compare_(std::move(compare)) {}
+        : allocator_(CheckedResource(resource)), compare_(std::move(compare)) {}
 
     // Destruction requires exclusive ownership of the object; no lock is needed.
-    ~SkipList() { ClearUnlocked(); }
+    ~SkipList() { DestroyChain(head_[0]); }
 
     SkipList(const SkipList&) = delete;
     SkipList& operator=(const SkipList&) = delete;
@@ -95,25 +96,36 @@ public:
     }
 
     bool Erase(const Key& key) {
-        std::unique_lock lock(mutex_);
-        std::array<Node*, MaxHeight> predecessors{};
-        FindPredecessors(key, predecessors);
-        Node* target = predecessors[0] ? predecessors[0]->next[0] : head_[0];
-        if (!target || !Equivalent(target->key, key)) return false;
+        Node* retired = nullptr;
+        {
+            std::unique_lock lock(mutex_);
+            std::array<Node*, MaxHeight> predecessors{};
+            FindPredecessors(key, predecessors);
+            Node* target = predecessors[0] ? predecessors[0]->next[0] : head_[0];
+            if (!target || !Equivalent(target->key, key)) return false;
 
-        for (std::size_t level = 0; level < target->height; ++level) {
-            Node*& link = predecessors[level] ? predecessors[level]->next[level]
-                                               : head_[level];
-            link = target->next[level];
+            for (std::size_t level = 0; level < target->height; ++level) {
+                Node*& link = predecessors[level] ? predecessors[level]->next[level]
+                                                   : head_[level];
+                link = target->next[level];
+            }
+            --size_;
+            retired = target;
         }
-        DestroyNode(target);
-        --size_;
+        // User Key/Value destructors run only after the list lock is released.
+        DestroyNode(retired);
         return true;
     }
 
     void Clear() {
-        std::unique_lock lock(mutex_);
-        ClearUnlocked();
+        Node* retired = nullptr;
+        {
+            std::unique_lock lock(mutex_);
+            retired = head_[0];
+            head_.fill(nullptr);
+            size_ = 0;
+        }
+        DestroyChain(retired);
     }
 
     [[nodiscard]] std::size_t Size() const {
@@ -134,6 +146,13 @@ public:
     }
 
 private:
+    static std::pmr::memory_resource* CheckedResource(
+        std::pmr::memory_resource* resource) {
+        if (resource == nullptr)
+            throw std::invalid_argument("SkipList memory_resource must not be null");
+        return resource;
+    }
+
     [[nodiscard]] bool Equivalent(const Key& lhs, const Key& rhs) const {
         return !compare_(lhs, rhs) && !compare_(rhs, lhs);
     }
@@ -166,15 +185,12 @@ private:
         return height;
     }
 
-    void ClearUnlocked() noexcept {
-        Node* current = head_[0];
+    void DestroyChain(Node* current) noexcept {
         while (current) {
             Node* next = current->next[0];
             DestroyNode(current);
             current = next;
         }
-        head_.fill(nullptr);
-        size_ = 0;
     }
 
     void DestroyNode(Node* node) noexcept {

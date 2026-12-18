@@ -1,6 +1,7 @@
 #include "infra/cache/sharded_lru_cache.hpp"
 #include "test_support.hpp"
 #include <atomic>
+#include <functional>
 #include <iostream>
 #include <memory>
 #include <string>
@@ -49,6 +50,45 @@ void TestEraseLifetimeAndClear() {
     c.Clear();
     INFRA_CHECK(c.Size() == 0 && c.TotalCharge() == 0);
 }
+
+struct ReentrantValue final {
+    explicit ReentrantValue(std::function<void()> callback)
+        : on_destroy(std::move(callback)) {}
+    ~ReentrantValue() {
+        if (on_destroy) on_destroy();
+    }
+    std::function<void()> on_destroy;
+};
+
+void TestValueDestructorsRunOutsideShardLocks() {
+    using ReentrantCache = infra::cache::ShardedLRUCache<int, ReentrantValue>;
+    ReentrantCache cache(64, 1);
+    std::atomic<int> callbacks{0};
+    auto make_value = [&] {
+        return std::make_shared<const ReentrantValue>([&] {
+            (void)cache.Size();
+            callbacks.fetch_add(1, std::memory_order_relaxed);
+        });
+    };
+
+    auto erased = make_value();
+    INFRA_CHECK(cache.Insert(1, erased, 8));
+    erased.reset();
+    INFRA_CHECK(cache.Erase(1));
+
+    auto cleared = make_value();
+    INFRA_CHECK(cache.Insert(2, cleared, 8));
+    cleared.reset();
+    cache.Clear();
+
+    auto replaced_old = make_value();
+    INFRA_CHECK(cache.Insert(3, replaced_old, 8));
+    replaced_old.reset();
+    INFRA_CHECK(cache.Insert(3, make_value(), 8));
+    cache.Clear();
+
+    INFRA_CHECK(callbacks.load(std::memory_order_relaxed) == 4);
+}
 void TestConcurrentAccess() {
     infra::cache::ShardedLRUCache<int, int> c(1'000'000, 16);
     constexpr int nthreads = 8, nkeys = 1000;
@@ -70,7 +110,8 @@ void TestConcurrentAccess() {
 }
 int main() {
     try {
-        TestLru(); TestReplaceAndReject(); TestEraseLifetimeAndClear(); TestConcurrentAccess();
+        TestLru(); TestReplaceAndReject(); TestEraseLifetimeAndClear();
+        TestValueDestructorsRunOutsideShardLocks(); TestConcurrentAccess();
         std::cout << "infra_cache_tests: PASS\n";
         return 0;
     } catch (const std::exception& e) {

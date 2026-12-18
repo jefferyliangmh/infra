@@ -11,9 +11,12 @@
 #include <atomic>
 #include <barrier>
 #include <chrono>
+#include <cmath>
+#include <charconv>
 #include <cstddef>
 #include <cstdint>
 #include <iomanip>
+#include <fstream>
 #include <iostream>
 #include <memory>
 #include <span>
@@ -26,9 +29,10 @@ namespace {
 
 using Clock = std::chrono::steady_clock;
 constexpr std::size_t kItems = 4096;
-constexpr std::size_t kRounds = 21;
-constexpr std::size_t kSerialIterations = 30000;
-constexpr std::size_t kParallelIterationsPerThread = 20000;
+std::size_t kRounds = 21;
+std::size_t kSerialIterations = 30000;
+std::size_t kParallelIterationsPerThread = 20000;
+std::ofstream g_raw_samples;
 
 std::atomic<std::uint64_t> g_sink{0};
 
@@ -48,21 +52,36 @@ std::vector<std::string> MakeKeys() {
     return keys;
 }
 
-double Percentile(std::vector<double> samples, double percentile) {
-    std::sort(samples.begin(), samples.end());
-    const auto index = static_cast<std::size_t>(
-        percentile * static_cast<double>(samples.size()));
-    return samples[index];
+double Median(const std::vector<double>& sorted_samples) {
+    const auto middle = sorted_samples.size() / 2;
+    if (sorted_samples.size() % 2 == 0) {
+        return (sorted_samples[middle - 1] + sorted_samples[middle]) / 2.0;
+    }
+    return sorted_samples[middle];
+}
+
+double NearestRankPercentile(const std::vector<double>& sorted_samples,
+                             double percentile) {
+    const auto rank = static_cast<std::size_t>(
+        std::ceil(percentile * static_cast<double>(sorted_samples.size())));
+    return sorted_samples[std::max<std::size_t>(1, rank) - 1];
 }
 
 void PrintResult(std::string_view name, std::size_t threads,
                  std::size_t iterations, const std::vector<double>& samples) {
-    const double median = Percentile(samples, 0.50);
-    const double p95 = Percentile(samples, 0.95);
+    auto sorted_samples = samples;
+    std::sort(sorted_samples.begin(), sorted_samples.end());
+    const double median = Median(sorted_samples);
+    const double p95 = NearestRankPercentile(sorted_samples, 0.95);
     std::cout << name << ',' << threads << ',' << kItems << ',' << kRounds << ','
               << iterations << ',' << std::fixed << std::setprecision(2)
               << median << ',' << p95 << ',' << std::setprecision(0)
               << (1.0e9 / median) << '\n';
+    if (g_raw_samples) {
+        for (std::size_t round = 0; round < samples.size(); ++round)
+            g_raw_samples << name << ',' << threads << ',' << round << ','
+                          << std::fixed << std::setprecision(2) << samples[round] << '\n';
+    }
 }
 
 template <class Function>
@@ -134,8 +153,64 @@ void RunParallel(std::string_view name, std::size_t thread_count,
 
 } // namespace
 
-int main() {
+bool ParsePositiveSize(std::string_view text, std::size_t& value) {
+    std::size_t parsed = 0;
+    const auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), parsed);
+    if (error != std::errc{} || end != text.data() + text.size() || parsed == 0)
+        return false;
+    value = parsed;
+    return true;
+}
+
+int main(int argc, char** argv) {
     static_assert(Clock::is_steady);
+
+    std::string raw_samples_path;
+    for (int i = 1; i < argc; ++i) {
+        const std::string_view option(argv[i]);
+        if (option == "--long") {
+            kRounds = 101;
+            kSerialIterations = 150000;
+            kParallelIterationsPerThread = 100000;
+        } else if (option == "--rounds" || option == "--serial-iterations" ||
+                   option == "--parallel-iterations" || option == "--raw-samples") {
+            if (++i >= argc) {
+                std::cerr << "missing value for " << option << '\n';
+                return 2;
+            }
+            const std::string_view value(argv[i]);
+            if (option == "--raw-samples") {
+                raw_samples_path.assign(value);
+                if (raw_samples_path.empty()) {
+                    std::cerr << "raw sample path must not be empty\n";
+                    return 2;
+                }
+                continue;
+            }
+            std::size_t parsed = 0;
+            if (!ParsePositiveSize(value, parsed) || parsed > 1000000000u ||
+                (option == "--rounds" && parsed > 1000u)) {
+                std::cerr << "invalid value for " << option << '\n';
+                return 2;
+            }
+            if (option == "--rounds") kRounds = parsed;
+            else if (option == "--serial-iterations") kSerialIterations = parsed;
+            else kParallelIterationsPerThread = parsed;
+        } else {
+            std::cerr << "usage: infra_benchmarks [--long] [--rounds N] "
+                         "[--serial-iterations N] [--parallel-iterations N] "
+                         "[--raw-samples FILE]\n";
+            return 2;
+        }
+    }
+    if (!raw_samples_path.empty()) {
+        g_raw_samples.open(raw_samples_path);
+        if (!g_raw_samples) {
+            std::cerr << "failed to open raw sample file: " << raw_samples_path << '\n';
+            return 2;
+        }
+        g_raw_samples << "benchmark,threads,round,ns_op\n";
+    }
 
     std::array<std::byte, 4096> input{};
     for (std::size_t i = 0; i < input.size(); ++i)
@@ -186,6 +261,8 @@ int main() {
     std::cout << "# compiler=" << compiler
               << ",cxx=23,hardware_threads=" << std::thread::hardware_concurrency()
               << ",clock=steady_clock\n";
+    // Parallel timings include both start and completion barrier overhead.
+    std::cout << "# parallel_timing_includes_start_and_completion_barriers=true\n";
     std::cout << "benchmark,threads,items,rounds,iterations,median_ns_op,"
                  "p95_ns_op,median_ops_second\n";
 

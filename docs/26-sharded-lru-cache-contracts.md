@@ -9,6 +9,7 @@
 - Insert、Erase、Clear 同样按 shard 加锁。
 - TotalCharge 和 Size 逐 shard 汇总，返回跨 shard 弱一致快照。
 - 返回值为 `shared_ptr<const Value>`；替换、逐出、Erase 或 Clear 不会使已返回句柄失效。
+- 缓存释放条目时会把 `Value` 的最后一个 `shared_ptr` 引用延迟到 shard 锁释放后销毁，避免析构函数重入缓存造成自锁。
 - 缓存结构线程安全；Value 本身通过只读句柄暴露。
 
 ## 容量模型
@@ -26,6 +27,7 @@
 
 ## 约束
 - Hash 必须可默认构造且对 key 稳定；Hash/KeyEqual 应为无状态、可并发调用的函数对象。
+- Key 的复制、析构以及 Hash/KeyEqual 调用发生在 shard 锁内；这些操作不得重入同一个缓存。Value 析构则延迟到锁外执行。
 - Key 必须可复制；Value 不要求可复制。
 - 缓存对象不可复制或移动；析构时不得与其他线程并发访问。
 

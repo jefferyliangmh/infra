@@ -7,6 +7,7 @@
 #include <cstring>
 #include <limits>
 #include <mutex>
+#include <memory>
 #include <string>
 #include <sys/file.h>
 #include <sys/stat.h>
@@ -17,6 +18,12 @@
 
 namespace infra::io {
 namespace {
+
+struct DirectoryCloser final {
+    void operator()(DIR* directory) const noexcept {
+        if (directory != nullptr) (void)::closedir(directory);
+    }
+};
 
 Errc MapErrno(int value) noexcept {
     if (value == ENOENT || value == ENOTDIR) return Errc::not_found;
@@ -239,9 +246,14 @@ Result<std::unique_ptr<IReadableFile>> NativeFileSystem::OpenRead(
         (void)::close(descriptor);
         return Fail(Errc::invalid_argument, "OpenRead requires a regular file");
     }
-    return std::unique_ptr<IReadableFile>{
-        std::make_unique<PosixReadableFile>(
-            descriptor, static_cast<std::uint64_t>(info.st_size))};
+    try {
+        return std::unique_ptr<IReadableFile>{
+            std::make_unique<PosixReadableFile>(
+                descriptor, static_cast<std::uint64_t>(info.st_size))};
+    } catch (...) {
+        (void)::close(descriptor);
+        throw;
+    }
 }
 
 Result<std::unique_ptr<IWritableFile>> NativeFileSystem::OpenWrite(
@@ -265,9 +277,14 @@ Result<std::unique_ptr<IWritableFile>> NativeFileSystem::OpenWrite(
         (void)::close(descriptor);
         return Fail(Errc::invalid_argument, "OpenWrite requires a regular file");
     }
-    return std::unique_ptr<IWritableFile>{
-        std::make_unique<PosixWritableFile>(
-            descriptor, static_cast<std::uint64_t>(info.st_size))};
+    try {
+        return std::unique_ptr<IWritableFile>{
+            std::make_unique<PosixWritableFile>(
+                descriptor, static_cast<std::uint64_t>(info.st_size))};
+    } catch (...) {
+        (void)::close(descriptor);
+        throw;
+    }
 }
 
 Result<bool> NativeFileSystem::Exists(const std::filesystem::path& path) const {
@@ -356,8 +373,8 @@ Status NativeFileSystem::CreateDirectoryIfMissing(
 Result<std::vector<std::filesystem::path>> NativeFileSystem::ListChildren(
     const std::filesystem::path& directory) const {
     if (directory.empty()) return Fail(Errc::invalid_argument, "directory path is empty");
-    DIR* stream = ::opendir(directory.c_str());
-    if (stream == nullptr) {
+    std::unique_ptr<DIR, DirectoryCloser> stream(::opendir(directory.c_str()));
+    if (!stream) {
         const int saved = errno;
         return PosixError("opendir", directory, saved);
     }
@@ -366,7 +383,7 @@ Result<std::vector<std::filesystem::path>> NativeFileSystem::ListChildren(
     Status status{};
     for (;;) {
         errno = 0;
-        dirent* entry = ::readdir(stream);
+        dirent* entry = ::readdir(stream.get());
         if (entry == nullptr) {
             if (errno != 0) {
                 const int saved = errno;
@@ -379,7 +396,8 @@ Result<std::vector<std::filesystem::path>> NativeFileSystem::ListChildren(
         children.emplace_back(name);
     }
 
-    if (::closedir(stream) != 0 && status.has_value()) {
+    DIR* raw_stream = stream.release();
+    if (::closedir(raw_stream) != 0 && status.has_value()) {
         const int saved = errno;
         status = PosixError("closedir", directory, saved);
     }
@@ -429,7 +447,12 @@ Result<std::unique_ptr<IFileLock>> NativeFileSystem::AcquireExclusive(
         (void)::close(descriptor);
         return PosixError("flock acquire", lock_path, saved);
     }
-    return std::unique_ptr<IFileLock>{std::make_unique<PosixFileLock>(descriptor)};
+    try {
+        return std::unique_ptr<IFileLock>{std::make_unique<PosixFileLock>(descriptor)};
+    } catch (...) {
+        (void)::close(descriptor);
+        throw;
+    }
 }
 
 } // namespace infra::io

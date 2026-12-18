@@ -22,7 +22,7 @@ For each manifest entry, CMake generates a translation unit whose only project i
 
 ### Curated API contract assertions
 
-tests/api/api_contract.cpp uses compile-time assertions for selected contracts across core error/byte views, ThreadPool lifecycle and counters, RateLimiter clock/cancellation signatures, cache and SkipList ownership/return types, BloomFilter builder semantics, CRC32C/XXH64 entry points, encoding reader signatures, compression and file-system polymorphic interfaces, Arena allocation, and observability types. These assertions are intentionally curated rather than an exhaustive declaration inventory. Extend them when a public contract is intentionally added or changed; avoid text/regex parsing of C++ declarations.
+tests/api/api_contract.cpp uses compile-time assertions for selected contracts across core error/byte views, ThreadPool lifecycle and counters, RateLimiter clock/cancellation and lock exception signatures, cache and SkipList ownership/return types, BloomFilter builder semantics, CRC32C/XXH64 entry points, encoding reader signatures, compression and file-system polymorphic interfaces, Arena allocation, and observability types. These assertions are intentionally curated rather than an exhaustive declaration inventory. Extend them when a public contract is intentionally added or changed; avoid text/regex parsing of C++ declarations.
 
 ### Installed-package consumer
 

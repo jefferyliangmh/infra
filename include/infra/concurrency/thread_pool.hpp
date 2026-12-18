@@ -100,7 +100,7 @@ public:
         if (active_pool_ == this)
             return Fail(Errc::would_deadlock, "worker cannot join its own ThreadPool");
 
-        std::lock_guard join_lock(join_mutex_);
+        std::unique_lock join_lock(join_mutex_);
         std::deque<Task> discarded;
         {
             std::lock_guard lock(mutex_);
@@ -121,7 +121,10 @@ public:
             }
         }
         workers_.clear();
-        // discarded task captures are destroyed outside internal locks.
+        // Destroy user task captures outside the state mutex. The recursive
+        // join mutex permits same-thread Shutdown re-entry from those destructors
+        // while keeping concurrent Shutdown callers serialized until cleanup ends.
+        discarded.clear();
         return {};
     }
 
@@ -180,7 +183,7 @@ private:
     const std::size_t queue_capacity_;
     std::function<void(std::exception_ptr)> error_handler_;
     mutable std::mutex mutex_;
-    std::mutex join_mutex_;
+    std::recursive_mutex join_mutex_;
     std::condition_variable_any work_available_;
     std::condition_variable_any queue_space_;
     std::deque<Task> tasks_;

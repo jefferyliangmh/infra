@@ -35,10 +35,13 @@ Registry::Registry() {
 }
 
 std::expected<void, Error> Registry::Register(std::shared_ptr<const Codec> codec) {
-    if (!codec || codec->Id().empty())
+    if (!codec)
         return std::unexpected(Error{ErrorCode::invalid_argument,
                                      "codec and non-empty codec id are required"});
     const std::string id(codec->Id());
+    if (id.empty())
+        return std::unexpected(Error{ErrorCode::invalid_argument,
+                                     "codec and non-empty codec id are required"});
     if (id == "none")
         return std::unexpected(Error{ErrorCode::invalid_argument,
                                      "codec id 'none' is reserved"});
@@ -73,7 +76,7 @@ std::expected<CompressedBlock, Error> Registry::Compress(
     if (!encoded) return std::unexpected(encoded.error());
     if (encoded->size() >= input.size())
         return CompressedBlock{"none", Bytes(input.begin(), input.end())};
-    return CompressedBlock{std::string(codec->Id()), std::move(*encoded)};
+    return CompressedBlock{std::string(codec_id), std::move(*encoded)};
 }
 
 std::expected<Bytes, Error> Registry::Decompress(

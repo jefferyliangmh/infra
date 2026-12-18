@@ -21,6 +21,8 @@ tests/test_integration.cpp exercises one complete data path without adding a dat
 
 The test codec is local to the test executable. No third-party compression implementation or persistent record framing is introduced.
 
+ASan/UBSan and TSan options are applied at directory scope so both library implementation translation units and test/soak executables are instrumented. Keep sanitizer configurations in separate clean build directories.
+
 ## Public API review
 
 ### Ownership and lifetime
@@ -45,7 +47,7 @@ The test codec is local to the test executable. No third-party compression imple
 - std::expected reports domain errors from the compression registry; allocation failures and exceptions thrown by custom codec implementations may still propagate.
 - Boolean-returning byte and prefix-block operations report malformed input, bounds, or ordering failures. They are not noexcept where vector growth or output copying can allocate.
 - Container operations may propagate exceptions from user-provided key/value/comparator/hash operations and memory allocation.
-- Lock acquisition may throw std::system_error. The P3 review removed incorrect noexcept declarations from SkipList::Clear, Size, and Empty, which acquire a shared_mutex. The destructor now performs its cleanup without acquiring a lock; concurrent destruction remains outside the object contract.
+- Lock acquisition may throw std::system_error. The P3 review removed incorrect noexcept declarations from SkipList::Clear, Size, and Empty, which acquire a shared_mutex, and from RateLimiter::Rate, which acquires its mutex. The SkipList destructor performs cleanup without acquiring a lock; concurrent destruction remains outside the object contract.
 
 ### Noted API constraints retained for this pre-1.0 stage
 
@@ -65,7 +67,7 @@ Build and run the opt-in benchmark target with:
     cmake --build build-bench --target infra_benchmarks --parallel
     ./build-bench/infra_benchmarks
 
-The runner reports CSV columns benchmark,iterations,ns_per_op,ops_per_second and prints the compiler version plus workload metadata. It covers CRC32C and XXH64 over 4 KiB, varint encode/decode, prefix-block exact lookup, Bloom-filter lookup, skip-list lookup, and sharded-LRU lookup. Inputs and iteration counts are fixed in source to make runs comparable.
+The runner prints the compiler version plus workload metadata and reports the CSV columns `benchmark,threads,items,rounds,iterations,median_ns_op,p95_ns_op,median_ops_second`. It covers CRC32C and XXH64 over 4 KiB, varint encode/decode, prefix-block exact lookup, Bloom-filter lookup, skip-list lookup, and sharded-LRU lookup. Default settings retain a short CI-friendly run. For longer local measurements, pass `--long` (101 rounds, 150,000 serial iterations, and 100,000 iterations per parallel worker), or override individual values with `--rounds N`, `--serial-iterations N`, and `--parallel-iterations N`. Use `--raw-samples FILE` to write every measured per-round sample to a separate CSV (`benchmark,threads,round,ns_op`) without changing the standard output CSV schema. Positive values are required; rounds are limited to 1,000 and iteration counts to 1,000,000,000. These controls are intended for local experiments; CI continues to use the default short mode. The benchmark workflow also smoke-tests the configurable path with a small two-round run and verifies that the raw-sample file is populated.
 
 A GitHub Actions workflow runs the benchmark in a Release Linux GCC environment on pull requests and integration-branch pushes. Results are diagnostic logs, not pass/fail performance thresholds. Shared hosted runners are noisy; compare repeated runs on the same runner class and compiler, and do not treat a single CI run as a portable performance claim. The suite currently measures module operations, not a full LSM workload or a statistically rigorous cross-machine benchmark.
 
@@ -74,9 +76,9 @@ A GitHub Actions workflow runs the benchmark in a Release Linux GCC environment 
 The benchmark harness now separates setup from timed operations more carefully:
 
 - Workload keys are generated before measurement and reused by lookup benchmarks; setup and key formatting are not charged to each lookup.
-- Each serial benchmark performs a warm-up and 21 measured rounds. Results report median and P95 nanoseconds per operation, plus throughput derived from the median.
+- Each serial benchmark performs a warm-up and the configured number of measured rounds. Results report the conventional median (the average of the two middle samples for an even sample count) and nearest-rank P95 nanoseconds per operation, plus throughput derived from the median.
 - Bloom-filter, SkipList, and ShardedLRU read paths additionally run with 2, 4, and 8 worker threads, omitting thread counts above the machine's reported hardware concurrency.
-- Worker threads synchronize at a barrier before and after the measured section, so thread creation is outside the timed interval. The benchmark reports aggregate operations per second through the median per-operation time.
+- Worker threads synchronize at a barrier before and after the measured section, so thread creation is outside the timed interval. The timed interval includes both the start and completion barrier costs; this overhead is especially relevant to very low-latency operations. The benchmark emits `parallel_timing_includes_start_and_completion_barriers=true` in its metadata. The benchmark reports aggregate operations per second through the median per-operation time.
 - The CSV schema is `benchmark,threads,items,rounds,iterations,median_ns_op,p95_ns_op,median_ops_second`.
 
 The PrefixBlockReader public API currently constructs temporary key buffers internally while decoding entries. The harness precomputes lookup keys, but PrefixBlockReader still constructs temporary key buffers internally and transfers the matching key into the output parameter. The benchmark does not hide allocations intrinsic to the current implementation. These numbers therefore represent the public API's observed lookup cost, not a hypothetical allocation-free lower bound.
@@ -103,7 +105,7 @@ The opt-in `infra_soak_tests` executable runs four bounded concurrent workloads:
 
 - ThreadPool: four producers, four workers, bounded queue, stop-token cancellation, drain shutdown, and intentional task exceptions to verify completed/failed/error-handler accounting.
 - RateLimiter: four clients repeatedly acquire variable byte budgets while the configured rate changes; shutdown verifies cancellation and an empty waiter queue.
-- ShardedLRUCache: eight workers mix insert, lookup, erase, and size queries, then verify total charge remains within capacity.
+- ShardedLRUCache: eight workers mix insert, lookup, erase, and size queries under a capacity smaller than the working set, then verify total charge remains within capacity. A deterministic single-shard eviction check verifies LRU removal and that an externally held shared pointer remains valid after eviction.
 - SkipList: eight workers mix insert, find, and erase; the final snapshot is checked for strict key ordering and key/value consistency.
 
 Build and run locally:
