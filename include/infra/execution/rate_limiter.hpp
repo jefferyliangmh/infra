@@ -193,7 +193,7 @@ public:
         changed_.notify_all();
     }
 
-    [[nodiscard]] std::uint64_t Rate() const noexcept {
+    [[nodiscard]] std::uint64_t Rate() const {
         std::lock_guard lock(mutex_);
         return bucket_.Rate();
     }
