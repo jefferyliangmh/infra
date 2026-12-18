@@ -118,45 +118,50 @@ void TestCancellationRemovesWaiter() {
 }
 
 void TestFifoAndTryAcquireDoesNotBypass() {
-    infra::execution::RateLimiter limiter(1);
+    // The head request needs many more tokens. A later one-byte request must not
+    // use the partially replenished budget while the head request is still queued.
+    infra::execution::RateLimiter limiter(1000);
     std::latch first_started{1};
     std::latch second_started{1};
-    std::atomic<int> completion_order{0};
-    std::atomic<int> first_order{0};
-    std::atomic<int> second_order{0};
+    std::stop_source first_stop;
+    infra::Status first_result;
+    infra::Status second_result;
+    std::atomic<bool> second_done{false};
 
     std::thread first([&] {
         first_started.count_down();
-        if (limiter.Acquire(100000)) {
-            first_order.store(
-                completion_order.fetch_add(1, std::memory_order_relaxed) + 1,
-                std::memory_order_relaxed);
-        }
+        first_result = limiter.Acquire(100000, first_stop.get_token());
     });
     first_started.wait();
     const bool first_enqueued = WaitForPending(limiter, 1);
 
     std::thread second([&] {
         second_started.count_down();
-        if (limiter.Acquire(1)) {
-            second_order.store(
-                completion_order.fetch_add(1, std::memory_order_relaxed) + 1,
-                std::memory_order_relaxed);
-        }
+        second_result = limiter.Acquire(1);
+        second_done.store(true, std::memory_order_release);
     });
     second_started.wait();
     const bool second_enqueued = WaitForPending(limiter, 2);
+
+    // Refill at 1000 bytes/s. After 150ms the one-byte waiter has ample budget
+    // if it were allowed to bypass the FIFO head; the head still needs a large burst.
+    std::this_thread::sleep_for(std::chrono::milliseconds{150});
+    const bool bypassed = second_done.load(std::memory_order_acquire);
     const bool try_bypassed = limiter.TryAcquire(1);
 
-    limiter.SetRate(0);
+    first_stop.request_stop();
     first.join();
     second.join();
 
     INFRA_CHECK(first_enqueued);
     INFRA_CHECK(second_enqueued);
+    INFRA_CHECK(!bypassed);
     INFRA_CHECK(!try_bypassed);
-    INFRA_CHECK(first_order.load(std::memory_order_relaxed) == 1);
-    INFRA_CHECK(second_order.load(std::memory_order_relaxed) == 2);
+    INFRA_CHECK(!first_result.has_value());
+    INFRA_CHECK(first_result.error().code == infra::Errc::cancelled);
+    INFRA_CHECK(second_result.has_value());
+    INFRA_CHECK(second_done.load(std::memory_order_acquire));
+    INFRA_CHECK(limiter.PendingRequests() == 0);
 }
 } // namespace
 
