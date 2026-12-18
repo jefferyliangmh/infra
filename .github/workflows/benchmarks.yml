@@ -1,7 +1,6 @@
 name: infra-benchmarks
 
 on:
-  pull_request:
   push:
     branches:
       - 'integration/**'

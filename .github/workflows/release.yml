@@ -1,0 +1,90 @@
+name: infra-release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  package:
+    name: Release package (${{ matrix.name }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Linux x86_64
+            os: ubuntu-latest
+          - name: Windows x64
+            os: windows-latest
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify tag matches project version (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          version=$(sed -n 's/^project(infra VERSION \([^ ]*\).*/\1/p' CMakeLists.txt)
+          test "$GITHUB_REF_NAME" = "v$version"
+      - name: Verify tag matches project version (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $match = Select-String -Path CMakeLists.txt -Pattern '^project\(infra VERSION ([^ ]+)'
+          if (-not $match -or $env:GITHUB_REF_NAME -ne "v$($match.Matches[0].Groups[1].Value)") { throw "Tag does not match CMake project version" }
+      - name: Configure Release build (Unix)
+        if: runner.os != 'Windows'
+        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DINFRA_BUILD_TESTS=ON -DINFRA_BUILD_EXAMPLES=ON
+      - name: Configure Release build (Windows)
+        if: runner.os == 'Windows'
+        run: cmake -S . -B build -A x64 -DINFRA_BUILD_TESTS=ON -DINFRA_BUILD_EXAMPLES=ON
+      - name: Build
+        run: cmake --build build --config Release --parallel 2
+      - name: Test
+        run: ctest --test-dir build -C Release --output-on-failure
+      - name: Install package
+        run: cmake --install build --config Release --prefix install-prefix
+      - name: Configure installed consumer
+        run: cmake -S tests/consumer -B consumer-build -DCMAKE_PREFIX_PATH=${{ github.workspace }}/install-prefix
+      - name: Build installed consumer
+        run: cmake --build consumer-build --config Release --parallel 2
+      - name: Test installed consumer
+        run: ctest --test-dir consumer-build -C Release --output-on-failure
+      - name: Create Linux package
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          mkdir -p dist
+          epoch=$(git log -1 --format=%ct)
+          tar --sort=name --mtime="@$epoch" --owner=0 --group=0 --numeric-owner -czf "dist/infra-$GITHUB_REF_NAME-linux-x86_64.tar.gz" -C install-prefix .
+          sha256sum dist/*.tar.gz > dist/SHA256SUMS-linux.txt
+      - name: Create Windows package
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Compress-Archive -Path install-prefix/* -DestinationPath "dist/infra-$env:GITHUB_REF_NAME-windows-x64.zip"
+          $hash = (Get-FileHash "dist/infra-$env:GITHUB_REF_NAME-windows-x64.zip" -Algorithm SHA256).Hash.ToLower()
+          "$hash  infra-$env:GITHUB_REF_NAME-windows-x64.zip" | Set-Content dist/SHA256SUMS-windows.txt
+      - name: Upload package artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: package-${{ matrix.name }}
+          path: dist/*
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub Release
+    needs: package
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Create release and attach packages
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" dist/* --title "$GITHUB_REF_NAME" --generate-notes

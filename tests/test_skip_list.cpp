@@ -4,6 +4,7 @@
 #include <iostream>
 #include <memory>
 #include <memory_resource>
+#include <new>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -13,6 +14,28 @@
 
 #include "infra/containers/skip_list.hpp"
 #include "test_support.hpp"
+
+class FailingMemoryResource final : public std::pmr::memory_resource {
+public:
+    void FailNextAllocation() noexcept { fail_next_ = true; }
+
+private:
+    void* do_allocate(std::size_t bytes, std::size_t alignment) override {
+        if (fail_next_) {
+            fail_next_ = false;
+            throw std::bad_alloc{};
+        }
+        return std::pmr::new_delete_resource()->allocate(bytes, alignment);
+    }
+    void do_deallocate(void* pointer, std::size_t bytes,
+                       std::size_t alignment) override {
+        std::pmr::new_delete_resource()->deallocate(pointer, bytes, alignment);
+    }
+    bool do_is_equal(const std::pmr::memory_resource& other) const noexcept override {
+        return this == &other;
+    }
+    bool fail_next_{false};
+};
 
 struct ReentrantValue final {
     explicit ReentrantValue(std::function<void()> callback)
@@ -34,6 +57,21 @@ int main() {
             rejected_null_resource = true;
         }
         INFRA_CHECK(rejected_null_resource);
+
+        // A failing caller-supplied allocator must not publish a partial node.
+        FailingMemoryResource failing_resource;
+        infra::containers::SkipList<int, int> allocation_faults(&failing_resource);
+        failing_resource.FailNextAllocation();
+        bool allocation_failed = false;
+        try {
+            (void)allocation_faults.Insert(7, 70);
+        } catch (const std::bad_alloc&) {
+            allocation_failed = true;
+        }
+        INFRA_CHECK(allocation_failed);
+        INFRA_CHECK(allocation_faults.Empty());
+        INFRA_CHECK(allocation_faults.Insert(7, 70));
+        INFRA_CHECK(allocation_faults.Find(7) == 70);
 
         infra::containers::SkipList<int, std::string> list;
         INFRA_CHECK(list.Empty());

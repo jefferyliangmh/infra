@@ -75,3 +75,20 @@ jobs:
         run: cmake --build build-sanitizer --parallel 2
       - name: Test sanitizer
         run: ctest --test-dir build-sanitizer --output-on-failure
+
+  static-analysis:
+    name: 'Static analysis (Clang-Tidy)'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install analysis tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y clang-tidy ninja-build
+      - name: Configure curated static analysis
+        run: cmake --preset analysis
+      - name: Build with Clang-Tidy
+        run: cmake --build --preset analysis --parallel 2
+      - name: Run tests
+        run: ctest --preset analysis

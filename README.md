@@ -66,3 +66,13 @@ target_link_libraries(app PRIVATE infra::infra)
 - API 稳定性审查记录所有权、借用生命周期、异常和并发契约；修正 SkipList 在获取 shared_mutex 时错误声明 noexcept 的接口。
 - 可选 Release microbenchmark：配置 `-DINFRA_BUILD_BENCHMARKS=ON`；CI 输出 CSV 风格的 ns/op 与 ops/s 诊断结果，不设置跨机器性能门槛。
 - 全矩阵 CI（GCC、Clang、MSVC、ASan/UBSan、TSan）及 GCC/Clang/MSVC 安装 consumer 验证通过。详见 `docs/33-p3-api-stability-and-benchmarks.md`。
+
+
+## P4：工程治理与发布准备
+
+- 构建配置：使用 `CMakePresets.json` 统一 GCC、Clang、ASan/UBSan、TSan、Benchmark 和静态分析配置。
+- 依赖策略：运行时仅依赖 C++23 标准库、CMake Threads 和平台原生 API；不在配置阶段下载依赖。
+- 故障注入：通过 PMR 失败资源和 I/O 接口故障替身验证分配失败、写入/刷新/同步失败时的异常传播与状态一致性。
+- 静态分析：`cmake --preset analysis` 启用项目维护的 Clang-Tidy 检查集。
+- 发布：`v*` 标签触发 Linux/Windows Release 构建、安装 consumer 验证、归档与 SHA-256 校验和，并创建 GitHub Release。发布前按 `release/RELEASE_CHECKLIST.md` 审核。
+- 发布策略与复现边界见 [P4 工程治理](docs/35-p4-engineering-governance.md) 和 [CHANGELOG](CHANGELOG.md)。
