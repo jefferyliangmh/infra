@@ -42,7 +42,7 @@ public:
         : allocator_(resource), compare_(std::move(compare)) {}
 
     // Destruction requires exclusive ownership of the object; no lock is needed.
-    ~SkipList() { ClearUnlocked(); }
+    ~SkipList() { DestroyChain(head_[0]); }
 
     SkipList(const SkipList&) = delete;
     SkipList& operator=(const SkipList&) = delete;
@@ -95,25 +95,36 @@ public:
     }
 
     bool Erase(const Key& key) {
-        std::unique_lock lock(mutex_);
-        std::array<Node*, MaxHeight> predecessors{};
-        FindPredecessors(key, predecessors);
-        Node* target = predecessors[0] ? predecessors[0]->next[0] : head_[0];
-        if (!target || !Equivalent(target->key, key)) return false;
+        Node* retired = nullptr;
+        {
+            std::unique_lock lock(mutex_);
+            std::array<Node*, MaxHeight> predecessors{};
+            FindPredecessors(key, predecessors);
+            Node* target = predecessors[0] ? predecessors[0]->next[0] : head_[0];
+            if (!target || !Equivalent(target->key, key)) return false;
 
-        for (std::size_t level = 0; level < target->height; ++level) {
-            Node*& link = predecessors[level] ? predecessors[level]->next[level]
-                                               : head_[level];
-            link = target->next[level];
+            for (std::size_t level = 0; level < target->height; ++level) {
+                Node*& link = predecessors[level] ? predecessors[level]->next[level]
+                                                   : head_[level];
+                link = target->next[level];
+            }
+            --size_;
+            retired = target;
         }
-        DestroyNode(target);
-        --size_;
+        // User Key/Value destructors run only after the list lock is released.
+        DestroyNode(retired);
         return true;
     }
 
     void Clear() {
-        std::unique_lock lock(mutex_);
-        ClearUnlocked();
+        Node* retired = nullptr;
+        {
+            std::unique_lock lock(mutex_);
+            retired = head_[0];
+            head_.fill(nullptr);
+            size_ = 0;
+        }
+        DestroyChain(retired);
     }
 
     [[nodiscard]] std::size_t Size() const {
@@ -166,15 +177,12 @@ private:
         return height;
     }
 
-    void ClearUnlocked() noexcept {
-        Node* current = head_[0];
+    void DestroyChain(Node* current) noexcept {
         while (current) {
             Node* next = current->next[0];
             DestroyNode(current);
             current = next;
         }
-        head_.fill(nullptr);
-        size_ = 0;
     }
 
     void DestroyNode(Node* node) noexcept {
