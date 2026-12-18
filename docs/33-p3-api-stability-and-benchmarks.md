@@ -90,6 +90,28 @@ Benchmark 2.0 is a measurement-quality improvement, not evidence of a performanc
 - [x] Release benchmark target builds and the benchmark workflow records results.
 - [x] API findings and remaining pre-1.0 constraints are reflected in public documentation.
 
+## Benchmark 2.0 CI snapshot
+
+The first successful Benchmark 2.0 run (workflow run 50261168266, Ubuntu 26.04, GCC 15.2.0, runner-reported hardware concurrency 4) produced this single-run snapshot. Each row summarizes 21 measured rounds; the 2-thread and 4-thread cases each perform 20,000 operations per worker per round.
+
+| Benchmark | Threads | Median ns/op | P95 ns/op | Median ops/s |
+|---|---:|---:|---:|---:|
+| CRC32C, 4 KiB | 1 | 410.21 | 413.36 | 2,437,765 |
+| XXH64, 4 KiB | 1 | 391.40 | 392.23 | 2,554,932 |
+| Varint32 encode/decode | 1 | 35.65 | 36.60 | 28,054,294 |
+| PrefixBlock lookup, 4,096 entries | 1 | 297.14 | 304.93 | 3,365,466 |
+| Bloom lookup, 4,096 keys | 1 | 12.76 | 13.08 | 78,388,336 |
+| SkipList lookup, 4,096 entries | 1 | 104.97 | 114.60 | 9,526,184 |
+| ShardedLRU lookup, 4,096 entries | 1 | 35.42 | 37.81 | 28,231,734 |
+| Bloom lookup, 4,096 keys | 2 | 7.28 | 7.92 | 137,308,412 |
+| SkipList lookup, 4,096 entries | 2 | 67.63 | 89.19 | 14,785,889 |
+| ShardedLRU lookup, 4,096 entries | 2 | 58.48 | 61.22 | 17,100,762 |
+| Bloom lookup, 4,096 keys | 4 | 6.42 | 9.78 | 155,709,881 |
+| SkipList lookup, 4,096 entries | 4 | 53.32 | 74.07 | 18,756,100 |
+| ShardedLRU lookup, 4,096 entries | 4 | 53.64 | 59.28 | 18,643,642 |
+
+This snapshot confirms that the updated harness builds, runs, emits repeated-round statistics, and exercises concurrent read paths. It is not a before/after performance comparison: the old harness measured different per-operation work, and this is one shared hosted runner. The 8-thread case was correctly omitted because the runner reported four hardware threads. Treat these numbers as a reproducible diagnostic point, not a portable performance claim.
+
 ## Initial CI benchmark snapshot
 
 The first successful hosted Release run (workflow run 50259866327, Ubuntu 26.04, GCC 15.2.0) reported the following single-run snapshot:
