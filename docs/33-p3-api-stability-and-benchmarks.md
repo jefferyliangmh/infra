@@ -74,7 +74,7 @@ A GitHub Actions workflow runs the benchmark in a Release Linux GCC environment 
 The benchmark harness now separates setup from timed operations more carefully:
 
 - Workload keys are generated before measurement and reused by lookup benchmarks; setup and key formatting are not charged to each lookup.
-- Each serial benchmark performs a warm-up and 21 measured rounds. Results report median and P95 nanoseconds per operation, plus throughput derived from the median.
+- Each serial benchmark performs a warm-up and the configured number of measured rounds. Results report the conventional median (the average of the two middle samples for an even sample count) and nearest-rank P95 nanoseconds per operation, plus throughput derived from the median.
 - Bloom-filter, SkipList, and ShardedLRU read paths additionally run with 2, 4, and 8 worker threads, omitting thread counts above the machine's reported hardware concurrency.
 - Worker threads synchronize at a barrier before and after the measured section, so thread creation is outside the timed interval. The timed interval includes both the start and completion barrier costs; this overhead is especially relevant to very low-latency operations. The benchmark emits `parallel_timing_includes_start_and_completion_barriers=true` in its metadata. The benchmark reports aggregate operations per second through the median per-operation time.
 - The CSV schema is `benchmark,threads,items,rounds,iterations,median_ns_op,p95_ns_op,median_ops_second`.
