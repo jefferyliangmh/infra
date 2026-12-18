@@ -1,10 +1,12 @@
-#include <cassert>
+#include <cstdlib>
 #include <cstddef>
 #include <memory>
 #include <span>
 #include <vector>
 
 #include "infra/compression/registry.hpp"
+
+#define CHECK(condition) do { if (!(condition)) std::abort(); } while (false)
 
 namespace {
 
@@ -53,32 +55,32 @@ public:
 int main() {
     using namespace infra::compression;
     Registry registry;
-    assert(registry.Contains("none"));
-    assert(!registry.Contains("pair"));
-    assert(!registry.Register(nullptr));
+    CHECK(registry.Contains("none"));
+    CHECK(!registry.Contains("pair"));
+    CHECK(!registry.Register(nullptr));
 
     auto codec = std::make_shared<PairCodec>();
-    assert(registry.Register(codec));
-    assert(!registry.Register(codec));
+    CHECK(registry.Register(codec));
+    CHECK(!registry.Register(codec));
 
     const Bytes repeated(1000, std::byte{0x2a});
     auto compressed = registry.Compress("pair", repeated);
-    assert(compressed && compressed->compressed());
-    assert(compressed->bytes.size() < repeated.size());
+    CHECK(compressed && compressed->compressed());
+    CHECK(compressed->bytes.size() < repeated.size());
     auto restored = registry.Decompress(compressed->codec_id, compressed->bytes,
                                         repeated.size(), repeated.size());
-    assert(restored && *restored == repeated);
+    CHECK(restored && *restored == repeated);
 
     const Bytes noise{std::byte{1}, std::byte{2}, std::byte{3}};
     auto fallback = registry.Compress("pair", noise);
-    assert(fallback && !fallback->compressed() && fallback->bytes == noise);
+    CHECK(fallback && !fallback->compressed() && fallback->bytes == noise);
     auto none = registry.Decompress("none", noise, noise.size(), noise.size());
-    assert(none && *none == noise);
+    CHECK(none && *none == noise);
 
     auto unknown = registry.Compress("missing", repeated);
-    assert(!unknown && unknown.error().code == ErrorCode::codec_not_found);
+    CHECK(!unknown && unknown.error().code == ErrorCode::codec_not_found);
     auto too_large = registry.Decompress("none", repeated, std::nullopt, 10);
-    assert(!too_large && too_large.error().code == ErrorCode::output_limit_exceeded);
+    CHECK(!too_large && too_large.error().code == ErrorCode::output_limit_exceeded);
     auto wrong_size = registry.Decompress("none", noise, 2, 10);
-    assert(!wrong_size && wrong_size.error().code == ErrorCode::size_mismatch);
+    CHECK(!wrong_size && wrong_size.error().code == ErrorCode::size_mismatch);
 }
