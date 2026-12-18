@@ -69,12 +69,48 @@ The runner reports CSV columns benchmark,iterations,ns_per_op,ops_per_second and
 
 A GitHub Actions workflow runs the benchmark in a Release Linux GCC environment on pull requests and integration-branch pushes. Results are diagnostic logs, not pass/fail performance thresholds. Shared hosted runners are noisy; compare repeated runs on the same runner class and compiler, and do not treat a single CI run as a portable performance claim. The suite currently measures module operations, not a full LSM workload or a statistically rigorous cross-machine benchmark.
 
+## Benchmark 2.0 methodology
+
+The benchmark harness now separates setup from timed operations more carefully:
+
+- Workload keys are generated before measurement and reused by lookup benchmarks; setup and key formatting are not charged to each lookup.
+- Each serial benchmark performs a warm-up and 21 measured rounds. Results report median and P95 nanoseconds per operation, plus throughput derived from the median.
+- Bloom-filter, SkipList, and ShardedLRU read paths additionally run with 2, 4, and 8 worker threads, omitting thread counts above the machine's reported hardware concurrency.
+- Worker threads synchronize at a barrier before and after the measured section, so thread creation is outside the timed interval. The benchmark reports aggregate operations per second through the median per-operation time.
+- The CSV schema is `benchmark,threads,items,rounds,iterations,median_ns_op,p95_ns_op,median_ops_second`.
+
+The PrefixBlockReader public API currently constructs temporary key buffers internally while decoding entries. The harness precomputes lookup keys, but PrefixBlockReader still constructs temporary key buffers internally and transfers the matching key into the output parameter. The benchmark does not hide allocations intrinsic to the current implementation. These numbers therefore represent the public API's observed lookup cost, not a hypothetical allocation-free lower bound.
+
+Benchmark 2.0 is a measurement-quality improvement, not evidence of a performance regression or improvement. Compare results only across equivalent compiler versions, runner classes, workload sizes, and repeated runs. Hosted CI remains a smoke/diagnostic environment; use a pinned, quiet machine for optimization decisions.
+
 ## Validation checklist
 
 - [x] Cross-module integration test passes on Linux GCC, Linux Clang, Windows MSVC, ASan/UBSan, and TSan.
 - [x] Installed package consumer still configures, builds, and tests.
 - [x] Release benchmark target builds and the benchmark workflow records results.
 - [x] API findings and remaining pre-1.0 constraints are reflected in public documentation.
+
+## Benchmark 2.0 CI snapshot
+
+The first successful Benchmark 2.0 run (workflow run 50261168266, Ubuntu 26.04, GCC 15.2.0, runner-reported hardware concurrency 4) produced this single-run snapshot. Each row summarizes 21 measured rounds; the 2-thread and 4-thread cases each perform 20,000 operations per worker per round.
+
+| Benchmark | Threads | Median ns/op | P95 ns/op | Median ops/s |
+|---|---:|---:|---:|---:|
+| CRC32C, 4 KiB | 1 | 410.21 | 413.36 | 2,437,765 |
+| XXH64, 4 KiB | 1 | 391.40 | 392.23 | 2,554,932 |
+| Varint32 encode/decode | 1 | 35.65 | 36.60 | 28,054,294 |
+| PrefixBlock lookup, 4,096 entries | 1 | 297.14 | 304.93 | 3,365,466 |
+| Bloom lookup, 4,096 keys | 1 | 12.76 | 13.08 | 78,388,336 |
+| SkipList lookup, 4,096 entries | 1 | 104.97 | 114.60 | 9,526,184 |
+| ShardedLRU lookup, 4,096 entries | 1 | 35.42 | 37.81 | 28,231,734 |
+| Bloom lookup, 4,096 keys | 2 | 7.28 | 7.92 | 137,308,412 |
+| SkipList lookup, 4,096 entries | 2 | 67.63 | 89.19 | 14,785,889 |
+| ShardedLRU lookup, 4,096 entries | 2 | 58.48 | 61.22 | 17,100,762 |
+| Bloom lookup, 4,096 keys | 4 | 6.42 | 9.78 | 155,709,881 |
+| SkipList lookup, 4,096 entries | 4 | 53.32 | 74.07 | 18,756,100 |
+| ShardedLRU lookup, 4,096 entries | 4 | 53.64 | 59.28 | 18,643,642 |
+
+This snapshot confirms that the updated harness builds, runs, emits repeated-round statistics, and exercises concurrent read paths. It is not a before/after performance comparison: the old harness measured different per-operation work, and this is one shared hosted runner. The 8-thread case was correctly omitted because the runner reported four hardware threads. Treat these numbers as a reproducible diagnostic point, not a portable performance claim.
 
 ## Initial CI benchmark snapshot
 
