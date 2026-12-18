@@ -2,6 +2,8 @@
 #include <infra/core/buffer.hpp>
 #include <infra/io/native_file_system.hpp>
 #include <infra/memory/arena.hpp>
+#include <infra/observability/logger.hpp>
+#include <infra/observability/metrics.hpp>
 
 #include <atomic>
 #include <chrono>
@@ -23,6 +25,21 @@ int main() {
     if (!pool.Submit([&value] { value.store(23, std::memory_order_relaxed); })) return 2;
     if (!pool.Shutdown()) return 3;
     if (value.load(std::memory_order_relaxed) != 23) return 4;
+
+    infra::observability::Counter request_counter;
+    request_counter.Increment(23);
+    infra::observability::Histogram latency({10, 100, 1000});
+    latency.Observe(42);
+    if (request_counter.Value() != 23 || latency.Snapshot().count != 1) return 10;
+
+    std::atomic<int> log_calls{0};
+    auto callback = std::make_shared<infra::observability::CallbackLogSink>(
+        [&log_calls](infra::observability::LogLevel, std::string_view) {
+            log_calls.fetch_add(1, std::memory_order_relaxed);
+        });
+    infra::observability::Logger logger({callback});
+    if (!logger.Log(infra::observability::LogLevel::info, "consumer smoke")) return 11;
+    if (log_calls.load(std::memory_order_relaxed) != 1) return 12;
 
     infra::io::NativeFileSystem file_system;
     const auto path = std::filesystem::temp_directory_path() /

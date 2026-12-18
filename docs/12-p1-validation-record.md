@@ -50,5 +50,5 @@ GCC、Clang、MSVC 三个平台均完成：
 - ASan/UBSan 与 TSan 在 Linux GCC runner 上运行；Windows 不在本轮 sanitizer 覆盖内。
 - 未验证 macOS、ARM64、Fuzz、长稳 Soak、性能基准和断电物理持久性。
 - Windows SyncDirectory 可能明确返回 `not_supported`；这不是等价于 POSIX 目录 fsync 的成功结果。
-- Logger/Metrics、RateLimiter、Cache、MPSC、RCU、CRC/Hash 和 Async I/O 不在本批通过范围。
+- Logger/Metrics、RateLimiter、Cache、MPSC、RCU、CRC/Hash 和 Async I/O 不在 P1a 文件系统通过范围。
 - 当前仍是开发版；未承诺 ABI 稳定或生产发布。
