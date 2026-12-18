@@ -1,14 +1,13 @@
 #include <atomic>
 #include <cstddef>
-#include <iostream>
 #include <functional>
-#include <optional>
-#include <utility>
+#include <iostream>
 #include <memory_resource>
+#include <optional>
 #include <stdexcept>
 #include <string>
-#include <functional>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include "infra/containers/skip_list.hpp"
