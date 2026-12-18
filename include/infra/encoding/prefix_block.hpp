@@ -217,6 +217,7 @@ private:
 
         std::size_t offset = 0, restart_index = 0;
         std::vector<std::byte> previous;
+        bool has_previous = false;
         while (offset < entries_end_) {
             const bool is_restart = restart_index < restart_offsets_.size() &&
                 offset == restart_offsets_[restart_index];
@@ -234,8 +235,9 @@ private:
                 restart_keys_.push_back(key);
                 ++restart_index;
             }
-            if (!previous.empty() && !detail::ByteLess(previous, key)) return;
+            if (has_previous && !detail::ByteLess(previous, key)) return;
             previous = std::move(key);
+            has_previous = true;
             offset = next;
             ++entry_count_;
         }
