@@ -1,6 +1,7 @@
 #include <infra/concurrency/thread_pool.hpp>
 #include <infra/codec/crc32c.hpp>
 #include <infra/hash/xxh64.hpp>
+#include <infra/filter/bloom_filter.hpp>
 #include <infra/execution/rate_limiter.hpp>
 #include <infra/core/buffer.hpp>
 #include <infra/io/native_file_system.hpp>
@@ -34,6 +35,11 @@ int main() {
 
     const auto hash = infra::hash::XXH64::Compute(infra::AsBytes("abc"));
     if (hash != 0x44BC2CF5AD770999ULL) return 16;
+
+    infra::filter::BloomFilterBuilder bloom_builder(10, 7);
+    bloom_builder.Add(infra::AsBytes("installed-consumer-key"));
+    auto bloom = std::move(bloom_builder).Finish();
+    if (!bloom.MightContain(infra::AsBytes("installed-consumer-key"))) return 17;
 
     infra::execution::RateLimiter unlimited_limiter(0);
     if (!unlimited_limiter.Acquire(128)) return 13;
