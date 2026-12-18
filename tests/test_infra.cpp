@@ -2,6 +2,7 @@
 #include "infra/core/buffer.hpp"
 #include "infra/memory/arena.hpp"
 #include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
@@ -172,11 +173,21 @@ void TestCancelPending() {
     started.wait();
     CHECK(pool.Submit([&] { ran.fetch_add(1, std::memory_order_relaxed); }));
     CHECK(pool.Submit([&] { ran.fetch_add(1, std::memory_order_relaxed); }));
+
     std::thread shutdown([&] {
         if (!pool.Shutdown(infra::ShutdownMode::cancel_pending)) std::terminate();
     });
+
+    // The running task is blocked, so the two queued tasks cannot be consumed.
+    // Wait until Shutdown has atomically detached them before releasing the worker.
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (pool.Queued() != 0 && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::yield();
+    }
+    CHECK(pool.Queued() == 0);
     release.count_down();
     shutdown.join();
+
     CHECK(ran.load() == 1);
     CHECK(pool.Completed() == 1);
     CHECK(pool.Cancelled() == 2);

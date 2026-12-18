@@ -45,7 +45,7 @@ jobs:
       - name: Install package
         run: cmake --install build --config Release --prefix install-prefix
       - name: Configure installed consumer
-        run: cmake -S tests/consumer -B consumer-build -DCMAKE_PREFIX_PATH=install-prefix
+        run: cmake -S tests/consumer -B consumer-build -DCMAKE_PREFIX_PATH=${{ github.workspace }}/install-prefix
       - name: Build installed consumer
         run: cmake --build consumer-build --config Release --parallel 2
       - name: Test installed consumer
@@ -56,7 +56,7 @@ jobs:
       - name: MSVC compiler version
         if: runner.os == 'Windows'
         shell: pwsh
-        run: cl 2>&1 | Select-Object -First 4
+        run: cl /Bv 2>&1 | Select-Object -First 4; exit 0
 
   sanitizers:
     name: 'Sanitizers (${{ matrix.sanitizer }})'
