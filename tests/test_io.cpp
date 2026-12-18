@@ -8,6 +8,7 @@
 #include <chrono>
 #include <filesystem>
 #include <iostream>
+#include <limits>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -81,6 +82,12 @@ void TestFileHandlesAndRandomAccess() {
     auto opened = file_system.OpenWrite(path, infra::io::WriteMode::truncate);
     INFRA_CHECK(opened.has_value());
     auto writer = std::move(*opened);
+    std::array<std::byte, 1> out_of_range_byte{std::byte{0x01}};
+    const auto invalid_offset = writer->WriteAt(
+        (std::numeric_limits<std::uint64_t>::max)(), out_of_range_byte);
+    INFRA_CHECK(!invalid_offset);
+    INFRA_CHECK(invalid_offset.error().code == infra::Errc::out_of_range);
+
     INFRA_CHECK(writer->Append(infra::AsBytes("abcdef")));
     INFRA_CHECK(writer->WriteAt(2, infra::AsBytes("XY")));
     INFRA_CHECK(writer->Size() == 6);
@@ -136,6 +143,15 @@ void TestPathOperationsAndDirectoryDurability() {
 
     const auto source = source_dir / "source.bin";
     const auto destination = source_dir / "published.bin";
+
+    // AtomicReplace must replace an existing target, not merely rename to a free name.
+    auto old_target_result = file_system.OpenWrite(destination, infra::io::WriteMode::truncate);
+    INFRA_CHECK(old_target_result);
+    auto old_target = std::move(*old_target_result);
+    INFRA_CHECK(old_target->Append(infra::AsBytes("old target")));
+    INFRA_CHECK(old_target->Sync());
+    old_target.reset();
+
     auto writer_result = file_system.OpenWrite(source, infra::io::WriteMode::truncate);
     INFRA_CHECK(writer_result);
     auto writer = std::move(*writer_result);
@@ -150,6 +166,9 @@ void TestPathOperationsAndDirectoryDurability() {
     INFRA_CHECK(size && *size == 7);
 
     INFRA_CHECK(file_system.AtomicReplace(source, destination));
+    auto replaced_reader = file_system.OpenRead(destination);
+    INFRA_CHECK(replaced_reader);
+    INFRA_CHECK(ReadAll(**replaced_reader) == "payload");
     auto source_exists = file_system.Exists(source);
     auto destination_exists = file_system.Exists(destination);
     INFRA_CHECK(source_exists && !*source_exists);
@@ -211,6 +230,44 @@ void TestMissingFilesAndErrorPropagation() {
     INFRA_CHECK(sync.error().message == "injected sync failure");
 }
 
+ 
+void TestConcurrentAppendPerHandle() {
+    TemporaryDirectory temporary;
+    infra::io::NativeFileSystem file_system;
+    const auto path = temporary.Path() / "concurrent-append.bin";
+
+    auto writer_result = file_system.OpenWrite(path, infra::io::WriteMode::truncate);
+    INFRA_CHECK(writer_result);
+    auto writer = std::move(*writer_result);
+
+    constexpr int producer_count = 4;
+    constexpr int appends_per_producer = 128;
+    std::atomic<int> failed_appends{0};
+    std::vector<std::thread> producers;
+    for (int producer = 0; producer < producer_count; ++producer) {
+        producers.emplace_back([&] {
+            for (int index = 0; index < appends_per_producer; ++index) {
+                if (!writer->Append(infra::AsBytes("x"))) {
+                    failed_appends.fetch_add(1, std::memory_order_relaxed);
+                }
+            }
+        });
+    }
+    for (auto& producer : producers) producer.join();
+
+    INFRA_CHECK(failed_appends.load(std::memory_order_relaxed) == 0);
+    INFRA_CHECK(writer->Size() == producer_count * appends_per_producer);
+    INFRA_CHECK(writer->Sync());
+
+    auto reader_result = file_system.OpenRead(path);
+    INFRA_CHECK(reader_result);
+    auto reader = std::move(*reader_result);
+    INFRA_CHECK(reader->Size() == producer_count * appends_per_producer);
+    const auto data = ReadAll(*reader);
+    INFRA_CHECK(data.size() == producer_count * appends_per_producer);
+    INFRA_CHECK(std::all_of(data.begin(), data.end(), [](char value) { return value == 'x'; }));
+}
+
 void TestInterprocessLockContract() {
     TemporaryDirectory temporary;
     infra::io::NativeFileSystem file_system;
@@ -236,6 +293,7 @@ int main() {
         TestFileHandlesAndRandomAccess();
         TestPathOperationsAndDirectoryDurability();
         TestMissingFilesAndErrorPropagation();
+        TestConcurrentAppendPerHandle();
         TestInterprocessLockContract();
         std::cout << "infra_io_tests: PASS\n";
         return 0;
