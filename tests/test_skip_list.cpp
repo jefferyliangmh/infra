@@ -2,6 +2,7 @@
 #include <cstddef>
 #include <functional>
 #include <iostream>
+#include <memory>
 #include <memory_resource>
 #include <optional>
 #include <stdexcept>
@@ -15,11 +16,13 @@
 
 struct ReentrantValue final {
     explicit ReentrantValue(std::function<void()> callback)
-        : on_destroy(std::move(callback)) {}
+        : on_destroy(std::make_shared<std::function<void()>>(std::move(callback))) {}
     ~ReentrantValue() {
-        if (on_destroy) on_destroy();
+        // Copies made by Insert's by-value API share one logical payload.
+        // Invoke the callback only when the last copy is destroyed.
+        if (on_destroy && on_destroy.use_count() == 1) (*on_destroy)();
     }
-    std::function<void()> on_destroy;
+    std::shared_ptr<std::function<void()>> on_destroy;
 };
 
 int main() {
