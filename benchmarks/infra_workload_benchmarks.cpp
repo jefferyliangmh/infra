@@ -58,9 +58,8 @@ std::string Key(std::size_t index) {
 
 struct ReadPath final {
     explicit ReadPath(std::size_t count)
-        : keys(count), misses(count), index(),
-          filter(std::move(infra::filter::BloomFilterBuilder(1, 1)).Finish()) {
-        infra::filter::BloomFilterBuilder builder(count, 0x5a17u);
+        : keys(count), misses(count), index(), filter() {
+        infra::filter::BloomFilterBuilder builder(10, 0x5a17u);
         for (std::size_t i = 0; i < count; ++i) {
             keys[i] = Key(i);
             misses[i] = "absent-" + std::to_string(i);
