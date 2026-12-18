@@ -16,8 +16,8 @@ list(SORT _infra_manifest_headers)
 list(SORT _infra_actual_headers)
 if(NOT _infra_manifest_headers STREQUAL _infra_actual_headers)
     message(FATAL_ERROR
-        "Public header manifest is stale. Update api/public_headers.txt.\\n"
-        "Manifest: ${_infra_manifest_headers}\\n"
+        "Public header manifest is stale. Update api/public_headers.txt.\n"
+        "Manifest: ${_infra_manifest_headers}\n"
         "Actual:   ${_infra_actual_headers}")
 endif()
 
@@ -25,7 +25,7 @@ set(_infra_header_check_sources)
 foreach(_header IN LISTS _infra_manifest_headers)
     string(REPLACE "/" "_" _stem "${_header}")
     set(_source "${CMAKE_CURRENT_BINARY_DIR}/public_header_${_stem}.cpp")
-    file(WRITE "${_source}" "#include <${_header}>\\n")
+    file(WRITE "${_source}" "#include <${_header}>\n")
     list(APPEND _infra_header_check_sources "${_source}")
 endforeach()
 add_library(infra_public_header_checks OBJECT ${_infra_header_check_sources})
