@@ -1,3 +1,4 @@
+#include "infra/core/byte_view.hpp"
 #include "infra/containers/skip_list.hpp"
 #include "infra/filter/bloom_filter.hpp"
 
@@ -10,10 +11,11 @@
 #include <fstream>
 #include <iomanip>
 #include <iostream>
-#include <memory>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -56,8 +58,9 @@ std::string Key(std::size_t index) {
 
 struct ReadPath final {
     explicit ReadPath(std::size_t count)
-        : keys(count), misses(count), index() {
-        infra::filter::BloomFilterBuilder builder(10, 0x5a17u);
+        : keys(count), misses(count), index(),
+          filter(std::move(infra::filter::BloomFilterBuilder(1, 1)).Finish()) {
+        infra::filter::BloomFilterBuilder builder(count, 0x5a17u);
         for (std::size_t i = 0; i < count; ++i) {
             keys[i] = Key(i);
             misses[i] = "absent-" + std::to_string(i);
@@ -70,18 +73,17 @@ struct ReadPath final {
         filter = std::move(builder).Finish();
     }
 
-    bool Find(std::string_view key) const {
+    bool Find(const std::string& key) const {
         const infra::ByteView bytes(
             reinterpret_cast<const std::byte*>(key.data()), key.size());
         if (!filter.MightContain(bytes)) return false;
-        return index.Find(std::string(key)).has_value();
+        return index.Find(key).has_value();
     }
 
     std::vector<std::string> keys;
     std::vector<std::string> misses;
     infra::containers::SkipList<std::string, std::uint64_t> index;
-    infra::filter::BloomFilter filter{std::move(
-        infra::filter::BloomFilterBuilder(1, 1)).Finish()};
+    infra::filter::BloomFilter filter;
 };
 
 void RunWorkload(
