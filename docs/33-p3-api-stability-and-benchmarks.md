@@ -97,6 +97,23 @@ The initial targets exercise ByteReader varint/fixed-width/length-prefixed parsi
 
 This is an initial parser-focused fuzz surface, not exhaustive coverage of every module. Follow-up work should add corpus seeds from valid serialized blocks and expand to filesystem metadata, cache/container operation sequences, and concurrency-aware stress testing. Fuzz targets require Clang/libFuzzer and cannot be combined with the project's separate `INFRA_ENABLE_ASAN_UBSAN` or `INFRA_ENABLE_TSAN` switches.
 
+## Concurrency soak testing
+
+The opt-in `infra_soak_tests` executable runs four bounded concurrent workloads:
+
+- ThreadPool: four producers, four workers, bounded queue, stop-token cancellation, drain shutdown, and intentional task exceptions to verify completed/failed/error-handler accounting.
+- RateLimiter: four clients repeatedly acquire variable byte budgets while the configured rate changes; shutdown verifies cancellation and an empty waiter queue.
+- ShardedLRUCache: eight workers mix insert, lookup, erase, and size queries, then verify total charge remains within capacity.
+- SkipList: eight workers mix insert, find, and erase; the final snapshot is checked for strict key ordering and key/value consistency.
+
+Build and run locally:
+
+    cmake -S . -B build-soak -DCMAKE_BUILD_TYPE=RelWithDebInfo -DINFRA_BUILD_TESTS=OFF -DINFRA_BUILD_EXAMPLES=OFF -DINFRA_BUILD_SOAK_TESTS=ON
+    cmake --build build-soak --target infra_soak_tests --parallel
+    ./build-soak/infra_soak_tests 60
+
+The argument is the duration in seconds for each subsystem (1 to 300). CI runs a short GCC soak and a shorter TSan-instrumented Clang soak. This is a bounded concurrency regression test, not a substitute for multi-hour production-like soak campaigns or workload-specific latency/throughput measurements.
+
 ## Validation checklist
 
 - [x] Cross-module integration test passes on Linux GCC, Linux Clang, Windows MSVC, ASan/UBSan, and TSan.
