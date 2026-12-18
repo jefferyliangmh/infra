@@ -45,7 +45,7 @@ The test codec is local to the test executable. No third-party compression imple
 - std::expected reports domain errors from the compression registry; allocation failures and exceptions thrown by custom codec implementations may still propagate.
 - Boolean-returning byte and prefix-block operations report malformed input, bounds, or ordering failures. They are not noexcept where vector growth or output copying can allocate.
 - Container operations may propagate exceptions from user-provided key/value/comparator/hash operations and memory allocation.
-- Lock acquisition may throw std::system_error. The P3 review removed incorrect noexcept declarations from SkipList::Clear, Size, and Empty, which acquire a shared_mutex. The destructor now performs its cleanup without acquiring a lock; concurrent destruction remains outside the object contract.
+- Lock acquisition may throw std::system_error. The P3 review removed incorrect noexcept declarations from SkipList::Clear, Size, and Empty, which acquire a shared_mutex, and from RateLimiter::Rate, which acquires its mutex. The SkipList destructor performs cleanup without acquiring a lock; concurrent destruction remains outside the object contract.
 
 ### Noted API constraints retained for this pre-1.0 stage
 
