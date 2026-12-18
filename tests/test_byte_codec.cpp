@@ -182,10 +182,11 @@ void TestPrefixCompressedBlocks() {
 
     std::vector<std::byte> found_key;
     std::span<const std::byte> found_value;
-    for (const auto& [key, expected] : std::array{
-            std::pair<std::string_view, std::string_view>{"apple", "one"},
-            {"apply", "two"}, {"banana", "three"}, {"band", "four"},
-            {"cat", "five"}}) {
+    const std::array<std::pair<std::string_view, std::string_view>, 5> cases{{
+        {"apple", "one"}, {"apply", "two"}, {"banana", "three"},
+        {"band", "four"}, {"cat", "five"}
+    }};
+    for (const auto& [key, expected] : cases) {
         INFRA_CHECK(reader.Find(bytes(key), &found_key, &found_value));
         INFRA_CHECK(std::string_view(
             reinterpret_cast<const char*>(found_key.data()), found_key.size()) == key);
