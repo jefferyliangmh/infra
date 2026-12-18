@@ -27,5 +27,5 @@ jobs:
         run: |
           ./build-bench/infra_benchmarks --rounds 2 --serial-iterations 5 --parallel-iterations 5 --raw-samples build-bench/raw-samples.csv > build-bench/configurable-run.csv
           test "$(wc -l < build-bench/raw-samples.csv)" -gt 1
-          grep -Fqx 'benchmark,threads,items,rounds,iterations,median_ns_op,p95_ns_op,median_ops_second' <(head -n 1 build-bench/configurable-run.csv)
+          test "$(head -n 1 build-bench/configurable-run.csv)" = 'benchmark,threads,items,rounds,iterations,median_ns_op,p95_ns_op,median_ops_second'
  build-bench/configurable-run.csv
