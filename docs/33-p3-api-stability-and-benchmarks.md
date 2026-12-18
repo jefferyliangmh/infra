@@ -69,6 +69,20 @@ The runner reports CSV columns benchmark,iterations,ns_per_op,ops_per_second and
 
 A GitHub Actions workflow runs the benchmark in a Release Linux GCC environment on pull requests and integration-branch pushes. Results are diagnostic logs, not pass/fail performance thresholds. Shared hosted runners are noisy; compare repeated runs on the same runner class and compiler, and do not treat a single CI run as a portable performance claim. The suite currently measures module operations, not a full LSM workload or a statistically rigorous cross-machine benchmark.
 
+## Benchmark 2.0 methodology
+
+The benchmark harness now separates setup from timed operations more carefully:
+
+- Workload keys are generated before measurement and reused by lookup benchmarks; setup and key formatting are not charged to each lookup.
+- Each serial benchmark performs a warm-up and nine measured rounds. Results report median and P95 nanoseconds per operation, plus throughput derived from the median.
+- Bloom-filter, SkipList, and ShardedLRU read paths additionally run with 2, 4, and 8 worker threads, omitting thread counts above the machine's reported hardware concurrency.
+- Worker threads synchronize at a barrier before and after the measured section, so thread creation is outside the timed interval. The benchmark reports aggregate operations per second through the median per-operation time.
+- The CSV schema is `benchmark,threads,items,rounds,iterations,median_ns_op,p95_ns_op,median_ops_second`.
+
+The PrefixBlockReader public API currently constructs temporary key buffers internally while decoding entries. The harness reuses its output key buffer and precomputes lookup keys, but does not hide allocations intrinsic to the current implementation. These numbers therefore represent the public API's observed lookup cost, not a hypothetical allocation-free lower bound.
+
+Benchmark 2.0 is a measurement-quality improvement, not evidence of a performance regression or improvement. Compare results only across equivalent compiler versions, runner classes, workload sizes, and repeated runs. Hosted CI remains a smoke/diagnostic environment; use a pinned, quiet machine for optimization decisions.
+
 ## Validation checklist
 
 - [x] Cross-module integration test passes on Linux GCC, Linux Clang, Windows MSVC, ASan/UBSan, and TSan.
