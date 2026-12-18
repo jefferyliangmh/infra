@@ -2,6 +2,7 @@
 #include "test_support.hpp"
 
 #include <atomic>
+#include <atomic>
 #include <cstdint>
 #include <iostream>
 #include <mutex>
@@ -123,6 +124,7 @@ void TestValidationAndConcurrentDispatch() {
 
     constexpr int kThreads = 4;
     constexpr int kSpansPerThread = 50;
+    std::atomic<int> failures{0};
     std::vector<std::jthread> workers;
     workers.reserve(kThreads);
     for (int thread = 0; thread < kThreads; ++thread) {
@@ -132,12 +134,13 @@ void TestValidationAndConcurrentDispatch() {
                 context.span_id.bytes[6] = static_cast<std::uint8_t>(thread);
                 auto started = tracer.StartSpan("concurrent", context);
                 if (!started || !started->End()) {
-                    throw std::runtime_error("concurrent span dispatch failed");
+                    failures.fetch_add(1, std::memory_order_relaxed);
                 }
             }
         });
     }
     workers.clear();
+    INFRA_CHECK(failures.load(std::memory_order_relaxed) == 0);
     INFRA_CHECK(recorder->Snapshot().size() ==
                 static_cast<std::size_t>(kThreads * kSpansPerThread));
 }
