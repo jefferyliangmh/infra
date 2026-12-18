@@ -6,16 +6,16 @@
 
 | 模块 | 内容 | 状态 |
 |---|---|---|
-| `infra::core` | Error / Result、ByteView、Buffer | 首版候选，待 CI |
-| `infra::memory` | Arena | 首版候选，待 CI |
-| `infra::concurrency` | 有界 ThreadPool | 首版候选，待 CI |
+| `infra::core` | Error / Result、ByteView、Buffer | 首版实现，跨平台 CI 通过 |
+| `infra::memory` | Arena | 首版实现，跨平台 CI 通过 |
+| `infra::concurrency` | 有界 ThreadPool | 首版实现，跨平台 CI 通过 |
 | `infra::io` | 文件系统与平台后端 | 设计中 |
 | `infra::observability` | Logger / Metrics | 计划中 |
 | `infra::cache` | 泛型分片缓存 | 计划中 |
 | `infra::codec` | CRC32C / Hash / ByteCodec | 计划中 |
 | `infra::execution` | RateLimiter 等执行原语 | 计划中 |
 
-首批实现不是稳定 ABI。须完成契约、单元/并发测试、跨平台 CI、安装消费测试和文档审查后才可晋级。
+首批实现已通过 Linux GCC、Linux Clang、Windows MSVC、ASan/UBSan、TSan，以及三平台安装包 consumer 验收。具体 SHA 和 job 记录见 [验证记录](docs/09-validation-record.md)。当前仍是开发版，不是稳定 ABI。
 
 ## 技术要求
 
@@ -31,6 +31,14 @@ cmake -E rm -rf build
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build --parallel
 ctest --test-dir build --output-on-failure
+```
+
+可单独运行模块测试：
+
+```bash
+ctest --test-dir build -R infra_core_tests --output-on-failure
+ctest --test-dir build -R infra_memory_tests --output-on-failure
+ctest --test-dir build -R infra_concurrency_tests --output-on-failure
 ```
 
 ASan/UBSan 与 TSan 必须使用独立的干净目录，参见 [事务规则](docs/07-transaction-rules.md)。

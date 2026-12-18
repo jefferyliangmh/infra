@@ -4,11 +4,13 @@
 
 | 组件 | 来源 | infra 产物 | 状态 |
 |---|---|---|---|
-| Error / Result | include/lsm/status.h | include/infra/core/error.hpp | 首版，CI 验证中 |
-| ByteView | include/lsm/slice.h | include/infra/core/byte_view.hpp | 首版，CI 验证中 |
-| Buffer | Slice 借用语义配套 | include/infra/core/buffer.hpp | 新设计，CI 验证中 |
-| Arena | include/lsm/arena.h | include/infra/memory/arena.hpp | 独立重写，CI 验证中 |
-| ThreadPool | include/lsm/util/thread_pool.h + src/util/thread_pool.cpp | include/infra/concurrency/thread_pool.hpp | 独立重写，CI 验证中 |
+| Error / Result | include/lsm/status.h | include/infra/core/error.hpp | 首版实现，CI 通过 |
+| ByteView | include/lsm/slice.h | include/infra/core/byte_view.hpp | 首版实现，CI 通过 |
+| Buffer | Slice 借用语义配套 | include/infra/core/buffer.hpp | 新设计，CI 通过 |
+| Arena | include/lsm/arena.h | include/infra/memory/arena.hpp | 独立重写，CI 通过 |
+| ThreadPool | include/lsm/util/thread_pool.h + src/util/thread_pool.cpp | include/infra/concurrency/thread_pool.hpp | 独立重写，CI 通过 |
+
+验证记录：实现提交 `a65ddcda4627768ae789f78b648eea5a31267c3f`，GitHub Actions run `50224209624`，所有 job 成功；详见 [验证记录](09-validation-record.md)。
 
 每个模块拥有独立 CTest 目标：infra_core_tests、infra_memory_tests、infra_concurrency_tests。安装包另有独立 consumer smoke test。
 
