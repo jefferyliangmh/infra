@@ -75,3 +75,19 @@ A GitHub Actions workflow runs the benchmark in a Release Linux GCC environment 
 - [ ] Installed package consumer still configures, builds, and tests.
 - [ ] Release benchmark target builds and the benchmark workflow records results.
 - [ ] API findings and remaining pre-1.0 constraints are reflected in public documentation.
+
+## Initial CI benchmark snapshot
+
+The first successful hosted Release run (workflow run 50259866327, Ubuntu 26.04, GCC 15.2.0) reported the following single-run snapshot:
+
+| Benchmark | Iterations | ns/op | ops/s |
+|---|---:|---:|---:|
+| CRC32C, 4 KiB | 30,000 | 410.50 | 2,436,049 |
+| XXH64, 4 KiB | 30,000 | 390.55 | 2,560,495 |
+| Varint32 encode/decode | 50,000 | 41.39 | 24,159,293 |
+| Prefix-block exact lookup, 4,096 entries | 30,000 | 327.96 | 3,049,110 |
+| Bloom query, 4,096 keys | 50,000 | 51.84 | 19,288,687 |
+| SkipList lookup, 4,096 entries | 30,000 | 121.84 | 8,207,611 |
+| Sharded-LRU lookup, 4,096 entries | 30,000 | 94.38 | 10,595,559 |
+
+This is a smoke-test baseline proving that the benchmark executable runs and emits measurements. It is not a statistically stable performance claim: runner CPU allocation, frequency scaling, background load, and compiler/toolchain revisions affect results. Repeat runs on the same runner class before drawing comparisons. The first run also exposed an ignored nodiscard result in benchmark setup; that warning was corrected in the follow-up commit.
