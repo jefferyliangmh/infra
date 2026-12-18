@@ -11,7 +11,7 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 
 option(INFRA_BUILD_TESTS "Build infra tests" ON)
 option(INFRA_BUILD_EXAMPLES "Build infra examples" ON)
-option(INFRA_BUILD_BENCHMARKS "Build infra microbenchmarks" OFF)
+option(INFRA_BUILD_BENCHMARKS "Build infra microbenchmarks and workload benchmarks" OFF)
 option(INFRA_ENABLE_CLANG_TIDY "Run curated clang-tidy checks during compilation" OFF)
 option(INFRA_ENABLE_STRICT_WARNINGS "Enable the compiler strict warning set" OFF)
 if(INFRA_ENABLE_CLANG_TIDY)
@@ -39,8 +39,6 @@ if((INFRA_ENABLE_ASAN_UBSAN OR INFRA_ENABLE_TSAN)
     message(FATAL_ERROR "Sanitizer configurations currently support GCC and Clang")
 endif()
 
-# Instrument library implementation objects as well as test/consumer translation units.
-# Applying flags at directory scope ensures static-library code is covered by sanitizers.
 if(INFRA_ENABLE_ASAN_UBSAN)
     add_compile_options(-fsanitize=address,undefined -fno-omit-frame-pointer)
     add_link_options(-fsanitize=address,undefined)
@@ -49,7 +47,6 @@ elseif(INFRA_ENABLE_TSAN)
     add_link_options(-fsanitize=thread)
 endif()
 
-# Dependency direction: core <- memory / concurrency / io.
 add_library(infra_core INTERFACE)
 add_library(infra::core ALIAS infra_core)
 set_target_properties(infra_core PROPERTIES EXPORT_NAME core)
@@ -183,14 +180,12 @@ target_compile_features(infra_all INTERFACE cxx_std_23)
 if(INFRA_BUILD_TESTS)
     enable_testing()
 
-    # Each public module has an independently runnable CTest target.
     function(infra_add_component_test target component_target source)
         add_executable(${target} ${source})
         target_link_libraries(${target} PRIVATE ${component_target})
         target_compile_features(${target} PRIVATE cxx_std_23)
         set_target_properties(${target} PROPERTIES
             CXX_STANDARD 23 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
-
         add_test(NAME ${target} COMMAND ${target})
     endfunction()
 
@@ -199,6 +194,7 @@ if(INFRA_BUILD_TESTS)
     infra_add_component_test(infra_concurrency_tests infra::concurrency tests/test_thread_pool.cpp)
     infra_add_component_test(infra_io_tests infra::io tests/test_io.cpp)
     infra_add_component_test(infra_observability_tests infra::observability tests/test_observability.cpp)
+    infra_add_component_test(infra_trace_context_tests infra::observability tests/test_trace_context.cpp)
     infra_add_component_test(infra_execution_tests infra::execution tests/test_rate_limiter.cpp)
     infra_add_component_test(infra_codec_tests infra::codec tests/test_crc32c.cpp)
     infra_add_component_test(infra_hash_tests infra::hash tests/test_xxh64.cpp)
@@ -243,6 +239,12 @@ if(INFRA_BUILD_BENCHMARKS)
     target_compile_features(infra_benchmarks PRIVATE cxx_std_23)
     set_target_properties(infra_benchmarks PROPERTIES
         CXX_STANDARD 23 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
+
+    add_executable(infra_workload_benchmarks benchmarks/infra_workload_benchmarks.cpp)
+    target_link_libraries(infra_workload_benchmarks PRIVATE infra::infra)
+    target_compile_features(infra_workload_benchmarks PRIVATE cxx_std_23)
+    set_target_properties(infra_workload_benchmarks PROPERTIES
+        CXX_STANDARD 23 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
 endif()
 
 option(INFRA_BUILD_FUZZERS "Build Clang libFuzzer targets" OFF)
@@ -268,8 +270,6 @@ if(INFRA_BUILD_FUZZERS)
 
     infra_add_fuzzer(infra_fuzz_byte_codec fuzz/fuzz_byte_codec.cpp)
     infra_add_fuzzer(infra_fuzz_prefix_block fuzz/fuzz_prefix_block.cpp)
-    # Compile the registry implementation as part of this instrumented target.
-    # Linking the normal STATIC archive alone would leave registry.cpp uninstrumented.
     infra_add_fuzzer(infra_fuzz_compression_registry
         fuzz/fuzz_compression_registry.cpp
         src/compression/registry.cpp)
