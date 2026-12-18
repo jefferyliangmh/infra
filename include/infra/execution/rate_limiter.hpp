@@ -8,6 +8,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <list>
+#include <iterator>
 #include <mutex>
 #include <stop_token>
 
@@ -36,7 +37,7 @@ public:
         last_refill_ = now;
     }
 
-    [[nodiscard]] std::uint64_t Rate() const noexcept { return rate_; }
+    [[nodiscard]] std::uint64_t Rate() const { return rate_; }
     [[nodiscard]] std::uint64_t BurstCapacity() const noexcept {
         return burst_capacity_;
     }
@@ -176,14 +177,14 @@ public:
         }
     }
 
-    [[nodiscard]] bool TryAcquire(std::uint64_t bytes) noexcept {
+    [[nodiscard]] bool TryAcquire(std::uint64_t bytes) {
         if (bytes == 0) return true;
         std::lock_guard lock(mutex_);
         if (!waiters_.empty()) return false;
         return bucket_.TryAcquire(bytes, Clock::now());
     }
 
-    void SetRate(std::uint64_t bytes_per_second) noexcept {
+    void SetRate(std::uint64_t bytes_per_second) {
         {
             std::lock_guard lock(mutex_);
             bucket_.SetRate(bytes_per_second, Clock::now());
@@ -197,7 +198,7 @@ public:
         return bucket_.Rate();
     }
 
-    [[nodiscard]] std::size_t PendingRequests() const noexcept {
+    [[nodiscard]] std::size_t PendingRequests() const {
         std::lock_guard lock(mutex_);
         return waiters_.size();
     }

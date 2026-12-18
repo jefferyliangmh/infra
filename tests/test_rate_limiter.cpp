@@ -117,6 +117,42 @@ void TestCancellationRemovesWaiter() {
     INFRA_CHECK(limiter.PendingRequests() == 0);
 }
 
+ 
+void TestIncreasingRateWakesAndRefillsWaiter() {
+    infra::execution::RateLimiter limiter(1);
+    std::latch started{1};
+    std::stop_source source;
+    infra::Status result;
+    std::atomic<bool> done{false};
+
+    std::thread waiter([&] {
+        started.count_down();
+        result = limiter.Acquire(4096, source.get_token());
+        done.store(true, std::memory_order_release);
+    });
+    started.wait();
+    const bool enqueued = WaitForPending(limiter, 1);
+
+    // At 1 byte/s this request would wait for a long time. Increasing the rate
+    // must wake the current waiter and recalculate against the new rate.
+    limiter.SetRate(100000);
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (!done.load(std::memory_order_acquire) &&
+           std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::yield();
+    }
+
+    const bool completed_after_update = done.load(std::memory_order_acquire);
+    if (!completed_after_update) source.request_stop();
+    waiter.join();
+
+    INFRA_CHECK(enqueued);
+    INFRA_CHECK(completed_after_update);
+    INFRA_CHECK(result.has_value());
+    INFRA_CHECK(limiter.PendingRequests() == 0);
+}
+
 void TestFifoAndTryAcquireDoesNotBypass() {
     // The head request needs many more tokens. A later one-byte request must not
     // use the partially replenished budget while the head request is still queued.
@@ -170,6 +206,7 @@ int main() {
         TestTokenBucketWithManualClock();
         TestUnlimitedAndTryAcquire();
         TestDynamicRateUnblocksWaiter();
+        TestIncreasingRateWakesAndRefillsWaiter();
         TestCancellationRemovesWaiter();
         TestFifoAndTryAcquireDoesNotBypass();
         std::cout << "infra_execution_tests: PASS\n";
