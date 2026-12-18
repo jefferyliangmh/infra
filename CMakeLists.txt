@@ -77,7 +77,7 @@ set_target_properties(infra_execution PROPERTIES EXPORT_NAME execution)
 target_link_libraries(infra_execution INTERFACE infra::core Threads::Threads)
 target_compile_features(infra_execution INTERFACE cxx_std_23)
 
-add_library(infra_codec STATIC src/codec/crc32c.cpp)
+add_library(infra_codec STATIC src/codec/crc32c.cpp src/codec/xxh64.cpp)
 add_library(infra::codec ALIAS infra_codec)
 set_target_properties(infra_codec PROPERTIES EXPORT_NAME codec)
 target_include_directories(infra_codec PUBLIC
@@ -124,6 +124,7 @@ if(INFRA_BUILD_TESTS)
     infra_add_component_test(infra_observability_tests infra::observability tests/test_observability.cpp)
     infra_add_component_test(infra_execution_tests infra::execution tests/test_rate_limiter.cpp)
     infra_add_component_test(infra_codec_tests infra::codec tests/test_crc32c.cpp)
+    infra_add_component_test(infra_xxh64_tests infra::codec tests/test_xxh64.cpp)
 endif()
 
 if(INFRA_BUILD_EXAMPLES)
