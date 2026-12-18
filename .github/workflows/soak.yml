@@ -12,7 +12,7 @@ permissions:
 
 jobs:
   soak:
-    name: Concurrency soak ($${{ matrix.compiler }}, tsan=${{ matrix.tsan }})
+    name: Concurrency soak (${{ matrix.compiler }}, tsan=${{ matrix.tsan }})
     runs-on: ubuntu-latest
     timeout-minutes: 10
     strategy:
