@@ -3,11 +3,13 @@
 #include "test_support.hpp"
 
 #include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <iostream>
 #include <random>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 namespace {
