@@ -11,9 +11,11 @@
 #include <atomic>
 #include <barrier>
 #include <chrono>
+#include <charconv>
 #include <cstddef>
 #include <cstdint>
 #include <iomanip>
+#include <fstream>
 #include <iostream>
 #include <memory>
 #include <span>
@@ -26,9 +28,10 @@ namespace {
 
 using Clock = std::chrono::steady_clock;
 constexpr std::size_t kItems = 4096;
-constexpr std::size_t kRounds = 21;
-constexpr std::size_t kSerialIterations = 30000;
-constexpr std::size_t kParallelIterationsPerThread = 20000;
+std::size_t kRounds = 21;
+std::size_t kSerialIterations = 30000;
+std::size_t kParallelIterationsPerThread = 20000;
+std::ofstream g_raw_samples;
 
 std::atomic<std::uint64_t> g_sink{0};
 
@@ -63,6 +66,11 @@ void PrintResult(std::string_view name, std::size_t threads,
               << iterations << ',' << std::fixed << std::setprecision(2)
               << median << ',' << p95 << ',' << std::setprecision(0)
               << (1.0e9 / median) << '\n';
+    if (g_raw_samples) {
+        for (std::size_t round = 0; round < samples.size(); ++round)
+            g_raw_samples << name << ',' << threads << ',' << round << ','
+                          << std::fixed << std::setprecision(2) << samples[round] << '\n';
+    }
 }
 
 template <class Function>
@@ -134,8 +142,64 @@ void RunParallel(std::string_view name, std::size_t thread_count,
 
 } // namespace
 
-int main() {
+bool ParsePositiveSize(std::string_view text, std::size_t& value) {
+    std::size_t parsed = 0;
+    const auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), parsed);
+    if (error != std::errc{} || end != text.data() + text.size() || parsed == 0)
+        return false;
+    value = parsed;
+    return true;
+}
+
+int main(int argc, char** argv) {
     static_assert(Clock::is_steady);
+
+    std::string raw_samples_path;
+    for (int i = 1; i < argc; ++i) {
+        const std::string_view option(argv[i]);
+        if (option == "--long") {
+            kRounds = 101;
+            kSerialIterations = 150000;
+            kParallelIterationsPerThread = 100000;
+        } else if (option == "--rounds" || option == "--serial-iterations" ||
+                   option == "--parallel-iterations" || option == "--raw-samples") {
+            if (++i >= argc) {
+                std::cerr << "missing value for " << option << '\n';
+                return 2;
+            }
+            const std::string_view value(argv[i]);
+            if (option == "--raw-samples") {
+                raw_samples_path.assign(value);
+                if (raw_samples_path.empty()) {
+                    std::cerr << "raw sample path must not be empty\n";
+                    return 2;
+                }
+                continue;
+            }
+            std::size_t parsed = 0;
+            if (!ParsePositiveSize(value, parsed) || parsed > 1000000000u ||
+                (option == "--rounds" && parsed > 1000u)) {
+                std::cerr << "invalid value for " << option << '\n';
+                return 2;
+            }
+            if (option == "--rounds") kRounds = parsed;
+            else if (option == "--serial-iterations") kSerialIterations = parsed;
+            else kParallelIterationsPerThread = parsed;
+        } else {
+            std::cerr << "usage: infra_benchmarks [--long] [--rounds N] "
+                         "[--serial-iterations N] [--parallel-iterations N] "
+                         "[--raw-samples FILE]\n";
+            return 2;
+        }
+    }
+    if (!raw_samples_path.empty()) {
+        g_raw_samples.open(raw_samples_path);
+        if (!g_raw_samples) {
+            std::cerr << "failed to open raw sample file: " << raw_samples_path << '\n';
+            return 2;
+        }
+        g_raw_samples << "benchmark,threads,round,ns_op\n";
+    }
 
     std::array<std::byte, 4096> input{};
     for (std::size_t i = 0; i < input.size(); ++i)
