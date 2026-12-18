@@ -12,10 +12,10 @@
 | `infra::io` | 文件句柄、路径级文件操作、目录操作、进程锁 | P1a 验证通过 |
 | `infra::observability` | Logger sinks、Counter、Gauge、Histogram | P1b 验证通过 |
 | `infra::execution` | FIFO Token Bucket RateLimiter | P1c 验证通过 |
-| `infra::codec` | CRC32C | P2a 实现候选，待 CI |
+| `infra::codec` | CRC32C（软件表驱动 + SSE4.2 自动分派） | P2a 验证通过 |
 | `infra::cache` | 泛型分片缓存 | 计划中 |
 
-P0、P1a、P1b、P1c 已通过 Linux GCC、Linux Clang、Windows MSVC、ASan/UBSan、TSan 和三平台安装 consumer 验收。P2a CRC32C 正在独立分支验证。
+P0、P1a、P1b、P1c 已通过 Linux GCC、Linux Clang、Windows MSVC、ASan/UBSan、TSan 和三平台安装 consumer 验收。P2a CRC32C 已通过 Linux GCC、Linux Clang、Windows MSVC、ASan/UBSan、TSan 和三平台安装 consumer 验收，记录见 [P2a 验证报告](docs/21-p2a-validation-record.md)。
 
 ## 技术要求
 
