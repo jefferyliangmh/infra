@@ -71,10 +71,10 @@ A GitHub Actions workflow runs the benchmark in a Release Linux GCC environment 
 
 ## Validation checklist
 
-- [ ] Cross-module integration test passes on Linux GCC, Linux Clang, Windows MSVC, ASan/UBSan, and TSan.
-- [ ] Installed package consumer still configures, builds, and tests.
-- [ ] Release benchmark target builds and the benchmark workflow records results.
-- [ ] API findings and remaining pre-1.0 constraints are reflected in public documentation.
+- [x] Cross-module integration test passes on Linux GCC, Linux Clang, Windows MSVC, ASan/UBSan, and TSan.
+- [x] Installed package consumer still configures, builds, and tests.
+- [x] Release benchmark target builds and the benchmark workflow records results.
+- [x] API findings and remaining pre-1.0 constraints are reflected in public documentation.
 
 ## Initial CI benchmark snapshot
 
