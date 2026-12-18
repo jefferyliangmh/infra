@@ -11,11 +11,11 @@
 | `infra::concurrency` | 有界 ThreadPool | 首批验证通过 |
 | `infra::io` | 文件句柄、路径级文件操作、目录操作、进程锁 | P1a 验证通过 |
 | `infra::observability` | Logger sinks、Counter、Gauge、Histogram | P1b 验证通过 |
-| `infra::execution` | RateLimiter 等执行原语 | 设计中 |
+| `infra::execution` | FIFO Token Bucket RateLimiter | P1c 验证通过 |
 | `infra::cache` | 泛型分片缓存 | 计划中 |
 | `infra::codec` | CRC32C / Hash / ByteCodec | 计划中 |
 
-P0、P1a、P1b 已通过 Linux GCC、Linux Clang、Windows MSVC、ASan/UBSan、TSan 和三平台安装 consumer 验收。P1c RateLimiter 正在独立设计，尚未实现。
+P0、P1a、P1b、P1c 已通过 Linux GCC、Linux Clang、Windows MSVC、ASan/UBSan、TSan 和三平台安装 consumer 验收。P1c 验收记录见 [RateLimiter 验证记录](docs/18-p1c-validation-record.md)。
 
 ## 技术要求
 
@@ -33,7 +33,7 @@ cmake --build build --parallel
 ctest --test-dir build --output-on-failure
 ```
 
-可单独运行模块测试：`infra_core_tests`、`infra_memory_tests`、`infra_concurrency_tests`、`infra_io_tests`、`infra_observability_tests`。
+可单独运行模块测试：`infra_core_tests`、`infra_memory_tests`、`infra_concurrency_tests`、`infra_io_tests`、`infra_observability_tests`、`infra_execution_tests`。
 
 ASan/UBSan 与 TSan 必须使用独立的干净目录，参见 [事务规则](docs/07-transaction-rules.md)。
 
@@ -44,11 +44,11 @@ find_package(infra CONFIG REQUIRED)
 target_link_libraries(app PRIVATE infra::infra)
 ```
 
-也可以按需只链接具体模块 target：`infra::core`、`infra::memory`、`infra::concurrency`、`infra::io` 或 `infra::observability`。
+也可以按需只链接具体模块 target：`infra::core`、`infra::memory`、`infra::concurrency`、`infra::io`、`infra::observability` 或 `infra::execution`。
 
 ## 设计规范与提取记录
 
-设计遵循高内聚低耦合、接口隔离、依赖倒置和显式生命周期契约，但不为形式上的模式增加空洞抽象。详见 [设计原则](docs/05-design-principles.md)、[模块架构](docs/06-architecture.md)、[文件系统契约](docs/10-filesystem-contracts.md)、[Observability 契约](docs/13-observability-contracts.md)。
+设计遵循高内聚低耦合、接口隔离、依赖倒置和显式生命周期契约，但不为形式上的模式增加空洞抽象。详见 [设计原则](docs/05-design-principles.md)、[模块架构](docs/06-architecture.md)、[文件系统契约](docs/10-filesystem-contracts.md)、[Observability 契约](docs/13-observability-contracts.md)、[RateLimiter 契约](docs/16-rate-limiter-contracts.md)。
 
 源项目构建标准为 C++20；infra 统一采用 C++23。来源仓库无仓库级许可证声明，因此各批次独立重写，不复制源文件或第三方实现。
 
