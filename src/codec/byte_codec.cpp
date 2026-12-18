@@ -57,8 +57,10 @@ template <class UInt, std::size_t MaximumBytes>
         const unsigned int remaining_bits =
             static_cast<unsigned int>(std::numeric_limits<UInt>::digits) -
             static_cast<unsigned int>(index * 7);
+        const unsigned int payload_bits =
+            remaining_bits < 7u ? remaining_bits : 7u;
         const UInt maximum_payload =
-            (static_cast<UInt>(1) << remaining_bits) - static_cast<UInt>(1);
+            (static_cast<UInt>(1) << payload_bits) - static_cast<UInt>(1);
 
         if (static_cast<UInt>(payload) > maximum_payload) {
             return Fail(Errc::invalid_argument, "varint integer overflow");
