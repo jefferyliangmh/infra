@@ -51,9 +51,9 @@ if(INFRA_BUILD_TESTS)
     enable_testing()
 
     # Each public module has an independently runnable CTest target.
-    function(infra_add_component_test target source)
+    function(infra_add_component_test target component_target source)
         add_executable(${target} ${source})
-        target_link_libraries(${target} PRIVATE infra::infra)
+        target_link_libraries(${target} PRIVATE ${component_target})
         target_compile_features(${target} PRIVATE cxx_std_23)
         set_target_properties(${target} PROPERTIES
             CXX_STANDARD 23 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
@@ -69,9 +69,9 @@ if(INFRA_BUILD_TESTS)
         add_test(NAME ${target} COMMAND ${target})
     endfunction()
 
-    infra_add_component_test(infra_core_tests tests/test_core.cpp)
-    infra_add_component_test(infra_memory_tests tests/test_arena.cpp)
-    infra_add_component_test(infra_concurrency_tests tests/test_thread_pool.cpp)
+    infra_add_component_test(infra_core_tests infra::core tests/test_core.cpp)
+    infra_add_component_test(infra_memory_tests infra::memory tests/test_arena.cpp)
+    infra_add_component_test(infra_concurrency_tests infra::concurrency tests/test_thread_pool.cpp)
 endif()
 
 if(INFRA_BUILD_EXAMPLES)
