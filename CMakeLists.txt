@@ -1,6 +1,5 @@
 cmake_minimum_required(VERSION 3.25)
 project(infra VERSION 0.1.0 LANGUAGES CXX)
-
 include(GNUInstallDirs)
 include(CMakePackageConfigHelpers)
 find_package(Threads REQUIRED)
@@ -11,13 +10,13 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 
 option(INFRA_BUILD_TESTS "Build infra tests" ON)
 option(INFRA_BUILD_EXAMPLES "Build infra examples" ON)
-option(INFRA_ENABLE_ASAN_UBSAN "Enable AddressSanitizer and UndefinedBehaviorSanitizer for tests" OFF)
-option(INFRA_ENABLE_TSAN "Enable ThreadSanitizer for tests" OFF)
-
+option(INFRA_ENABLE_ASAN_UBSAN "Enable AddressSanitizer and UndefinedBehaviorSanitizer" OFF)
+option(INFRA_ENABLE_TSAN "Enable ThreadSanitizer" OFF)
 if(INFRA_ENABLE_ASAN_UBSAN AND INFRA_ENABLE_TSAN)
-    message(FATAL_ERROR "ASan/UBSan and TSan must use separate clean build directories")
+    message(FATAL_ERROR "ASan/UBSan and TSan require separate clean build directories")
 endif()
 
+# Dependency direction: core <- memory; core + Threads <- concurrency.
 add_library(infra_core INTERFACE)
 add_library(infra::core ALIAS infra_core)
 set_target_properties(infra_core PROPERTIES EXPORT_NAME core)
@@ -50,21 +49,19 @@ if(INFRA_BUILD_TESTS)
     target_link_libraries(infra_tests PRIVATE infra::infra)
     target_compile_features(infra_tests PRIVATE cxx_std_23)
     set_target_properties(infra_tests PROPERTIES CXX_STANDARD 23 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
-
     if(INFRA_ENABLE_ASAN_UBSAN)
         if(NOT CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
-            message(FATAL_ERROR "ASan/UBSan configuration currently supports GCC and Clang")
+            message(FATAL_ERROR "ASan/UBSan currently supports GCC and Clang")
         endif()
         target_compile_options(infra_tests PRIVATE -fsanitize=address,undefined -fno-omit-frame-pointer)
         target_link_options(infra_tests PRIVATE -fsanitize=address,undefined)
     elseif(INFRA_ENABLE_TSAN)
         if(NOT CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
-            message(FATAL_ERROR "TSan configuration currently supports GCC and Clang")
+            message(FATAL_ERROR "TSan currently supports GCC and Clang")
         endif()
         target_compile_options(infra_tests PRIVATE -fsanitize=thread -fno-omit-frame-pointer)
         target_link_options(infra_tests PRIVATE -fsanitize=thread)
     endif()
-
     add_test(NAME infra_tests COMMAND infra_tests)
 endif()
 
@@ -73,24 +70,20 @@ if(INFRA_BUILD_EXAMPLES)
     target_link_libraries(infra_basic PRIVATE infra::infra)
     target_compile_features(infra_basic PRIVATE cxx_std_23)
     set_target_properties(infra_basic PROPERTIES CXX_STANDARD 23 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
+    if(INFRA_BUILD_TESTS)
+        add_test(NAME infra_basic_smoke COMMAND infra_basic)
+    endif()
 endif()
 
 install(DIRECTORY include/ DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
 install(TARGETS infra_core infra_memory infra_concurrency infra_all EXPORT infraTargets)
-install(EXPORT infraTargets
-    FILE infraTargets.cmake
-    NAMESPACE infra::
+install(EXPORT infraTargets FILE infraTargets.cmake NAMESPACE infra::
     DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/infra)
-
-configure_package_config_file(
-    cmake/infraConfig.cmake.in
+configure_package_config_file(cmake/infraConfig.cmake.in
     ${CMAKE_CURRENT_BINARY_DIR}/infraConfig.cmake
     INSTALL_DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/infra)
-write_basic_package_version_file(
-    ${CMAKE_CURRENT_BINARY_DIR}/infraConfigVersion.cmake
-    VERSION ${PROJECT_VERSION}
-    COMPATIBILITY SameMajorVersion)
-install(FILES
-    ${CMAKE_CURRENT_BINARY_DIR}/infraConfig.cmake
+write_basic_package_version_file(${CMAKE_CURRENT_BINARY_DIR}/infraConfigVersion.cmake
+    VERSION ${PROJECT_VERSION} COMPATIBILITY SameMajorVersion)
+install(FILES ${CMAKE_CURRENT_BINARY_DIR}/infraConfig.cmake
     ${CMAKE_CURRENT_BINARY_DIR}/infraConfigVersion.cmake
     DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/infra)
