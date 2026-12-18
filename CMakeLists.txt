@@ -222,3 +222,29 @@ if(INFRA_BUILD_BENCHMARKS)
     set_target_properties(infra_benchmarks PROPERTIES
         CXX_STANDARD 23 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
 endif()
+
+option(INFRA_BUILD_FUZZERS "Build Clang libFuzzer targets" OFF)
+if(INFRA_BUILD_FUZZERS)
+    if(NOT CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+        message(FATAL_ERROR "INFRA_BUILD_FUZZERS requires Clang with libFuzzer support")
+    endif()
+    if(INFRA_ENABLE_ASAN_UBSAN OR INFRA_ENABLE_TSAN)
+        message(FATAL_ERROR "Fuzzers provide their own ASan/UBSan instrumentation; use a clean build directory")
+    endif()
+
+    function(infra_add_fuzzer target source)
+        add_executable(${target} ${source})
+        target_link_libraries(${target} PRIVATE infra::infra)
+        target_compile_features(${target} PRIVATE cxx_std_23)
+        target_compile_options(${target} PRIVATE
+            -fsanitize=fuzzer,address,undefined -fno-omit-frame-pointer)
+        target_link_options(${target} PRIVATE
+            -fsanitize=fuzzer,address,undefined)
+        set_target_properties(${target} PROPERTIES
+            CXX_STANDARD 23 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
+    endfunction()
+
+    infra_add_fuzzer(infra_fuzz_byte_codec fuzz/fuzz_byte_codec.cpp)
+    infra_add_fuzzer(infra_fuzz_prefix_block fuzz/fuzz_prefix_block.cpp)
+    infra_add_fuzzer(infra_fuzz_compression_registry fuzz/fuzz_compression_registry.cpp)
+endif()
