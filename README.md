@@ -65,4 +65,4 @@ target_link_libraries(app PRIVATE infra::infra)
 - 跨模块集成测试覆盖 PrefixBlock 编码、Bloom Filter、SkipList、Compression Registry、CRC32C 和 XXH64 的完整数据流。
 - API 稳定性审查记录所有权、借用生命周期、异常和并发契约；修正 SkipList 在获取 shared_mutex 时错误声明 noexcept 的接口。
 - 可选 Release microbenchmark：配置 `-DINFRA_BUILD_BENCHMARKS=ON`；CI 输出 CSV 风格的 ns/op 与 ops/s 诊断结果，不设置跨机器性能门槛。
-- 详见 `docs/33-p3-api-stability-and-benchmarks.md`。
+- 全矩阵 CI（GCC、Clang、MSVC、ASan/UBSan、TSan）及 GCC/Clang/MSVC 安装 consumer 验证通过。详见 `docs/33-p3-api-stability-and-benchmarks.md`。
