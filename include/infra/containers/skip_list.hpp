@@ -3,6 +3,8 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
+#include <mutex>
 #include <memory_resource>
 #include <optional>
 #include <shared_mutex>
@@ -76,7 +78,7 @@ public:
 
     [[nodiscard]] std::optional<Value> Find(const Key& key) const {
         std::shared_lock lock(mutex_);
-        Node* current = head_[MaxHeight - 1];
+        Node* current = nullptr;
         // Traverse from the highest level down; a missing head link simply
         // means this level is empty.
         for (std::size_t level = MaxHeight; level-- > 0;) {
