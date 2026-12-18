@@ -1,0 +1,43 @@
+name: infra-fuzz
+
+on:
+  pull_request:
+  push:
+    branches:
+      - 'integration/**'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  fuzz:
+    name: libFuzzer (${{ matrix.target }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - infra_fuzz_byte_codec
+          - infra_fuzz_prefix_block
+          - infra_fuzz_compression_registry
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure Clang fuzz build
+        run: cmake -S . -B build-fuzz -DCMAKE_CXX_COMPILER=clang++ -DCMAKE_BUILD_TYPE=RelWithDebInfo -DINFRA_BUILD_TESTS=OFF -DINFRA_BUILD_EXAMPLES=OFF -DINFRA_BUILD_FUZZERS=ON
+      - name: Build fuzz target
+        run: cmake --build build-fuzz --target ${{ matrix.target }} --parallel 2
+      - name: Run bounded fuzz smoke test
+        run: |
+          mkdir -p fuzz-corpus/${{ matrix.target }} fuzz-artifacts
+          ./build-fuzz/${{ matrix.target }} -max_total_time=20 -max_len=4096 -timeout=2 -print_final_stats=1 -artifact_prefix=fuzz-artifacts/ fuzz-corpus/${{ matrix.target }}
+      - name: Upload generated corpus and crash artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-${{ matrix.target }}
+          path: |
+            fuzz-corpus/${{ matrix.target }}
+            fuzz-artifacts/
+          if-no-files-found: ignore

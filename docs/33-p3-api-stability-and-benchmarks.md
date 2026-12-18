@@ -83,6 +83,20 @@ The PrefixBlockReader public API currently constructs temporary key buffers inte
 
 Benchmark 2.0 is a measurement-quality improvement, not evidence of a performance regression or improvement. Compare results only across equivalent compiler versions, runner classes, workload sizes, and repeated runs. Hosted CI remains a smoke/diagnostic environment; use a pinned, quiet machine for optimization decisions.
 
+## Fuzz testing
+
+The opt-in fuzz configuration uses Clang libFuzzer with AddressSanitizer and UndefinedBehaviorSanitizer. It is intentionally separate from the ordinary test and sanitizer configurations:
+
+    cmake -S . -B build-fuzz -DCMAKE_CXX_COMPILER=clang++ -DCMAKE_BUILD_TYPE=RelWithDebInfo -DINFRA_BUILD_TESTS=OFF -DINFRA_BUILD_EXAMPLES=OFF -DINFRA_BUILD_FUZZERS=ON
+    cmake --build build-fuzz --parallel
+    ./build-fuzz/infra_fuzz_byte_codec -max_total_time=60 -max_len=4096 corpus/byte-codec
+    ./build-fuzz/infra_fuzz_prefix_block -max_total_time=60 -max_len=4096 corpus/prefix-block
+    ./build-fuzz/infra_fuzz_compression_registry -max_total_time=60 -max_len=4096 corpus/compression
+
+The initial targets exercise ByteReader varint/fixed-width/length-prefixed parsing, PrefixBlockReader validation and lookup, and Compression Registry decompression boundaries. The RLE fuzz codec enforces a 1 MiB output cap itself, matching the custom-codec contract; the registry is also exercised through the uncompressed `none` path. Fuzzer inputs are bounded in CI to 4 KiB, and each target receives a 20-second smoke run. Generated corpora and crash artifacts are uploaded for diagnosis.
+
+This is an initial parser-focused fuzz surface, not exhaustive coverage of every module. Follow-up work should add corpus seeds from valid serialized blocks and expand to filesystem metadata, cache/container operation sequences, and concurrency-aware stress testing. Fuzz targets require Clang/libFuzzer and cannot be combined with the project's separate `INFRA_ENABLE_ASAN_UBSAN` or `INFRA_ENABLE_TSAN` switches.
+
 ## Validation checklist
 
 - [x] Cross-module integration test passes on Linux GCC, Linux Clang, Windows MSVC, ASan/UBSan, and TSan.
