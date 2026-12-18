@@ -49,25 +49,40 @@ std::string ReadAll(infra::io::IReadableFile& file) {
         reinterpret_cast<const char*>(buffer.data()), *count);
 }
 
-class FailingSyncFile final : public infra::io::IWritableFile {
+class FaultInjectingWritableFile final : public infra::io::IWritableFile {
 public:
-    explicit FailingSyncFile(std::unique_ptr<infra::io::IWritableFile> target)
+    enum class Failure { none, write_at, append, flush, sync };
+
+    explicit FaultInjectingWritableFile(std::unique_ptr<infra::io::IWritableFile> target)
         : target_(std::move(target)) {}
 
+    void SetFailure(Failure failure) noexcept { failure_ = failure; }
+
     infra::Status WriteAt(std::uint64_t offset, infra::ByteView source) override {
+        if (failure_ == Failure::write_at)
+            return infra::Fail(infra::Errc::io_error, "injected WriteAt failure");
         return target_->WriteAt(offset, source);
     }
     infra::Status Append(infra::ByteView source) override {
+        if (failure_ == Failure::append)
+            return infra::Fail(infra::Errc::io_error, "injected Append failure");
         return target_->Append(source);
     }
-    infra::Status Flush() override { return target_->Flush(); }
+    infra::Status Flush() override {
+        if (failure_ == Failure::flush)
+            return infra::Fail(infra::Errc::io_error, "injected Flush failure");
+        return target_->Flush();
+    }
     infra::Status Sync() override {
-        return infra::Fail(infra::Errc::io_error, "injected sync failure");
+        if (failure_ == Failure::sync)
+            return infra::Fail(infra::Errc::io_error, "injected Sync failure");
+        return target_->Sync();
     }
     std::uint64_t Size() const override { return target_->Size(); }
 
 private:
     std::unique_ptr<infra::io::IWritableFile> target_;
+    Failure failure_{Failure::none};
 };
 
 void TestFileHandlesAndRandomAccess() {
@@ -223,11 +238,25 @@ void TestMissingFilesAndErrorPropagation() {
     const auto path = temporary.Path() / "sync-fault.bin";
     auto writer_result = file_system.OpenWrite(path, infra::io::WriteMode::truncate);
     INFRA_CHECK(writer_result);
-    FailingSyncFile faulty(std::move(*writer_result));
+    FaultInjectingWritableFile faulty(std::move(*writer_result));
+    const auto payload = infra::AsBytes("fault");
+    faulty.SetFailure(FaultInjectingWritableFile::Failure::write_at);
+    const auto write = faulty.WriteAt(0, payload);
+    INFRA_CHECK(!write && write.error().code == infra::Errc::io_error);
+    INFRA_CHECK(write.error().message == "injected WriteAt failure");
+    faulty.SetFailure(FaultInjectingWritableFile::Failure::append);
+    const auto append = faulty.Append(payload);
+    INFRA_CHECK(!append && append.error().message == "injected Append failure");
+    faulty.SetFailure(FaultInjectingWritableFile::Failure::flush);
+    const auto flush = faulty.Flush();
+    INFRA_CHECK(!flush && flush.error().message == "injected Flush failure");
+    faulty.SetFailure(FaultInjectingWritableFile::Failure::sync);
     const auto sync = faulty.Sync();
-    INFRA_CHECK(!sync);
-    INFRA_CHECK(sync.error().code == infra::Errc::io_error);
-    INFRA_CHECK(sync.error().message == "injected sync failure");
+    INFRA_CHECK(!sync && sync.error().code == infra::Errc::io_error);
+    INFRA_CHECK(sync.error().message == "injected Sync failure");
+    faulty.SetFailure(FaultInjectingWritableFile::Failure::none);
+    INFRA_CHECK(faulty.Append(payload));
+    INFRA_CHECK(faulty.Size() == payload.size());
 }
 
  
