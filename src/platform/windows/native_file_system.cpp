@@ -246,8 +246,13 @@ Result<std::unique_ptr<IReadableFile>> NativeFileSystem::OpenRead(
         (void)::CloseHandle(handle);
         return Fail(Errc::io_error, "Windows returned a negative file size");
     }
-    return std::unique_ptr<IReadableFile>{
-        std::make_unique<WindowsReadableFile>(handle, static_cast<std::uint64_t>(size.QuadPart))};
+    try {
+        return std::unique_ptr<IReadableFile>{
+            std::make_unique<WindowsReadableFile>(handle, static_cast<std::uint64_t>(size.QuadPart))};
+    } catch (...) {
+        (void)::CloseHandle(handle);
+        throw;
+    }
 }
 
 Result<std::unique_ptr<IWritableFile>> NativeFileSystem::OpenWrite(
@@ -272,8 +277,13 @@ Result<std::unique_ptr<IWritableFile>> NativeFileSystem::OpenWrite(
         (void)::CloseHandle(handle);
         return Fail(Errc::io_error, "Windows returned a negative file size");
     }
-    return std::unique_ptr<IWritableFile>{
-        std::make_unique<WindowsWritableFile>(handle, static_cast<std::uint64_t>(size.QuadPart))};
+    try {
+        return std::unique_ptr<IWritableFile>{
+            std::make_unique<WindowsWritableFile>(handle, static_cast<std::uint64_t>(size.QuadPart))};
+    } catch (...) {
+        (void)::CloseHandle(handle);
+        throw;
+    }
 }
 
 Result<bool> NativeFileSystem::Exists(const std::filesystem::path& path) const {
@@ -391,15 +401,21 @@ Result<std::vector<std::filesystem::path>> NativeFileSystem::ListChildren(
         return WindowsError("FindFirstFileW", directory, saved);
     }
 
+    struct FindHandleGuard final {
+        HANDLE handle;
+        ~FindHandleGuard() {
+            if (handle != INVALID_HANDLE_VALUE) (void)::FindClose(handle);
+        }
+    } guard{search};
+
     std::vector<std::filesystem::path> children;
     for (;;) {
         if (std::wcscmp(data.cFileName, L".") != 0 &&
             std::wcscmp(data.cFileName, L"..") != 0) {
             children.emplace_back(data.cFileName);
         }
-        if (::FindNextFileW(search, &data)) continue;
+        if (::FindNextFileW(guard.handle, &data)) continue;
         const DWORD saved = ::GetLastError();
-        (void)::FindClose(search);
         if (saved == ERROR_NO_MORE_FILES) break;
         return WindowsError("FindNextFileW", directory, saved);
     }
@@ -444,7 +460,13 @@ Result<std::unique_ptr<IFileLock>> NativeFileSystem::AcquireExclusive(
         return WindowsError("CreateFileW lock", lock_path, saved);
     }
 
-    auto lock = std::make_unique<WindowsFileLock>(handle);
+    std::unique_ptr<WindowsFileLock> lock;
+    try {
+        lock = std::make_unique<WindowsFileLock>(handle);
+    } catch (...) {
+        (void)::CloseHandle(handle);
+        throw;
+    }
     const Status status = lock->Lock();
     if (!status) return std::unexpected(status.error());
     return std::unique_ptr<IFileLock>{std::move(lock)};
