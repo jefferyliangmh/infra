@@ -99,6 +99,7 @@ void TestWorkerCannotBlockOnOwnFullQueue() {
 void TestDiscardedTaskDestructionCanReenterShutdown() {
     std::latch started{1}, release{1};
     std::atomic<int> reentered{0};
+    std::latch destructor_started{1}, allow_destructor{1};
     infra::ThreadPoolOptions options;
     options.worker_count = 1;
     options.queue_capacity = 2;
@@ -118,6 +119,8 @@ void TestDiscardedTaskDestructionCanReenterShutdown() {
     };
     auto capture = std::make_shared<ReentrantCapture>();
     capture->callback = [&] {
+        destructor_started.count_down();
+        allow_destructor.wait();
         const auto nested = pool.Shutdown();
         if (nested) reentered.fetch_add(1, std::memory_order_relaxed);
     };
@@ -132,8 +135,24 @@ void TestDiscardedTaskDestructionCanReenterShutdown() {
         std::this_thread::yield();
     INFRA_CHECK(pool.Queued() == 0);
     release.count_down();
-    shutdown.join();
+    destructor_started.wait();
 
+    std::atomic<bool> second_shutdown_returned{false};
+    std::latch second_shutdown_started{1};
+    std::thread second_shutdown([&] {
+        second_shutdown_started.count_down();
+        if (!pool.Shutdown()) std::terminate();
+        second_shutdown_returned.store(true, std::memory_order_release);
+    });
+    second_shutdown_started.wait();
+    std::this_thread::sleep_for(std::chrono::milliseconds{20});
+    const bool returned_before_cleanup =
+        second_shutdown_returned.load(std::memory_order_acquire);
+    allow_destructor.count_down();
+    shutdown.join();
+    second_shutdown.join();
+
+    INFRA_CHECK(!returned_before_cleanup);
     INFRA_CHECK(reentered.load(std::memory_order_relaxed) == 1);
     INFRA_CHECK(pool.Cancelled() == 1);
 }
