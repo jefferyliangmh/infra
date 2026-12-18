@@ -1,4 +1,5 @@
 #include "infra/filter/bloom_filter.hpp"
+#include "infra/hash/xxh64.hpp"
 #include "infra/core/byte_view.hpp"
 #include "test_support.hpp"
 
