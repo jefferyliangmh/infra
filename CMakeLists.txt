@@ -1,0 +1,96 @@
+cmake_minimum_required(VERSION 3.25)
+project(infra VERSION 0.1.0 LANGUAGES CXX)
+
+include(GNUInstallDirs)
+include(CMakePackageConfigHelpers)
+find_package(Threads REQUIRED)
+
+set(CMAKE_CXX_STANDARD 23)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+
+option(INFRA_BUILD_TESTS "Build infra tests" ON)
+option(INFRA_BUILD_EXAMPLES "Build infra examples" ON)
+option(INFRA_ENABLE_ASAN_UBSAN "Enable AddressSanitizer and UndefinedBehaviorSanitizer for tests" OFF)
+option(INFRA_ENABLE_TSAN "Enable ThreadSanitizer for tests" OFF)
+
+if(INFRA_ENABLE_ASAN_UBSAN AND INFRA_ENABLE_TSAN)
+    message(FATAL_ERROR "ASan/UBSan and TSan must use separate clean build directories")
+endif()
+
+add_library(infra_core INTERFACE)
+add_library(infra::core ALIAS infra_core)
+set_target_properties(infra_core PROPERTIES EXPORT_NAME core)
+target_include_directories(infra_core INTERFACE
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+    $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>)
+target_compile_features(infra_core INTERFACE cxx_std_23)
+
+add_library(infra_memory INTERFACE)
+add_library(infra::memory ALIAS infra_memory)
+set_target_properties(infra_memory PROPERTIES EXPORT_NAME memory)
+target_link_libraries(infra_memory INTERFACE infra::core)
+target_compile_features(infra_memory INTERFACE cxx_std_23)
+
+add_library(infra_concurrency INTERFACE)
+add_library(infra::concurrency ALIAS infra_concurrency)
+set_target_properties(infra_concurrency PROPERTIES EXPORT_NAME concurrency)
+target_link_libraries(infra_concurrency INTERFACE infra::core Threads::Threads)
+target_compile_features(infra_concurrency INTERFACE cxx_std_23)
+
+add_library(infra_all INTERFACE)
+add_library(infra::infra ALIAS infra_all)
+set_target_properties(infra_all PROPERTIES EXPORT_NAME infra)
+target_link_libraries(infra_all INTERFACE infra::core infra::memory infra::concurrency)
+target_compile_features(infra_all INTERFACE cxx_std_23)
+
+if(INFRA_BUILD_TESTS)
+    enable_testing()
+    add_executable(infra_tests tests/test_infra.cpp)
+    target_link_libraries(infra_tests PRIVATE infra::infra)
+    target_compile_features(infra_tests PRIVATE cxx_std_23)
+    set_target_properties(infra_tests PROPERTIES CXX_STANDARD 23 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
+
+    if(INFRA_ENABLE_ASAN_UBSAN)
+        if(NOT CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+            message(FATAL_ERROR "ASan/UBSan configuration currently supports GCC and Clang")
+        endif()
+        target_compile_options(infra_tests PRIVATE -fsanitize=address,undefined -fno-omit-frame-pointer)
+        target_link_options(infra_tests PRIVATE -fsanitize=address,undefined)
+    elseif(INFRA_ENABLE_TSAN)
+        if(NOT CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+            message(FATAL_ERROR "TSan configuration currently supports GCC and Clang")
+        endif()
+        target_compile_options(infra_tests PRIVATE -fsanitize=thread -fno-omit-frame-pointer)
+        target_link_options(infra_tests PRIVATE -fsanitize=thread)
+    endif()
+
+    add_test(NAME infra_tests COMMAND infra_tests)
+endif()
+
+if(INFRA_BUILD_EXAMPLES)
+    add_executable(infra_basic examples/basic_usage.cpp)
+    target_link_libraries(infra_basic PRIVATE infra::infra)
+    target_compile_features(infra_basic PRIVATE cxx_std_23)
+    set_target_properties(infra_basic PROPERTIES CXX_STANDARD 23 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
+endif()
+
+install(DIRECTORY include/ DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
+install(TARGETS infra_core infra_memory infra_concurrency infra_all EXPORT infraTargets)
+install(EXPORT infraTargets
+    FILE infraTargets.cmake
+    NAMESPACE infra::
+    DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/infra)
+
+configure_package_config_file(
+    cmake/infraConfig.cmake.in
+    ${CMAKE_CURRENT_BINARY_DIR}/infraConfig.cmake
+    INSTALL_DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/infra)
+write_basic_package_version_file(
+    ${CMAKE_CURRENT_BINARY_DIR}/infraConfigVersion.cmake
+    VERSION ${PROJECT_VERSION}
+    COMPATIBILITY SameMajorVersion)
+install(FILES
+    ${CMAKE_CURRENT_BINARY_DIR}/infraConfig.cmake
+    ${CMAKE_CURRENT_BINARY_DIR}/infraConfigVersion.cmake
+    DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/infra)
