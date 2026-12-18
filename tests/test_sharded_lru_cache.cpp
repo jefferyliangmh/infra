@@ -85,8 +85,9 @@ void TestValueDestructorsRunOutsideShardLocks() {
     INFRA_CHECK(cache.Insert(3, replaced_old, 8));
     replaced_old.reset();
     INFRA_CHECK(cache.Insert(3, make_value(), 8));
+    cache.Clear();
 
-    INFRA_CHECK(callbacks.load(std::memory_order_relaxed) == 3);
+    INFRA_CHECK(callbacks.load(std::memory_order_relaxed) == 4);
 }
 void TestConcurrentAccess() {
     infra::cache::ShardedLRUCache<int, int> c(1'000'000, 16);
