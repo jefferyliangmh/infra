@@ -1,0 +1,35 @@
+name: infra-soak
+
+on:
+  pull_request:
+  push:
+    branches:
+      - 'integration/**'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  soak:
+    name: Concurrency soak ($${{ matrix.compiler }}, tsan=${{ matrix.tsan }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - compiler: g++
+            tsan: OFF
+            duration: 5
+          - compiler: clang++
+            tsan: ON
+            duration: 3
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure soak build
+        run: cmake -S . -B build-soak -DCMAKE_CXX_COMPILER=${{ matrix.compiler }} -DCMAKE_BUILD_TYPE=RelWithDebInfo -DINFRA_BUILD_TESTS=OFF -DINFRA_BUILD_EXAMPLES=OFF -DINFRA_BUILD_SOAK_TESTS=ON -DINFRA_ENABLE_TSAN=${{ matrix.tsan }}
+      - name: Build soak executable
+        run: cmake --build build-soak --target infra_soak_tests --parallel 2
+      - name: Run concurrency soak
+        run: ./build-soak/infra_soak_tests ${{ matrix.duration }}
