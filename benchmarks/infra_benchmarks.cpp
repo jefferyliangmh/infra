@@ -59,7 +59,6 @@ void PrintResult(std::string_view name, std::size_t threads,
                  std::size_t iterations, const std::vector<double>& samples) {
     const double median = Percentile(samples, 0.50);
     const double p95 = Percentile(samples, 0.95);
-    const double operations = static_cast<double>(iterations);
     std::cout << name << ',' << threads << ',' << kItems << ',' << kRounds << ','
               << iterations << ',' << std::fixed << std::setprecision(2)
               << median << ',' << p95 << ',' << std::setprecision(0)
@@ -198,16 +197,17 @@ int main() {
     });
     RunSerial("varint32_encode_decode", [&](std::size_t i) {
         infra::encoding::ByteWriter writer;
-        if (!writer.WriteVarint32(static_cast<std::uint32_t>(i * 7919u))) return 0u;
+        writer.WriteVarint32(static_cast<std::uint32_t>(i * 7919u));
         infra::encoding::ByteReader reader(writer.View());
         std::uint32_t value = 0;
         if (!reader.ReadVarint32(&value)) return 0u;
         return value;
     });
+    std::vector<std::byte> prefix_found_key;
+    prefix_found_key.reserve(64);
     RunSerial("prefix_block_find_4096", [&](std::size_t i) {
-        std::vector<std::byte> found_key;
         std::span<const std::byte> found_value;
-        return prefix_reader.Find(Bytes(keys[i]), &found_key, &found_value)
+        return prefix_reader.Find(Bytes(keys[i]), &prefix_found_key, &found_value)
             ? found_value.size() + found_key.size() : 0u;
     });
     RunSerial("bloom_might_contain_4096", [&](std::size_t i) {
