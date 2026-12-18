@@ -2,6 +2,7 @@
 #include <infra/codec/crc32c.hpp>
 #include <infra/hash/xxh64.hpp>
 #include <infra/filter/bloom_filter.hpp>
+#include <infra/cache/sharded_lru_cache.hpp>
 #include <infra/execution/rate_limiter.hpp>
 #include <infra/core/buffer.hpp>
 #include <infra/io/native_file_system.hpp>
@@ -40,6 +41,11 @@ int main() {
     bloom_builder.Add(infra::AsBytes("installed-consumer-key"));
     auto bloom = std::move(bloom_builder).Finish();
     if (!bloom.MightContain(infra::AsBytes("installed-consumer-key"))) return 17;
+
+    infra::cache::ShardedLRUCache<std::string, std::string> cache(4096, 4);
+    if (!cache.Insert("consumer-key", std::make_shared<const std::string>("consumer-value"), 64)) return 18;
+    const auto cached = cache.Lookup("consumer-key");
+    if (!cached || *cached != "consumer-value") return 19;
 
     infra::execution::RateLimiter unlimited_limiter(0);
     if (!unlimited_limiter.Acquire(128)) return 13;
