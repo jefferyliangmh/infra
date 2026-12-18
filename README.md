@@ -35,7 +35,7 @@ cmake --build build --parallel
 ctest --test-dir build --output-on-failure
 ```
 
-可单独运行模块测试：`infra_core_tests`、`infra_memory_tests`、`infra_concurrency_tests`、`infra_io_tests`、`infra_observability_tests`、`infra_execution_tests`、`infra_codec_tests`。
+可单独运行模块测试：`infra_core_tests`、`infra_memory_tests`、`infra_concurrency_tests`、`infra_io_tests`、`infra_observability_tests`、`infra_execution_tests`、`infra_codec_tests`、`infra_hash_tests`、`infra_filter_tests`。
 
 ASan/UBSan 与 TSan 必须使用独立的干净目录，参见 [事务规则](docs/07-transaction-rules.md)。
 
