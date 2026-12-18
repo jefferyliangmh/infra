@@ -154,9 +154,28 @@ void SoakRateLimiter(std::chrono::seconds duration) {
 }
 
 void SoakCache(std::chrono::seconds duration) {
-    constexpr std::size_t kCapacity = 1u << 20;
+    constexpr std::size_t kCapacity = 16u * 1024;
+    constexpr std::size_t kEntryCharge = 128;
     constexpr std::uint64_t kKeys = 4096;
     infra::cache::ShardedLRUCache<std::uint64_t, std::uint64_t> cache(kCapacity, 16);
+
+    // Deterministically force eviction in a single shard and prove that an
+    // externally held value remains alive after its cache entry is removed.
+    infra::cache::ShardedLRUCache<std::uint64_t, std::uint64_t> eviction_cache(
+        32u * kEntryCharge, 1);
+    constexpr std::uint64_t kPinnedKey = 0;
+    auto pinned = std::make_shared<const std::uint64_t>(0xfeedu);
+    Check(eviction_cache.Insert(kPinnedKey, pinned, kEntryCharge),
+          "Cache failed to insert pinned value");
+    for (std::uint64_t key = 1; key <= 64; ++key) {
+        Check(eviction_cache.Insert(key,
+                  std::make_shared<const std::uint64_t>(key), kEntryCharge),
+              "Cache failed during deterministic eviction sequence");
+    }
+    Check(!eviction_cache.Lookup(kPinnedKey),
+          "Cache did not evict the least-recently-used pinned key");
+    Check(*pinned == 0xfeedu,
+          "Cache eviction invalidated an externally held value");
     std::atomic<std::uint64_t> operations{0};
     std::atomic<bool> failed{false};
     const auto deadline = Clock::now() + duration;
@@ -174,7 +193,7 @@ void SoakCache(std::chrono::seconds duration) {
                 const auto operation = state % 16u;
                 if (operation < 7u) {
                     auto value = std::make_shared<const std::uint64_t>(key ^ state);
-                    if (!cache.Insert(key, std::move(value), sizeof(std::uint64_t)))
+                    if (!cache.Insert(key, std::move(value), kEntryCharge))
                         failed.store(true, std::memory_order_relaxed);
                 } else if (operation < 14u) {
                     const auto value = cache.Lookup(key);
@@ -197,6 +216,8 @@ void SoakCache(std::chrono::seconds duration) {
           "Cache rejected a valid in-capacity insert");
     Check(cache.TotalCharge() <= kCapacity,
           "Cache exceeded configured total capacity");
+    Check(cache.Size() < kKeys,
+          "Cache workload did not exceed capacity and trigger eviction");
     Check(cache.Size() <= kKeys, "Cache contains duplicate or unexpected keys");
     std::cout << "sharded_lru,operations=" << operations.load()
               << ",items=" << cache.Size()
