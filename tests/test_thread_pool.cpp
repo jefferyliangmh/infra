@@ -4,6 +4,7 @@
 #include <atomic>
 #include <chrono>
 #include <exception>
+#include <functional>
 #include <iostream>
 #include <latch>
 #include <stdexcept>
@@ -95,6 +96,48 @@ void TestWorkerCannotBlockOnOwnFullQueue() {
     INFRA_CHECK(!nested && nested.error().code == infra::Errc::would_deadlock);
 }
 
+void TestDiscardedTaskDestructionCanReenterShutdown() {
+    std::latch started{1}, release{1};
+    std::atomic<int> reentered{0};
+    infra::ThreadPoolOptions options;
+    options.worker_count = 1;
+    options.queue_capacity = 2;
+    infra::ThreadPool pool(options);
+
+    INFRA_CHECK(pool.Submit([&] {
+        started.count_down();
+        release.wait();
+    }));
+    started.wait();
+
+    struct ReentrantCapture final {
+        std::function<void()> callback;
+        ~ReentrantCapture() {
+            if (callback) callback();
+        }
+    };
+    auto capture = std::make_shared<ReentrantCapture>();
+    capture->callback = [&] {
+        const auto nested = pool.Shutdown();
+        if (nested) reentered.fetch_add(1, std::memory_order_relaxed);
+    };
+    INFRA_CHECK(pool.Submit([capture] {}));
+    capture.reset();
+
+    std::thread shutdown([&] {
+        if (!pool.Shutdown(infra::ShutdownMode::cancel_pending)) std::terminate();
+    });
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (pool.Queued() != 0 && std::chrono::steady_clock::now() < deadline)
+        std::this_thread::yield();
+    INFRA_CHECK(pool.Queued() == 0);
+    release.count_down();
+    shutdown.join();
+
+    INFRA_CHECK(reentered.load(std::memory_order_relaxed) == 1);
+    INFRA_CHECK(pool.Cancelled() == 1);
+}
+
 void TestCancelPending() {
     std::latch started{1}, release{1};
     std::atomic<int> ran{0};
@@ -159,6 +202,7 @@ int main() {
         TestStopTokenCancelsSubmission();
         TestWorkerCannotBlockOnOwnFullQueue();
         TestCancelPending();
+        TestDiscardedTaskDestructionCanReenterShutdown();
         TestConcurrentSubmitters();
         std::cout << "infra_concurrency_tests: PASS\n";
         return 0;
