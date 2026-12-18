@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <span>
 #include <vector>
 
@@ -59,6 +60,11 @@ public:
         const auto shared = restart ? 0u : CommonPrefix(previous_key_, key);
         const auto suffix = static_cast<std::uint32_t>(key.size() - shared);
         const auto value_size = static_cast<std::uint32_t>(value.size());
+        const std::uint64_t entry_bytes =
+            static_cast<std::uint64_t>(VarintSize(shared)) + VarintSize(suffix) +
+            VarintSize(value_size) + suffix + value_size;
+        if (static_cast<std::uint64_t>(entries_.size()) + entry_bytes > kMax)
+            return false;
 
         if (restart) restart_offsets_.push_back(static_cast<std::uint32_t>(entries_.size()));
         detail::AppendVarint32(entries_, shared);
@@ -97,6 +103,12 @@ public:
     }
 
 private:
+    static std::uint32_t VarintSize(std::uint32_t value) noexcept {
+        std::uint32_t size = 1;
+        while (value >= 0x80u) { value >>= 7; ++size; }
+        return size;
+    }
+
     static std::uint32_t CommonPrefix(std::span<const std::byte> a,
                                       std::span<const std::byte> b) noexcept {
         std::size_t n = 0;
@@ -117,7 +129,7 @@ private:
 // a bounded scan window, then returns a copied key and a borrowed value span.
 class PrefixBlockReader final {
 public:
-    explicit PrefixBlockReader(std::span<const std::byte> block) noexcept
+    explicit PrefixBlockReader(std::span<const std::byte> block)
         : block_(block) {
         Validate();
     }
@@ -164,7 +176,8 @@ private:
                      std::span<const std::byte> previous,
                      std::vector<std::byte>* key,
                      std::span<const std::byte>* value,
-                     std::size_t* next) const {
+                     std::size_t* next,
+                     std::uint32_t* shared_out = nullptr) const {
         ByteReader reader(block_.subspan(offset, entries_end_ - offset));
         std::uint32_t shared = 0, suffix = 0, value_size = 0;
         if (!reader.ReadVarint32(&shared) || !reader.ReadVarint32(&suffix) ||
@@ -176,13 +189,14 @@ private:
         if (!reader.ReadBytes(suffix, &suffix_bytes) ||
             !reader.ReadBytes(value_size, &value_bytes)) return false;
         key->assign(previous.begin(), previous.begin() + shared);
+        if (shared_out != nullptr) *shared_out = shared;
         key->insert(key->end(), suffix_bytes.begin(), suffix_bytes.end());
         *value = value_bytes;
         *next = offset + reader.Position();
         return true;
     }
 
-    void Validate() noexcept {
+    void Validate() {
         if (block_.size() < 4) return;
         const auto count = detail::LoadU32LE(block_, block_.size() - 4);
         if (count > (block_.size() - 4) / 4) return;
@@ -212,12 +226,11 @@ private:
             std::vector<std::byte> key;
             std::span<const std::byte> value;
             std::size_t next = 0;
-            if (!DecodeEntry(offset, previous, &key, &value, &next) ||
-                next <= offset || (is_restart && !previous.empty() &&
-                    key.size() < previous.size())) return;
+            std::uint32_t shared = 0;
+            if (!DecodeEntry(offset, previous, &key, &value, &next, &shared) ||
+                next <= offset || (is_restart && shared != 0)) return;
 
             if (is_restart) {
-                if (key.size() < 0) return;
                 restart_keys_.push_back(key);
                 ++restart_index;
             }
