@@ -74,7 +74,7 @@ int main() {
         bloom_builder.Add(Bytes(key));
         skip_list.Insert(key, i);
         if (!cache.Insert(key, std::make_shared<const std::uint64_t>(i), sizeof(i))) {
-            std::cerr << "cache setup failed\\n";
+            std::cerr << "cache setup failed\n";
             return 2;
         }
     }
