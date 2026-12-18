@@ -34,6 +34,7 @@ private:
     using ImplFn = Value (*)(Value, ByteView) noexcept;
 
     [[nodiscard]] static ImplFn Resolve() noexcept;
+    [[nodiscard]] static Value ComputeSoftwareImpl(Value previous_crc, ByteView input) noexcept;
     [[nodiscard]] static Value ComputeHardware(Value previous_crc, ByteView input) noexcept;
 };
 

@@ -95,7 +95,7 @@ CRC32C::ImplFn CRC32C::Resolve() noexcept {
     // C++ guarantees thread-safe initialization of a function-local static.
     // No mutable process-wide configuration is exposed to race with Compute.
     static const ImplFn implementation =
-        HardwareAvailable() ? &ComputeHardware : &ComputeSoftware;
+        HardwareAvailable() ? &ComputeHardware : &ComputeSoftwareImpl;
     return implementation;
 }
 
@@ -103,6 +103,11 @@ Crc32cBackend CRC32C::EffectiveBackend() noexcept {
     return Resolve() == &ComputeHardware
         ? Crc32cBackend::hardware_sse42
         : Crc32cBackend::software;
+}
+
+CRC32C::Value CRC32C::ComputeSoftwareImpl(
+    Value previous_crc, ByteView input) noexcept {
+    return ExtendSoftware(previous_crc, input);
 }
 
 #if defined(__GNUC__) || defined(__clang__)
