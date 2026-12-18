@@ -208,7 +208,7 @@ int main() {
     RunSerial("prefix_block_find_4096", [&](std::size_t i) {
         std::span<const std::byte> found_value;
         return prefix_reader.Find(Bytes(keys[i]), &prefix_found_key, &found_value)
-            ? found_value.size() + found_key.size() : 0u;
+            ? found_value.size() + prefix_found_key.size() : 0u;
     });
     RunSerial("bloom_might_contain_4096", [&](std::size_t i) {
         return bloom.MightContain(Bytes(keys[i])) ? 1u : 0u;
