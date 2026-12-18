@@ -1,0 +1,304 @@
+#include "infra/io/native_file_system.hpp"
+#include "infra/core/byte_view.hpp"
+#include "test_support.hpp"
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <filesystem>
+#include <iostream>
+#include <limits>
+#include <memory>
+#include <string>
+#include <string_view>
+#include <thread>
+#include <vector>
+
+namespace {
+class TemporaryDirectory final {
+public:
+    TemporaryDirectory() {
+        static std::atomic<unsigned long long> sequence{0};
+        const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+        path_ = std::filesystem::temp_directory_path() /
+            ("infra-io-test-" + std::to_string(stamp) + "-" +
+             std::to_string(sequence.fetch_add(1, std::memory_order_relaxed)));
+        std::error_code error;
+        if (!std::filesystem::create_directory(path_, error) || error) {
+            throw std::runtime_error("could not create temporary test directory: " + error.message());
+        }
+    }
+
+    ~TemporaryDirectory() {
+        std::error_code ignored;
+        std::filesystem::remove_all(path_, ignored);
+    }
+
+    const std::filesystem::path& Path() const noexcept { return path_; }
+
+private:
+    std::filesystem::path path_;
+};
+
+std::string ReadAll(infra::io::IReadableFile& file) {
+    std::array<std::byte, 4096> buffer{};
+    const auto count = file.ReadAt(0, buffer);
+    INFRA_CHECK(count.has_value());
+    return std::string(
+        reinterpret_cast<const char*>(buffer.data()), *count);
+}
+
+class FailingSyncFile final : public infra::io::IWritableFile {
+public:
+    explicit FailingSyncFile(std::unique_ptr<infra::io::IWritableFile> target)
+        : target_(std::move(target)) {}
+
+    infra::Status WriteAt(std::uint64_t offset, infra::ByteView source) override {
+        return target_->WriteAt(offset, source);
+    }
+    infra::Status Append(infra::ByteView source) override {
+        return target_->Append(source);
+    }
+    infra::Status Flush() override { return target_->Flush(); }
+    infra::Status Sync() override {
+        return infra::Fail(infra::Errc::io_error, "injected sync failure");
+    }
+    std::uint64_t Size() const override { return target_->Size(); }
+
+private:
+    std::unique_ptr<infra::io::IWritableFile> target_;
+};
+
+void TestFileHandlesAndRandomAccess() {
+    TemporaryDirectory temporary;
+    infra::io::NativeFileSystem file_system;
+    const auto root = temporary.Path();
+    const auto nested = root / "data";
+    INFRA_CHECK(file_system.CreateDirectoryIfMissing(nested));
+    INFRA_CHECK(file_system.CreateDirectoryIfMissing(nested));
+
+    const auto path = nested / "records.bin";
+    auto opened = file_system.OpenWrite(path, infra::io::WriteMode::truncate);
+    INFRA_CHECK(opened.has_value());
+    auto writer = std::move(*opened);
+    std::array<std::byte, 1> out_of_range_byte{std::byte{0x01}};
+    const auto invalid_offset = writer->WriteAt(
+        (std::numeric_limits<std::uint64_t>::max)(), out_of_range_byte);
+    INFRA_CHECK(!invalid_offset);
+    INFRA_CHECK(invalid_offset.error().code == infra::Errc::out_of_range);
+
+    INFRA_CHECK(writer->Append(infra::AsBytes("abcdef")));
+    INFRA_CHECK(writer->WriteAt(2, infra::AsBytes("XY")));
+    INFRA_CHECK(writer->Size() == 6);
+    INFRA_CHECK(writer->Flush());
+    INFRA_CHECK(writer->Sync());
+
+    auto reader_result = file_system.OpenRead(path);
+    INFRA_CHECK(reader_result.has_value());
+    auto reader = std::move(*reader_result);
+    INFRA_CHECK(reader->Size() == 6);
+    INFRA_CHECK(ReadAll(*reader) == "abXYef");
+
+    std::array<std::byte, 8> eof_buffer{};
+    auto eof_count = reader->ReadAt(6, eof_buffer);
+    INFRA_CHECK(eof_count && *eof_count == 0);
+
+    // Independent positional reads on the same handle can overlap safely.
+    std::atomic<int> read_successes{0};
+    std::thread first([&] {
+        std::array<std::byte, 3> buffer{};
+        auto result = reader->ReadAt(0, buffer);
+        if (result && *result == 3 &&
+            std::string(reinterpret_cast<const char*>(buffer.data()), 3) == "abX") {
+            read_successes.fetch_add(1, std::memory_order_relaxed);
+        }
+    });
+    std::thread second([&] {
+        std::array<std::byte, 3> buffer{};
+        auto result = reader->ReadAt(3, buffer);
+        if (result && *result == 3 &&
+            std::string(reinterpret_cast<const char*>(buffer.data()), 3) == "Yef") {
+            read_successes.fetch_add(1, std::memory_order_relaxed);
+        }
+    });
+    first.join();
+    second.join();
+    INFRA_CHECK(read_successes.load(std::memory_order_relaxed) == 2);
+
+    auto append_result = file_system.OpenWrite(path, infra::io::WriteMode::append);
+    INFRA_CHECK(append_result.has_value());
+    auto appender = std::move(*append_result);
+    INFRA_CHECK(appender->Append(infra::AsBytes("!")));
+    INFRA_CHECK(appender->Sync());
+    INFRA_CHECK(appender->Size() == 7);
+}
+
+void TestPathOperationsAndDirectoryDurability() {
+    TemporaryDirectory temporary;
+    infra::io::NativeFileSystem file_system;
+    const auto root = temporary.Path();
+    const auto source_dir = root / "source";
+    INFRA_CHECK(file_system.CreateDirectoryIfMissing(source_dir));
+
+    const auto source = source_dir / "source.bin";
+    const auto destination = source_dir / "published.bin";
+
+    // AtomicReplace must replace an existing target, not merely rename to a free name.
+    auto old_target_result = file_system.OpenWrite(destination, infra::io::WriteMode::truncate);
+    INFRA_CHECK(old_target_result);
+    auto old_target = std::move(*old_target_result);
+    INFRA_CHECK(old_target->Append(infra::AsBytes("old target")));
+    INFRA_CHECK(old_target->Sync());
+    old_target.reset();
+
+    auto writer_result = file_system.OpenWrite(source, infra::io::WriteMode::truncate);
+    INFRA_CHECK(writer_result);
+    auto writer = std::move(*writer_result);
+    INFRA_CHECK(writer->Append(infra::AsBytes("payload")));
+    INFRA_CHECK(writer->Sync());
+
+    auto exists = file_system.Exists(source);
+    INFRA_CHECK(exists && *exists);
+    auto missing = file_system.Exists(source_dir / "missing.bin");
+    INFRA_CHECK(missing && !*missing);
+    auto size = file_system.FileSize(source);
+    INFRA_CHECK(size && *size == 7);
+
+    INFRA_CHECK(file_system.AtomicReplace(source, destination));
+    auto replaced_reader = file_system.OpenRead(destination);
+    INFRA_CHECK(replaced_reader);
+    INFRA_CHECK(ReadAll(**replaced_reader) == "payload");
+    auto source_exists = file_system.Exists(source);
+    auto destination_exists = file_system.Exists(destination);
+    INFRA_CHECK(source_exists && !*source_exists);
+    INFRA_CHECK(destination_exists && *destination_exists);
+
+    auto directory_sync = file_system.SyncDirectory(source_dir);
+    INFRA_CHECK(directory_sync.has_value());
+    INFRA_CHECK(*directory_sync == infra::io::DirectorySyncResult::synced ||
+                *directory_sync == infra::io::DirectorySyncResult::not_supported);
+
+    const auto link_path = source_dir / "published.link";
+    const auto link_status = file_system.CreateHardLink(destination, link_path);
+    INFRA_CHECK(link_status);
+    auto link_exists = file_system.Exists(link_path);
+    INFRA_CHECK(link_exists && *link_exists);
+    auto link_size = file_system.FileSize(link_path);
+    INFRA_CHECK(link_size && *link_size == 7);
+
+    INFRA_CHECK(file_system.TruncateFile(destination, 3));
+    auto truncated_size = file_system.FileSize(destination);
+    INFRA_CHECK(truncated_size && *truncated_size == 3);
+
+    auto children = file_system.ListChildren(source_dir);
+    INFRA_CHECK(children.has_value());
+    INFRA_CHECK(std::is_sorted(children->begin(), children->end()));
+    bool found_destination = false;
+    bool found_link = false;
+    for (const auto& child : *children) {
+        if (child == destination.filename()) found_destination = true;
+        if (child == link_path.filename()) found_link = true;
+    }
+    INFRA_CHECK(found_destination && found_link);
+
+    INFRA_CHECK(file_system.RemoveFile(destination));
+    auto deleted = file_system.Exists(destination);
+    INFRA_CHECK(deleted && !*deleted);
+}
+
+void TestMissingFilesAndErrorPropagation() {
+    TemporaryDirectory temporary;
+    infra::io::NativeFileSystem file_system;
+    const auto missing = temporary.Path() / "not-present.bin";
+
+    auto reader = file_system.OpenRead(missing);
+    INFRA_CHECK(!reader);
+    INFRA_CHECK(reader.error().code == infra::Errc::not_found);
+
+    auto remove = file_system.RemoveFile(missing);
+    INFRA_CHECK(!remove);
+    INFRA_CHECK(remove.error().code == infra::Errc::not_found);
+
+    const auto path = temporary.Path() / "sync-fault.bin";
+    auto writer_result = file_system.OpenWrite(path, infra::io::WriteMode::truncate);
+    INFRA_CHECK(writer_result);
+    FailingSyncFile faulty(std::move(*writer_result));
+    const auto sync = faulty.Sync();
+    INFRA_CHECK(!sync);
+    INFRA_CHECK(sync.error().code == infra::Errc::io_error);
+    INFRA_CHECK(sync.error().message == "injected sync failure");
+}
+
+ 
+void TestConcurrentAppendPerHandle() {
+    TemporaryDirectory temporary;
+    infra::io::NativeFileSystem file_system;
+    const auto path = temporary.Path() / "concurrent-append.bin";
+
+    auto writer_result = file_system.OpenWrite(path, infra::io::WriteMode::truncate);
+    INFRA_CHECK(writer_result);
+    auto writer = std::move(*writer_result);
+
+    constexpr int producer_count = 4;
+    constexpr int appends_per_producer = 128;
+    std::atomic<int> failed_appends{0};
+    std::vector<std::thread> producers;
+    for (int producer = 0; producer < producer_count; ++producer) {
+        producers.emplace_back([&] {
+            for (int index = 0; index < appends_per_producer; ++index) {
+                if (!writer->Append(infra::AsBytes("x"))) {
+                    failed_appends.fetch_add(1, std::memory_order_relaxed);
+                }
+            }
+        });
+    }
+    for (auto& producer : producers) producer.join();
+
+    INFRA_CHECK(failed_appends.load(std::memory_order_relaxed) == 0);
+    INFRA_CHECK(writer->Size() == producer_count * appends_per_producer);
+    INFRA_CHECK(writer->Sync());
+
+    auto reader_result = file_system.OpenRead(path);
+    INFRA_CHECK(reader_result);
+    auto reader = std::move(*reader_result);
+    INFRA_CHECK(reader->Size() == producer_count * appends_per_producer);
+    const auto data = ReadAll(*reader);
+    INFRA_CHECK(data.size() == producer_count * appends_per_producer);
+    INFRA_CHECK(std::all_of(data.begin(), data.end(), [](char value) { return value == 'x'; }));
+}
+
+void TestInterprocessLockContract() {
+    TemporaryDirectory temporary;
+    infra::io::NativeFileSystem file_system;
+    const auto lock_path = temporary.Path() / "LOCK";
+
+    auto first_result = file_system.AcquireExclusive(lock_path);
+    INFRA_CHECK(first_result);
+    auto first = std::move(*first_result);
+
+    auto second = file_system.AcquireExclusive(lock_path);
+    INFRA_CHECK(!second);
+    INFRA_CHECK(second.error().code == infra::Errc::busy);
+
+    INFRA_CHECK(first->Release());
+    auto third = file_system.AcquireExclusive(lock_path);
+    INFRA_CHECK(third);
+    INFRA_CHECK((*third)->Release());
+}
+} // namespace
+
+int main() {
+    try {
+        TestFileHandlesAndRandomAccess();
+        TestPathOperationsAndDirectoryDurability();
+        TestMissingFilesAndErrorPropagation();
+        TestConcurrentAppendPerHandle();
+        TestInterprocessLockContract();
+        std::cout << "infra_io_tests: PASS\n";
+        return 0;
+    } catch (const std::exception& exception) {
+        std::cerr << "infra_io_tests: FAIL: " << exception.what() << '\n';
+        return 1;
+    }
+}

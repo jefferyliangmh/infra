@@ -1,0 +1,81 @@
+# 文件系统组件契约
+
+本模块把路径命名空间、打开的文件句柄、目录操作和进程间锁拆成独立能力面。调用方只依赖自己实际需要的接口，不通过一个巨大的 `IFileSystem` 抽象获得全部方法。
+
+## 1. 模块边界
+
+| 接口 | 职责 |
+|---|---|
+| `IFileAccess` | 创建只读句柄、创建/追加可写句柄 |
+| `IReadableFile` | 按偏移读取与打开时的长度快照 |
+| `IWritableFile` | 按偏移写入、追加、Flush、Sync |
+| `IFileOperations` | 文件存在性、长度、删除、截断、原子替换、硬链接 |
+| `IDirectoryAccess` | 创建目录、枚举直接子项、同步目录项 |
+| `IFileLockProvider` | 非阻塞获取独占进程间锁 |
+| `IFileLock` | RAII 锁所有权与显式 Release |
+
+`NativeFileSystem` 仅是平台装配对象，同时实现这些能力接口。业务模块接收窄接口引用，不应依赖具体 NativeFileSystem 类型。
+
+## 2. 路径和错误
+
+- API 使用 `std::filesystem::path`，由调用方按目标平台的 native path 规则构造路径。
+- 文件不存在由 `Errc::not_found` 表示；存在性查询返回 `Result<bool>`，权限/I/O 错误不会被吞成 false。
+- 权限拒绝、锁冲突、平台不支持、偏移越界分别使用独立错误码。
+- Error 同时保留诊断文本和系统 `std::error_code`；上层不得只看文本做错误分支。
+- ListChildren 返回直接子项名称，按字典序排序；失败不返回部分列表。
+
+## 3. Reader 契约
+
+- 打开时快照文件长度；`Size()` 返回该快照。
+- `ReadAt(offset, destination)` 最多读取 destination.size() 字节，返回实际字节数；0 表示 EOF。
+- 同一 reader 支持多个线程并发 `ReadAt`，读请求相互独立。
+- 如果文件在 reader 打开后被其它句柄截断，读取仍可能提前短读；不得把短读直接解释为数据损坏。
+
+## 4. Writer 契约
+
+- 每个 writer 句柄内部串行化 WriteAt、Append、Flush、Sync 和 Size。
+- Append 只保证同一句柄内的追加顺序；两个独立打开的 append writer 不承诺跨句柄原子追加。
+- OpenWrite(truncate) 会截断现有文件；OpenWrite(append) 保留数据并将逻辑追加偏移初始化为打开时长度。
+- WriteAt/Append 会循环处理短写，直到全部写完或遇到错误。错误时可能已有前缀写入；接口不承诺回滚。
+- Flush 只排空组件用户态缓冲到 OS，不承诺稳定存储；当前 NativeFileSystem 不做额外用户态缓冲，因此 Flush 是 no-op。
+- Sync 请求同步文件数据和所需元数据（POSIX fsync / Windows FlushFileBuffers）。它是持久性请求，不承诺绕过设备固件不诚实的写缓存。
+- Writer 析构只关闭句柄，不自动 Sync；调用者必须显式处理 Sync 错误。
+
+## 5. 路径级操作
+
+- AtomicReplace 对同一文件系统/卷内文件执行原子可见性替换；跨设备操作失败，不复制回退。
+- 原子替换与掉电持久性是两件事。调用者需要在替换后显式 SyncDirectory；跨目录替换需要考虑源、目标两个父目录的持久化。
+- TruncateFile 在返回成功前同步文件长度元数据；调用者仍需处理系统同步失败。
+- CreateHardLink 只建立第二个目录项，要求同卷/文件系统支持；不支持或跨卷失败应由上层明确回退复制。
+- RemoveFile 不递归，不接受目录。
+
+## 6. 目录同步能力
+
+`SyncDirectory` 返回 `DirectorySyncResult::synced` 或 `not_supported`：
+
+- POSIX 后端打开目录句柄并 fsync；成功返回 synced。
+- Windows 后端尝试用可写目录句柄调用 FlushFileBuffers。只有明确的 ERROR_INVALID_FUNCTION / ERROR_NOT_SUPPORTED 才返回 not_supported。
+- 无法打开目录句柄、ACL 拒绝、其它 I/O 错误必须作为 Error 传播，不能当作“不支持”。
+- not_supported 不等于成功持久化；上层必须按自己的 durability policy 决定是否接受降级。
+
+## 7. 文件锁生命周期
+
+- AcquireExclusive 创建/打开 lock file 并非阻塞地获取整个文件的独占锁。
+- 已被其它持有者锁定时返回 Errc::busy；不会无限等待。
+- 锁对象拥有底层句柄。显式 Release 可观察解锁/关闭错误；析构提供 best-effort 兜底。
+- lock file 本身不会自动删除，避免删除路径与等待进程打开同一 lock file 时产生锁对象分裂。
+- 锁对象的显式 Release/析构由单一所有者线程负责；不应并发释放同一个锁对象。
+
+## 8. 线程安全等级
+
+| 组件 | 等级 | 说明 |
+|---|---|---|
+| NativeFileSystem 的路径方法 | Thread-safe | 实例无可变共享状态；相同路径的并发操作仍由 OS 竞态规则决定 |
+| IReadableFile | Concurrent-read | 同一句柄可并发按偏移读取 |
+| IWritableFile | Thread-safe per handle | 同一句柄的操作内部串行；不同句柄无共享追加协调 |
+| IFileLock | Thread-confined release | 一个所有者负责 Release/析构 |
+| IDirectoryAccess | Thread-safe | 各请求独立；目录枚举不是跨时刻一致快照 |
+
+## 9. 不在本批范围内
+
+异步 I/O、内存映射、目录递归删除、符号链接策略、文件 watcher、权限/ACL 配置、预分配、直接 I/O、跨卷复制、目录树原子发布和硬实时持久性承诺暂不提供。它们必须按真实调用需求单独设计。

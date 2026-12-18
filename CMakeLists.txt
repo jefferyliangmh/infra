@@ -20,7 +20,7 @@ if((INFRA_ENABLE_ASAN_UBSAN OR INFRA_ENABLE_TSAN)
     message(FATAL_ERROR "Sanitizer configurations currently support GCC and Clang")
 endif()
 
-# Dependency direction: core <- memory; core + Threads <- concurrency.
+# Dependency direction: core <- memory / concurrency / io.
 add_library(infra_core INTERFACE)
 add_library(infra::core ALIAS infra_core)
 set_target_properties(infra_core PROPERTIES EXPORT_NAME core)
@@ -41,10 +41,30 @@ set_target_properties(infra_concurrency PROPERTIES EXPORT_NAME concurrency)
 target_link_libraries(infra_concurrency INTERFACE infra::core Threads::Threads)
 target_compile_features(infra_concurrency INTERFACE cxx_std_23)
 
+if(WIN32)
+    set(INFRA_NATIVE_IO_SOURCE src/platform/windows/native_file_system.cpp)
+elseif(UNIX)
+    set(INFRA_NATIVE_IO_SOURCE src/platform/posix/native_file_system.cpp)
+else()
+    message(FATAL_ERROR "infra::io currently supports Windows and POSIX platforms")
+endif()
+
+add_library(infra_io STATIC ${INFRA_NATIVE_IO_SOURCE})
+add_library(infra::io ALIAS infra_io)
+set_target_properties(infra_io PROPERTIES EXPORT_NAME io)
+target_include_directories(infra_io PUBLIC
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+    $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>)
+target_link_libraries(infra_io PUBLIC infra::core Threads::Threads)
+target_compile_features(infra_io PUBLIC cxx_std_23)
+set_target_properties(infra_io PROPERTIES
+    CXX_STANDARD 23 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
+
 add_library(infra_all INTERFACE)
 add_library(infra::infra ALIAS infra_all)
 set_target_properties(infra_all PROPERTIES EXPORT_NAME infra)
-target_link_libraries(infra_all INTERFACE infra::core infra::memory infra::concurrency)
+target_link_libraries(infra_all INTERFACE
+    infra::core infra::memory infra::concurrency infra::io)
 target_compile_features(infra_all INTERFACE cxx_std_23)
 
 if(INFRA_BUILD_TESTS)
@@ -72,6 +92,7 @@ if(INFRA_BUILD_TESTS)
     infra_add_component_test(infra_core_tests infra::core tests/test_core.cpp)
     infra_add_component_test(infra_memory_tests infra::memory tests/test_arena.cpp)
     infra_add_component_test(infra_concurrency_tests infra::concurrency tests/test_thread_pool.cpp)
+    infra_add_component_test(infra_io_tests infra::io tests/test_io.cpp)
 endif()
 
 if(INFRA_BUILD_EXAMPLES)
@@ -86,7 +107,8 @@ if(INFRA_BUILD_EXAMPLES)
 endif()
 
 install(DIRECTORY include/ DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
-install(TARGETS infra_core infra_memory infra_concurrency infra_all EXPORT infraTargets)
+install(TARGETS infra_core infra_memory infra_concurrency infra_io infra_all
+    EXPORT infraTargets)
 install(EXPORT infraTargets FILE infraTargets.cmake NAMESPACE infra::
     DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/infra)
 configure_package_config_file(cmake/infraConfig.cmake.in
