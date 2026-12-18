@@ -26,8 +26,8 @@ P1a 最终提交：`145284b99f6f349493941fefa12930e1df5a822e`；Actions run `502
 
 ## 延后
 
-- Logger/Metrics：定义多 sink、多 producer 的 backpressure 和关闭语义。
-- RateLimiter：定义公平性、取消、时钟可测性。
+- Logger/Metrics：已独立实现为 P1b observability（待 CI 验证）；异步队列、exporter 与动态注册仍延后。
+- RateLimiter：待单独设计公平性、stop-token 取消和可控时钟语义。
 - MPSC：独立参考模型、内存序、ABA 与节点回收审查。
 - RCU：domain/TLS/线程退出/延迟回收测试。
 - Cache：handle pin 生命周期与 eviction 模型。

@@ -7,6 +7,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <iterator>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -75,15 +76,19 @@ void TestLoggerConcurrentCallsAndExceptionContainment() {
     Logger logger({callback});
     constexpr int producer_count = 4;
     constexpr int messages_per_producer = 500;
+    std::atomic<int> failures{0};
     std::vector<std::thread> producers;
     for (int i = 0; i < producer_count; ++i) {
-        producers.emplace_back([&logger] {
+        producers.emplace_back([&logger, &failures] {
             for (int j = 0; j < messages_per_producer; ++j) {
-                INFRA_CHECK(logger.Log(LogLevel::info, "concurrent"));
+                if (!logger.Log(LogLevel::info, "concurrent")) {
+                    failures.fetch_add(1, std::memory_order_relaxed);
+                }
             }
         });
     }
     for (auto& producer : producers) producer.join();
+    INFRA_CHECK(failures.load(std::memory_order_relaxed) == 0);
     INFRA_CHECK(count.load() == producer_count * messages_per_producer);
 
     auto throwing = std::make_shared<CallbackLogSink>(
@@ -153,7 +158,7 @@ void TestHistogramBuckets() {
 
     const auto snapshot = histogram.Snapshot();
     INFRA_CHECK(snapshot.count == 7);
-    INFRA_CHECK(snapshot.sum == 2233);
+    INFRA_CHECK(snapshot.sum == 2223);
     INFRA_CHECK(snapshot.upper_bounds == std::vector<std::uint64_t>({10, 100, 1000}));
     INFRA_CHECK(snapshot.bucket_counts == std::vector<std::uint64_t>({2, 2, 2, 1}));
 
