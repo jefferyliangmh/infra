@@ -235,7 +235,7 @@ if(INFRA_BUILD_FUZZERS)
     endif()
 
     function(infra_add_fuzzer target source)
-        add_executable(${target} ${source})
+        add_executable(${target} ${source} ${ARGN})
         target_link_libraries(${target} PRIVATE infra::infra)
         target_compile_features(${target} PRIVATE cxx_std_23)
         target_compile_options(${target} PRIVATE
@@ -248,7 +248,11 @@ if(INFRA_BUILD_FUZZERS)
 
     infra_add_fuzzer(infra_fuzz_byte_codec fuzz/fuzz_byte_codec.cpp)
     infra_add_fuzzer(infra_fuzz_prefix_block fuzz/fuzz_prefix_block.cpp)
-    infra_add_fuzzer(infra_fuzz_compression_registry fuzz/fuzz_compression_registry.cpp)
+    # Compile the registry implementation as part of this instrumented target.
+    # Linking the normal STATIC archive alone would leave registry.cpp uninstrumented.
+    infra_add_fuzzer(infra_fuzz_compression_registry
+        fuzz/fuzz_compression_registry.cpp
+        src/compression/registry.cpp)
 endif()
 
 option(INFRA_BUILD_SOAK_TESTS "Build bounded concurrency soak tests" OFF)
