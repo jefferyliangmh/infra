@@ -23,3 +23,8 @@ jobs:
         run: cmake --build build-bench --target infra_benchmarks --parallel 2
       - name: Run microbenchmarks
         run: ./build-bench/infra_benchmarks
+      - name: Smoke test configurable benchmark options
+        run: |
+          ./build-bench/infra_benchmarks --rounds 2 --serial-iterations 5 --parallel-iterations 5 --raw-samples build-bench/raw-samples.csv > build-bench/configurable-run.csv
+          test "$(wc -l < build-bench/raw-samples.csv)" -gt 1
+          grep -q '^benchmark,threads,items,rounds,iterations,median_ns_op,p95_ns_op,median_ops_second build-bench/configurable-run.csv
