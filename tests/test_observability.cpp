@@ -1,0 +1,181 @@
+#include "infra/observability/logger.hpp"
+#include "infra/observability/metrics.hpp"
+#include "test_support.hpp"
+
+#include <atomic>
+#include <chrono>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <memory>
+#include <stdexcept>
+#include <string>
+#include <thread>
+#include <vector>
+
+namespace {
+class TemporaryFile final {
+public:
+    TemporaryFile() {
+        static std::atomic<unsigned long long> sequence{0};
+        const auto ticks = std::chrono::steady_clock::now().time_since_epoch().count();
+        path_ = std::filesystem::temp_directory_path() /
+            ("infra-log-test-" + std::to_string(ticks) + "-" +
+             std::to_string(sequence.fetch_add(1, std::memory_order_relaxed)) + ".log");
+    }
+    ~TemporaryFile() {
+        std::error_code ignored;
+        std::filesystem::remove(path_, ignored);
+    }
+    const std::filesystem::path& Path() const noexcept { return path_; }
+
+private:
+    std::filesystem::path path_;
+};
+
+class FailingSink final : public infra::observability::ILogSink {
+public:
+    infra::Status Write(
+        infra::observability::LogLevel,
+        std::string_view) override {
+        return infra::Fail(infra::Errc::io_error, "injected sink failure");
+    }
+};
+
+void TestLoggerLevelAndCallbackFanout() {
+    using namespace infra::observability;
+    std::atomic<int> info_count{0};
+    std::atomic<int> warning_count{0};
+    auto callback = std::make_shared<CallbackLogSink>(
+        [&info_count, &warning_count](LogLevel level, std::string_view message) {
+            if (message.empty()) throw std::runtime_error("empty log record");
+            if (level == LogLevel::info) info_count.fetch_add(1, std::memory_order_relaxed);
+            if (level == LogLevel::warning) warning_count.fetch_add(1, std::memory_order_relaxed);
+        });
+    Logger logger({callback}, LogLevel::warning);
+
+    INFRA_CHECK(logger.Log(LogLevel::info, "filtered"));
+    INFRA_CHECK(logger.Log(LogLevel::warning, "warning event"));
+    INFRA_CHECK(info_count.load() == 0);
+    INFRA_CHECK(warning_count.load() == 1);
+
+    logger.SetMinimumLevel(LogLevel::info);
+    INFRA_CHECK(logger.Log(LogLevel::info, "visible"));
+    INFRA_CHECK(info_count.load() == 1);
+    INFRA_CHECK(logger.Flush());
+}
+
+void TestLoggerConcurrentCallsAndExceptionContainment() {
+    using namespace infra::observability;
+    std::atomic<std::uint64_t> count{0};
+    auto callback = std::make_shared<CallbackLogSink>(
+        [&count](LogLevel, std::string_view) {
+            count.fetch_add(1, std::memory_order_relaxed);
+        });
+    Logger logger({callback});
+    constexpr int producer_count = 4;
+    constexpr int messages_per_producer = 500;
+    std::vector<std::thread> producers;
+    for (int i = 0; i < producer_count; ++i) {
+        producers.emplace_back([&logger] {
+            for (int j = 0; j < messages_per_producer; ++j) {
+                INFRA_CHECK(logger.Log(LogLevel::info, "concurrent"));
+            }
+        });
+    }
+    for (auto& producer : producers) producer.join();
+    INFRA_CHECK(count.load() == producer_count * messages_per_producer);
+
+    auto throwing = std::make_shared<CallbackLogSink>(
+        [](LogLevel, std::string_view) { throw std::runtime_error("callback error"); });
+    Logger resilient({throwing, callback});
+    const auto status = resilient.Log(LogLevel::error, "fanout");
+    INFRA_CHECK(!status);
+    INFRA_CHECK(status.error().code == infra::Errc::internal_error);
+    // A failed sink does not prevent later sinks from receiving the record.
+    INFRA_CHECK(count.load() == producer_count * messages_per_producer + 1);
+}
+
+void TestFileLogSink() {
+    using namespace infra::observability;
+    TemporaryFile temporary;
+    auto opened = FileLogSink::Open(temporary.Path());
+    INFRA_CHECK(opened.has_value());
+
+    Logger logger({*opened}, LogLevel::info);
+    INFRA_CHECK(logger.Log(LogLevel::info, "hello"));
+    INFRA_CHECK(logger.Log(LogLevel::warning, "careful"));
+    INFRA_CHECK(logger.Flush());
+
+    opened->reset();
+    std::ifstream input(temporary.Path(), std::ios::binary);
+    INFRA_CHECK(input.good());
+    const std::string contents(
+        (std::istreambuf_iterator<char>(input)), std::istreambuf_iterator<char>());
+    INFRA_CHECK(contents.find("[infra][INFO] hello\n") != std::string::npos);
+    INFRA_CHECK(contents.find("[infra][WARN] careful\n") != std::string::npos);
+    INFRA_CHECK(!FileLogSink::Open(temporary.Path() / "missing" / "out.log"));
+}
+
+void TestCounterAndGauge() {
+    using namespace infra::observability;
+    Counter counter;
+    Gauge gauge;
+
+    constexpr int producer_count = 4;
+    constexpr int iterations = 10000;
+    std::vector<std::thread> producers;
+    for (int i = 0; i < producer_count; ++i) {
+        producers.emplace_back([&counter] {
+            for (int j = 0; j < iterations; ++j) counter.Increment();
+        });
+    }
+    for (auto& producer : producers) producer.join();
+    INFRA_CHECK(counter.Value() == producer_count * iterations);
+
+    counter.Reset();
+    INFRA_CHECK(counter.Value() == 0);
+    gauge.Set(10);
+    gauge.Add(-3);
+    INFRA_CHECK(gauge.Value() == 7);
+}
+
+void TestHistogramBuckets() {
+    using namespace infra::observability;
+    Histogram histogram({10, 100, 1000});
+    histogram.Observe(0);
+    histogram.Observe(10);
+    histogram.Observe(11);
+    histogram.Observe(100);
+    histogram.Observe(101);
+    histogram.Observe(1000);
+    histogram.Observe(1001);
+
+    const auto snapshot = histogram.Snapshot();
+    INFRA_CHECK(snapshot.count == 7);
+    INFRA_CHECK(snapshot.sum == 2233);
+    INFRA_CHECK(snapshot.upper_bounds == std::vector<std::uint64_t>({10, 100, 1000}));
+    INFRA_CHECK(snapshot.bucket_counts == std::vector<std::uint64_t>({2, 2, 2, 1}));
+
+    histogram.Reset();
+    const auto empty = histogram.Snapshot();
+    INFRA_CHECK(empty.count == 0);
+    INFRA_CHECK(empty.sum == 0);
+    INFRA_CHECK(empty.bucket_counts == std::vector<std::uint64_t>({0, 0, 0, 0}));
+}
+} // namespace
+
+int main() {
+    try {
+        TestLoggerLevelAndCallbackFanout();
+        TestLoggerConcurrentCallsAndExceptionContainment();
+        TestFileLogSink();
+        TestCounterAndGauge();
+        TestHistogramBuckets();
+        std::cout << "infra_observability_tests: PASS\n";
+        return 0;
+    } catch (const std::exception& exception) {
+        std::cerr << "infra_observability_tests: FAIL: " << exception.what() << '\n';
+        return 1;
+    }
+}
