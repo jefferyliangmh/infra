@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <span>
 #include <utility>
 #include <vector>
@@ -17,6 +18,15 @@ public:
 
     void WriteBytes(std::span<const std::byte> bytes) {
         bytes_.insert(bytes_.end(), bytes.begin(), bytes.end());
+    }
+
+    // Writes a canonical varint32 byte count followed by the bytes. Returns
+    // false without modifying the writer if the field cannot be represented.
+    bool WriteLengthPrefixedBytes(std::span<const std::byte> bytes) {
+        if (bytes.size() > (std::numeric_limits<std::uint32_t>::max)()) return false;
+        WriteVarint32(static_cast<std::uint32_t>(bytes.size()));
+        WriteBytes(bytes);
+        return true;
     }
 
     void WriteU16LE(std::uint16_t value) {
@@ -76,6 +86,26 @@ public:
         const auto result = input_.subspan(position_, count);
         *value = result;
         position_ += count;
+        return true;
+    }
+
+    // Reads a varint32 length and its byte payload atomically. Oversized,
+    // truncated, malformed, or non-canonical fields leave cursor and output
+    // unchanged. The returned span borrows the reader's input.
+    bool ReadLengthPrefixedBytes(std::size_t max_size,
+                                 std::span<const std::byte>* value) noexcept {
+        if (value == nullptr) return false;
+        ByteReader probe(input_.subspan(position_));
+        std::uint32_t length = 0;
+        if (!probe.ReadVarint32(&length) ||
+            static_cast<std::size_t>(length) > max_size ||
+            static_cast<std::size_t>(length) > probe.Remaining()) {
+            return false;
+        }
+        const auto payload_offset = probe.Position();
+        const auto result = input_.subspan(position_ + payload_offset, length);
+        *value = result;
+        position_ += payload_offset + length;
         return true;
     }
 
