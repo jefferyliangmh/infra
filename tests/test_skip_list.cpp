@@ -1,6 +1,8 @@
 #include <atomic>
 #include <cstddef>
 #include <iostream>
+#include <functional>
+#include <utility>
 #include <memory_resource>
 #include <stdexcept>
 #include <string>
@@ -9,6 +11,15 @@
 
 #include "infra/containers/skip_list.hpp"
 #include "test_support.hpp"
+
+struct ReentrantValue final {
+    explicit ReentrantValue(std::function<void()> callback)
+        : on_destroy(std::move(callback)) {}
+    ~ReentrantValue() {
+        if (on_destroy) on_destroy();
+    }
+    std::function<void()> on_destroy;
+};
 
 int main() {
     try {
@@ -62,6 +73,21 @@ int main() {
         INFRA_CHECK(concurrent.Size() == 2000);
         for (int i = 0; i < 2000; i += 2) INFRA_CHECK(concurrent.Erase(i));
         INFRA_CHECK(concurrent.Size() == 1000);
+
+        infra::containers::SkipList<int, ReentrantValue> reentrant;
+        std::atomic<int> destructor_calls{0};
+        auto value = [&] {
+            return ReentrantValue([&] {
+                (void)reentrant.Size();
+                destructor_calls.fetch_add(1, std::memory_order_relaxed);
+            });
+        };
+        INFRA_CHECK(reentrant.Insert(1, value()));
+        INFRA_CHECK(reentrant.Erase(1));
+        INFRA_CHECK(reentrant.Insert(2, value()));
+        INFRA_CHECK(reentrant.Insert(3, value()));
+        reentrant.Clear();
+        INFRA_CHECK(destructor_calls.load(std::memory_order_relaxed) == 3);
         std::cout << "infra_containers_tests: PASS\\n";
         return 0;
     } catch (const std::exception& exception) {
