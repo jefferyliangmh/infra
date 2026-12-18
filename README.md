@@ -12,9 +12,9 @@
 | `infra::io` | 文件句柄、路径级文件操作、目录操作、进程锁 | P1a 验证通过 |
 | `infra::observability` | Logger sinks、Counter、Gauge、Histogram | P1b 验证通过 |
 | `infra::execution` | FIFO Token Bucket RateLimiter | P1c 验证通过 |
-| `infra::codec` | CRC32C、XXH64 | P2a 验证通过，P2b 实现候选 |
+| `infra::codec` | CRC32C、XXH64 | P2a/P2b 验证通过 |
 
-P0、P1a、P1b、P1c、P2a 已通过 Linux GCC、Linux Clang、Windows MSVC、ASan/UBSan、TSan 和三平台安装 consumer 验收。P2b XXH64 正在独立分支验证。
+P0、P1a、P1b、P1c、P2a、P2b 已通过 Linux GCC、Linux Clang、Windows MSVC、ASan/UBSan、TSan 和三平台安装 consumer 验收。P2b XXH64 验证报告见 [P2b 验证记录](docs/24-p2b-validation-record.md)。
 
 ## 技术要求
 
