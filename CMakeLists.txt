@@ -248,3 +248,22 @@ if(INFRA_BUILD_FUZZERS)
     infra_add_fuzzer(infra_fuzz_prefix_block fuzz/fuzz_prefix_block.cpp)
     infra_add_fuzzer(infra_fuzz_compression_registry fuzz/fuzz_compression_registry.cpp)
 endif()
+
+option(INFRA_BUILD_SOAK_TESTS "Build bounded concurrency soak tests" OFF)
+if(INFRA_BUILD_SOAK_TESTS)
+    add_executable(infra_soak_tests tests/soak/infra_soak_tests.cpp)
+    target_link_libraries(infra_soak_tests PRIVATE infra::infra)
+    target_compile_features(infra_soak_tests PRIVATE cxx_std_23)
+    set_target_properties(infra_soak_tests PROPERTIES
+        CXX_STANDARD 23 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
+
+    if(INFRA_ENABLE_ASAN_UBSAN)
+        target_compile_options(infra_soak_tests PRIVATE
+            -fsanitize=address,undefined -fno-omit-frame-pointer)
+        target_link_options(infra_soak_tests PRIVATE -fsanitize=address,undefined)
+    elseif(INFRA_ENABLE_TSAN)
+        target_compile_options(infra_soak_tests PRIVATE
+            -fsanitize=thread -fno-omit-frame-pointer)
+        target_link_options(infra_soak_tests PRIVATE -fsanitize=thread)
+    endif()
+endif()
