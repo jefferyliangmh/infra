@@ -3,6 +3,10 @@
 
 #include <Windows.h>
 
+#ifdef CreateHardLink
+#undef CreateHardLink
+#endif
+
 #include <algorithm>
 #include <cstdint>
 #include <cwchar>
