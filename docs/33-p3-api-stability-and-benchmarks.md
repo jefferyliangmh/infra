@@ -91,3 +91,17 @@ The first successful hosted Release run (workflow run 50259866327, Ubuntu 26.04,
 | Sharded-LRU lookup, 4,096 entries | 30,000 | 94.38 | 10,595,559 |
 
 This is a smoke-test baseline proving that the benchmark executable runs and emits measurements. It is not a statistically stable performance claim: runner CPU allocation, frequency scaling, background load, and compiler/toolchain revisions affect results. Repeat runs on the same runner class before drawing comparisons. The first run also exposed an ignored nodiscard result in benchmark setup; that warning was corrected in the follow-up commit.
+
+A second successful run after the benchmark warning cleanup (workflow run 50260011791, same Ubuntu 26.04 / GCC 15.2.0 class) reported:
+
+| Benchmark | Iterations | ns/op | ops/s |
+|---|---:|---:|---:|
+| CRC32C, 4 KiB | 30,000 | 361.92 | 2,763,027 |
+| XXH64, 4 KiB | 30,000 | 287.39 | 3,479,594 |
+| Varint32 encode/decode | 50,000 | 34.87 | 28,675,463 |
+| Prefix-block exact lookup, 4,096 entries | 30,000 | 281.56 | 3,551,688 |
+| Bloom query, 4,096 keys | 50,000 | 56.10 | 17,823,927 |
+| SkipList lookup, 4,096 entries | 30,000 | 115.13 | 8,685,735 |
+| Sharded-LRU lookup, 4,096 entries | 30,000 | 75.30 | 13,280,806 |
+
+The spread between these two hosted runs is itself evidence that CI is a smoke-test environment, not a stable benchmark lab. In particular, Bloom lookup moved in the opposite direction from most other cases. Keep both snapshots as raw observations; do not infer a regression or improvement from them.
