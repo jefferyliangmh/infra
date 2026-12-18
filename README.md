@@ -18,7 +18,7 @@
 | `infra::cache` | 泛型分片 LRU 缓存 | P2d 全矩阵验证通过 |
 | `infra::containers` | PMR 支持的泛型有序 SkipList | P2e 全矩阵与安装 consumer 验证通过 |
 | `infra::compression` | 可插拔压缩 Codec Registry 与输出大小策略 | P2f 全矩阵与 GCC/MSVC 安装 consumer 验证通过 |
-| `infra::encoding` | 有界字节读写、LE 定宽整数、varint 与长度前缀字段 | P2h 全矩阵与 GCC/MSVC 安装 consumer 验证通过 |
+| `infra::encoding` | 有界字节读写、LE 定宽整数、varint、长度前缀与重启式前缀压缩块 | P2i 实现候选，待 CI |
 
 P0、P1a、P1b、P1c 已通过 Linux GCC、Linux Clang、Windows MSVC、ASan/UBSan、TSan 和三平台安装 consumer 验收。P2a CRC32C 已通过 Linux GCC、Linux Clang、Windows MSVC、ASan/UBSan、TSan 和三平台安装 consumer 验收，记录见 [P2a 验证报告](docs/21-p2a-validation-record.md)。
 
@@ -53,7 +53,7 @@ target_link_libraries(app PRIVATE infra::infra)
 
 ## 设计规范与提取记录
 
-设计遵循高内聚低耦合、接口隔离、依赖倒置和显式生命周期契约，但不为形式上的模式增加空洞抽象。详见 [设计原则](docs/05-design-principles.md)、[模块架构](docs/06-architecture.md)、[文件系统契约](docs/10-filesystem-contracts.md)、[Observability 契约](docs/13-observability-contracts.md)、[RateLimiter 契约](docs/16-rate-limiter-contracts.md)、[CRC32C 契约](docs/19-crc32c-contracts.md)、[XXH64 契约](docs/22-xxh64-contracts.md)、[Bloom Filter 契约](docs/24-bloom-filter-contracts.md)、[Sharded LRU Cache 契约](docs/26-sharded-lru-cache-contracts.md)、[SkipList 契约](docs/28-skip-list-contracts.md)、[Compression Registry 契约](docs/29-compression-registry-contracts.md)、[Byte Encoding 契约](docs/30-byte-encoding-contracts.md)、[长度前缀字段契约](docs/31-length-delimited-byte-fields.md)。
+设计遵循高内聚低耦合、接口隔离、依赖倒置和显式生命周期契约，但不为形式上的模式增加空洞抽象。详见 [设计原则](docs/05-design-principles.md)、[模块架构](docs/06-architecture.md)、[文件系统契约](docs/10-filesystem-contracts.md)、[Observability 契约](docs/13-observability-contracts.md)、[RateLimiter 契约](docs/16-rate-limiter-contracts.md)、[CRC32C 契约](docs/19-crc32c-contracts.md)、[XXH64 契约](docs/22-xxh64-contracts.md)、[Bloom Filter 契约](docs/24-bloom-filter-contracts.md)、[Sharded LRU Cache 契约](docs/26-sharded-lru-cache-contracts.md)、[SkipList 契约](docs/28-skip-list-contracts.md)、[Compression Registry 契约](docs/29-compression-registry-contracts.md)、[Byte Encoding 契约](docs/30-byte-encoding-contracts.md)、[长度前缀字段契约](docs/31-length-delimited-byte-fields.md)、[重启式前缀压缩块契约](docs/32-prefix-compressed-byte-blocks.md)。
 
 源项目构建标准为 C++20；infra 统一采用 C++23。来源仓库无仓库级许可证声明，因此各批次独立重写，不复制源文件或第三方实现。
 
