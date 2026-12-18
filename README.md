@@ -16,7 +16,8 @@
 | `infra::hash` | XXH64 单条与批量哈希 | P2b 全矩阵验证通过 |
 | `infra::filter` | 内存态 Bloom Filter 构建与并发查询 | P2c 全矩阵验证通过 |
 | `infra::cache` | 泛型分片 LRU 缓存 | P2d 全矩阵验证通过 |
-| `infra::containers` | PMR 支持的泛型有序 SkipList | P2e 全矩阵与安装 consumer 验证通过 |\n| `infra::compression` | 可插拔压缩 Codec Registry 与输出大小策略 | P2f 实现候选，待 CI |
+| `infra::containers` | PMR 支持的泛型有序 SkipList | P2e 全矩阵与安装 consumer 验证通过 |
+| `infra::compression` | 可插拔压缩 Codec Registry 与输出大小策略 | P2f 全矩阵与 GCC/MSVC 安装 consumer 验证通过 |
 
 P0、P1a、P1b、P1c 已通过 Linux GCC、Linux Clang、Windows MSVC、ASan/UBSan、TSan 和三平台安装 consumer 验收。P2a CRC32C 已通过 Linux GCC、Linux Clang、Windows MSVC、ASan/UBSan、TSan 和三平台安装 consumer 验收，记录见 [P2a 验证报告](docs/21-p2a-validation-record.md)。
 
