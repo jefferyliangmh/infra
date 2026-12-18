@@ -22,7 +22,7 @@ jobs:
           - compiler: g++
             tsan: OFF
             duration: 5
-          - compiler: clang++
+          - compiler: g++
             tsan: ON
             duration: 3
     steps:
