@@ -10,12 +10,12 @@
 | `infra::memory` | Arena | 首批验证通过 |
 | `infra::concurrency` | 有界 ThreadPool | 首批验证通过 |
 | `infra::io` | 文件句柄、路径级文件操作、目录操作、进程锁 | P1a 验证通过 |
-| `infra::observability` | Logger sinks、Counter、Gauge、Histogram | P1b 实现候选，待 CI |
+| `infra::observability` | Logger sinks、Counter、Gauge、Histogram | P1b 验证通过 |
 | `infra::execution` | RateLimiter 等执行原语 | 设计中 |
 | `infra::cache` | 泛型分片缓存 | 计划中 |
 | `infra::codec` | CRC32C / Hash / ByteCodec | 计划中 |
 
-P0 已通过 Linux GCC、Linux Clang、Windows MSVC、ASan/UBSan、TSan 和三平台安装 consumer 验收。P1a 文件系统已通过同一验证矩阵。P1b Observability 正在独立分支验证。
+P0、P1a、P1b 已通过 Linux GCC、Linux Clang、Windows MSVC、ASan/UBSan、TSan 和三平台安装 consumer 验收。P1c RateLimiter 正在独立设计，尚未实现。
 
 ## 技术要求
 
