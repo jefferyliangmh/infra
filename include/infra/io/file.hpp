@@ -33,7 +33,7 @@ public:
     // not promise stable storage. Sync requests durable file-data/metadata sync.
     [[nodiscard]] virtual Status Flush() = 0;
     [[nodiscard]] virtual Status Sync() = 0;
-    [[nodiscard]] virtual std::uint64_t Size() const noexcept = 0;
+    [[nodiscard]] virtual std::uint64_t Size() const = 0;
 };
 
 } // namespace infra::io

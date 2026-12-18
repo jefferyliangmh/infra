@@ -97,7 +97,7 @@ public:
         return completed;
     }
 
-    std::uint64_t Size() const noexcept override { return size_; }
+    std::uint64_t Size() const override { return size_; }
 
 private:
     int descriptor_;
@@ -185,9 +185,9 @@ private:
 class PosixFileLock final : public IFileLock {
 public:
     explicit PosixFileLock(int descriptor) noexcept : descriptor_(descriptor) {}
-    ~PosixFileLock() override { (void)Release(); }
+    ~PosixFileLock() override { try { (void)Release(); } catch (...) {} }
 
-    Status Release() noexcept override {
+    Status Release() override {
         if (descriptor_ < 0) return {};
         const int descriptor = descriptor_;
         descriptor_ = -1;
@@ -400,8 +400,12 @@ Result<DirectorySyncResult> NativeFileSystem::SyncDirectory(
     if (::fsync(descriptor) != 0) {
         const int saved = errno;
         (void)::close(descriptor);
-#ifdef EINVAL
-        if (saved == EINVAL) return DirectorySyncResult::not_supported;
+if (saved == EINVAL) return DirectorySyncResult::not_supported;
+#ifdef ENOTSUP
+        if (saved == ENOTSUP) return DirectorySyncResult::not_supported;
+#endif
+#ifdef EOPNOTSUPP
+        if (saved == EOPNOTSUPP) return DirectorySyncResult::not_supported;
 #endif
         return PosixError("fsync directory", directory, saved);
     }

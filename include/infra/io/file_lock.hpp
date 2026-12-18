@@ -12,7 +12,7 @@ namespace infra::io {
 class IFileLock {
 public:
     virtual ~IFileLock() = default;
-    [[nodiscard]] virtual Status Release() noexcept = 0;
+    [[nodiscard]] virtual Status Release() = 0;
 };
 
 class IFileLockProvider {

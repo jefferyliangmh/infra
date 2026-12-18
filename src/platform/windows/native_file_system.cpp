@@ -30,10 +30,8 @@ std::unexpected<Error> WindowsError(const char* operation, DWORD value) {
 
 std::unexpected<Error> WindowsError(
     const char* operation, const std::filesystem::path& path, DWORD value) {
-    return Fail(MapWindowsError(value),
-                std::string(operation) + ": " + path.u8string().empty()
-                    ? std::string(operation)
-                    : std::string(operation) + ": " + path.string(),
+    (void)path; // Keep diagnostics encoding-independent; system_error carries the OS detail.
+    return Fail(MapWindowsError(value), operation,
                 std::error_code(static_cast<int>(value), std::system_category()));
 }
 
@@ -85,7 +83,7 @@ public:
         return completed;
     }
 
-    std::uint64_t Size() const noexcept override { return size_; }
+    std::uint64_t Size() const override { return size_; }
 
 private:
     HANDLE handle_{INVALID_HANDLE_VALUE};
@@ -180,7 +178,7 @@ private:
 class WindowsFileLock final : public IFileLock {
 public:
     explicit WindowsFileLock(HANDLE handle) noexcept : handle_(handle) {}
-    ~WindowsFileLock() override { (void)Release(); }
+    ~WindowsFileLock() override { try { (void)Release(); } catch (...) {} }
 
     Status Lock() {
         if (handle_ == INVALID_HANDLE_VALUE) return Fail(Errc::internal_error, "invalid lock handle");
@@ -193,7 +191,7 @@ public:
         return WindowsError("LockFileEx", saved);
     }
 
-    Status Release() noexcept override {
+    Status Release() override {
         if (handle_ == INVALID_HANDLE_VALUE) return {};
         Status result{};
         if (locked_ && !::UnlockFileEx(handle_, 0, MAXDWORD, MAXDWORD, &overlapped_)) {
