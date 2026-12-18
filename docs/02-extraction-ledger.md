@@ -1,30 +1,33 @@
 # 提取台账
 
-## 本批实现
+## 已实现
 
 | 组件 | 来源 | infra 产物 | 状态 |
 |---|---|---|---|
-| Error / Result | include/lsm/status.h | include/infra/core/error.hpp | 首版实现，CI 通过 |
-| ByteView | include/lsm/slice.h | include/infra/core/byte_view.hpp | 首版实现，CI 通过 |
-| Buffer | Slice 借用语义配套 | include/infra/core/buffer.hpp | 新设计，CI 通过 |
-| Arena | include/lsm/arena.h | include/infra/memory/arena.hpp | 独立重写，CI 通过 |
-| ThreadPool | include/lsm/util/thread_pool.h + src/util/thread_pool.cpp | include/infra/concurrency/thread_pool.hpp | 独立重写，CI 通过 |
+| Error / Result | include/lsm/status.h | include/infra/core/error.hpp | P0 CI 通过 |
+| ByteView | include/lsm/slice.h | include/infra/core/byte_view.hpp | P0 CI 通过 |
+| Buffer | Slice 借用语义配套 | include/infra/core/buffer.hpp | P0 CI 通过 |
+| Arena | include/lsm/arena.h | include/infra/memory/arena.hpp | P0 CI 通过 |
+| ThreadPool | include/lsm/util/thread_pool.h + src/util/thread_pool.cpp | include/infra/concurrency/thread_pool.hpp | P0 CI 通过 |
+| File handles | include/lsm/env.h / env_posix.cpp / env_win.cpp | include/infra/io/file*.hpp | P1 实现候选，待 CI |
+| Directory operations | include/lsm/env.h / env_posix.cpp / env_win.cpp | include/infra/io/directory_access.hpp | P1 实现候选，待 CI |
+| Process lock | include/lsm/env.h / env_posix.cpp / env_win.cpp | include/infra/io/file_lock.hpp | P1 实现候选，待 CI |
 
-验证记录：实现提交 `a65ddcda4627768ae789f78b648eea5a31267c3f`，GitHub Actions run `50224209624`，所有 job 成功；详见 [验证记录](09-validation-record.md)。
+P1 实现提交：`c5bbfe199915cc82b0ba143f01e8e1a437c9690b`（之后的修订提交会记录在 P1 PR 中）。
 
-每个模块拥有独立 CTest 目标：infra_core_tests、infra_memory_tests、infra_concurrency_tests。安装包另有独立 consumer smoke test。
+## P1 的接口隔离与平台差异
 
-## 有意修正
-
-- Arena OOM 不再 abort；新增对齐和溢出检查。
-- Arena Create 限制平凡析构类型，避免 bulk release 跳过析构。
-- ThreadPool 无界队列改为有界；新增非阻塞 TrySubmit、可取消的 Submit。
-- Shutdown 明确 drain/cancel_pending；阻止 worker 自我 join/满队列递归等待。
+- 文件句柄、文件元数据/命名操作、目录操作和锁提供者是不同接口面。
+- POSIX 使用 pread/pwrite/fsync/flock；Windows 使用位置文件指针+同步 ReadFile/WriteFile、FlushFileBuffers、LockFileEx。
+- 同一 reader 支持并发位置读；writer 每句柄串行化；不同 writer 句柄不承诺原子追加。
+- AtomicReplace 只承诺同卷/同文件系统原子可见性，目录持久性必须单独 SyncDirectory。
+- Windows 目录 Flush 明确返回 synced/not_supported；ACL 与 I/O 错误仍然失败。
+- 目录列表出错不返回部分结果；硬链接只提供原语，不自动进行跨卷复制回退。
 
 ## 延后
 
-- FileSystem：先建立读/写/文件锁/目录同步/原子替换的窄接口和平台能力矩阵。
 - RateLimiter：定义公平性、取消、时钟可测性。
+- Logger/Metrics：定义多 sink、多 producer 的 backpressure 和关闭语义。
 - MPSC：独立参考模型、内存序、ABA 与节点回收审查。
 - RCU：domain/TLS/线程退出/延迟回收测试。
 - Cache：handle pin 生命周期与 eviction 模型。
