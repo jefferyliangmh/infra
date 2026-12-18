@@ -220,8 +220,11 @@ void TestByteSlicesAndRelease() {
 
     auto storage = std::move(writer).Release();
     INFRA_CHECK(storage.size() == 3);
-    writer.Clear();
-    INFRA_CHECK(writer.Empty());
+
+    // Reinitialize a moved-from writer before using it again.
+    writer = ByteWriter{};
+    writer.WriteBytes(input);
+    INFRA_CHECK(writer.Size() == input.size());
 }
 } // namespace
 
