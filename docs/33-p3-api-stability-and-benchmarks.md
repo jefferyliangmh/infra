@@ -1,0 +1,77 @@
+# P3 API stability review and performance benchmarks
+
+## Scope and compatibility position
+
+This review covers the public headers present at the P2i baseline and the P3 integration surface. The project is currently version 0.1.0; APIs are not yet declared stable and no cross-version ABI guarantee is made. Before a 1.0 release, names, error models, ownership rules, and thread-safety contracts should be reviewed together rather than stabilized module by module.
+
+The review is contract-focused: ownership and lifetime, exception behavior, concurrency, bounds checking, dependency direction, and whether the public declarations match implementation behavior.
+
+## Cross-module integration contract
+
+tests/test_integration.cpp exercises one complete data path without adding a database-specific file format:
+
+1. Build a sorted key/value block with infra::encoding::PrefixBlockBuilder.
+2. Build an immutable membership filter with infra::filter::BloomFilterBuilder.
+3. Insert the same keys into infra::containers::SkipList.
+4. Compress the encoded block through the pluggable infra::compression::Registry using a test-only RLE codec.
+5. Compute CRC32C and XXH64 over the original encoded bytes.
+6. Decompress with explicit expected-size and maximum-output bounds.
+7. Verify byte-for-byte equality and both checksums, parse the prefix block, query the Bloom filter, and find each key in the skip list.
+8. Verify that a decompression output limit is rejected.
+
+The test codec is local to the test executable. No third-party compression implementation or persistent record framing is introduced.
+
+## Public API review
+
+### Ownership and lifetime
+
+- infra::ByteView, ByteReader, and PrefixBlockReader are borrowed views. Their backing storage must remain alive and stable for the duration of use; PrefixBlockReader::Find returns a borrowed value span.
+- ByteWriter and PrefixBlockBuilder own their accumulated byte storage. A view returned by ByteWriter::View() is invalidated by mutating or releasing the writer.
+- ShardedLRUCache owns cache entries but returns shared_ptr<const Value> handles; a handle remains valid after erase, replacement, or eviction.
+- SkipList owns nodes through its supplied PMR resource. The resource must outlive the list. Snapshot() returns copies and does not expose internal node pointers or iterators.
+- compression::Registry retains registered codecs through shared_ptr<const Codec>. The codec object must honor its own thread-safety contract when the same instance is called concurrently.
+
+### Concurrency
+
+- CRC32C and XXH64 are stateless and safe for concurrent calls.
+- A finished Bloom filter is immutable and safe for concurrent readers; its builder is single-writer.
+- SkipList serializes mutations and permits concurrent readers using shared_mutex; it is not lock-free or wait-free. Destruction requires exclusive ownership and must not race with any operation.
+- Cache synchronization is per shard. Capacity is divided among shards and unused capacity is not borrowed by other shards.
+- Registry lookup/registration uses a shared mutex. Codec implementations are called after the registry lock is released; custom codecs must independently be safe for concurrent calls if shared by concurrent operations.
+- Byte readers/writers and prefix-block builders/readers do not provide internal synchronization.
+
+### Exceptions and error reporting
+
+- std::expected reports domain errors from the compression registry; allocation failures and exceptions thrown by custom codec implementations may still propagate.
+- Boolean-returning byte and prefix-block operations report malformed input, bounds, or ordering failures. They are not noexcept where vector growth or output copying can allocate.
+- Container operations may propagate exceptions from user-provided key/value/comparator/hash operations and memory allocation.
+- Lock acquisition may throw std::system_error. The P3 review removed incorrect noexcept declarations from SkipList::Clear, Size, and Empty, which acquire a shared_mutex. The destructor now performs its cleanup without acquiring a lock; concurrent destruction remains outside the object contract.
+
+### Noted API constraints retained for this pre-1.0 stage
+
+- ShardedLRUCache uses default-constructed Hash objects for shard selection and map storage. Custom stateful hashers are therefore not supported by the current constructor; use a stateless, default-constructible hasher. This should be reconsidered before 1.0 if stateful hashers are a requirement.
+- The cache capacity is a hard per-shard partition, not a globally borrowable pool. This trades utilization flexibility for avoiding a global capacity lock.
+- BloomFilterBuilder buffers one 64-bit hash per inserted key until Finish() determines the final bit-array size.
+- A custom compression codec is contractually required not to emit more than max_output_size during decompression. The registry checks the returned size but cannot prevent a non-conforming codec from allocating excessively before returning.
+- PrefixBlockReader validates the complete block at construction; construction can allocate while storing restart keys and may throw on allocation failure.
+
+These are explicit limitations, not claims that the APIs provide stronger guarantees than they do.
+
+## Benchmark methodology
+
+Build and run the opt-in benchmark target with:
+
+    cmake -S . -B build-bench -DCMAKE_BUILD_TYPE=Release -DINFRA_BUILD_TESTS=OFF -DINFRA_BUILD_EXAMPLES=OFF -DINFRA_BUILD_BENCHMARKS=ON
+    cmake --build build-bench --target infra_benchmarks --parallel
+    ./build-bench/infra_benchmarks
+
+The runner reports CSV columns benchmark,iterations,ns_per_op,ops_per_second and prints the compiler version plus workload metadata. It covers CRC32C and XXH64 over 4 KiB, varint encode/decode, prefix-block exact lookup, Bloom-filter lookup, skip-list lookup, and sharded-LRU lookup. Inputs and iteration counts are fixed in source to make runs comparable.
+
+A GitHub Actions workflow runs the benchmark in a Release Linux GCC environment on pull requests and integration-branch pushes. Results are diagnostic logs, not pass/fail performance thresholds. Shared hosted runners are noisy; compare repeated runs on the same runner class and compiler, and do not treat a single CI run as a portable performance claim. The suite currently measures module operations, not a full LSM workload or a statistically rigorous cross-machine benchmark.
+
+## Validation checklist
+
+- [ ] Cross-module integration test passes on Linux GCC, Linux Clang, Windows MSVC, ASan/UBSan, and TSan.
+- [ ] Installed package consumer still configures, builds, and tests.
+- [ ] Release benchmark target builds and the benchmark workflow records results.
+- [ ] API findings and remaining pre-1.0 constraints are reflected in public documentation.
