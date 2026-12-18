@@ -80,7 +80,10 @@ Selected lifetime hazards are warnings-as-errors; other enabled checks remain
 visible diagnostics until the baseline is deliberately tightened.
 
 The analysis job is one additional job in the existing Main CI workflow; it
-does not create a separate workflow or a second pull-request trigger.
+does not create a separate workflow or a second pull-request trigger. Fuzz,
+soak, and benchmark workflows run on integration-branch pushes (rather than
+also running on the corresponding pull_request event), avoiding duplicate
+execution for the same branch commit.
 
 ## 4. Release process
 

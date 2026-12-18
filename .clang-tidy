@@ -7,5 +7,5 @@ Checks: >
   modernize-use-nullptr,
   modernize-use-override
 WarningsAsErrors: 'bugprone-dangling-handle,bugprone-use-after-move'
-HeaderFilterRegex: '^(include/infra|src|tests|benchmarks|examples)/'
+HeaderFilterRegex: '.*/(include/infra|src|tests|benchmarks|examples)/'
 FormatStyle: file

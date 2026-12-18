@@ -1,7 +1,6 @@
 name: infra-soak
 
 on:
-  pull_request:
   push:
     branches:
       - 'integration/**'

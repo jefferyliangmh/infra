@@ -1,7 +1,6 @@
 name: infra-fuzz
 
 on:
-  pull_request:
   push:
     branches:
       - 'integration/**'
