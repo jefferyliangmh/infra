@@ -46,7 +46,7 @@ find_package(infra CONFIG REQUIRED)
 target_link_libraries(app PRIVATE infra::infra)
 ```
 
-也可以按需只链接具体模块 target：`infra::core`、`infra::memory`、`infra::concurrency`、`infra::io`、`infra::observability`、`infra::execution` 、`infra::codec`、`infra::hash` 或 `infra::filter`。
+也可以按需只链接具体模块 target：`infra::core`、`infra::memory`、`infra::concurrency`、`infra::io`、`infra::observability`、`infra::execution` 、`infra::codec`、`infra::hash`、`infra::filter` 或 `infra::cache`。
 
 ## 设计规范与提取记录
 
