@@ -99,11 +99,22 @@ target_compile_features(infra_hash PUBLIC cxx_std_23)
 set_target_properties(infra_hash PROPERTIES
     CXX_STANDARD 23 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
 
+add_library(infra_filter STATIC src/filter/bloom_filter.cpp)
+add_library(infra::filter ALIAS infra_filter)
+set_target_properties(infra_filter PROPERTIES EXPORT_NAME filter)
+target_include_directories(infra_filter PUBLIC
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+    $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>)
+target_link_libraries(infra_filter PUBLIC infra::core infra::hash)
+target_compile_features(infra_filter PUBLIC cxx_std_23)
+set_target_properties(infra_filter PROPERTIES
+    CXX_STANDARD 23 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
+
 add_library(infra_all INTERFACE)
 add_library(infra::infra ALIAS infra_all)
 set_target_properties(infra_all PROPERTIES EXPORT_NAME infra)
 target_link_libraries(infra_all INTERFACE
-    infra::core infra::memory infra::concurrency infra::io infra::observability infra::execution infra::codec infra::hash)
+    infra::core infra::memory infra::concurrency infra::io infra::observability infra::execution infra::codec infra::hash infra::filter)
 target_compile_features(infra_all INTERFACE cxx_std_23)
 
 if(INFRA_BUILD_TESTS)
@@ -136,6 +147,7 @@ if(INFRA_BUILD_TESTS)
     infra_add_component_test(infra_execution_tests infra::execution tests/test_rate_limiter.cpp)
     infra_add_component_test(infra_codec_tests infra::codec tests/test_crc32c.cpp)
     infra_add_component_test(infra_hash_tests infra::hash tests/test_xxh64.cpp)
+    infra_add_component_test(infra_filter_tests infra::filter tests/test_bloom_filter.cpp)
 endif()
 
 if(INFRA_BUILD_EXAMPLES)
@@ -150,7 +162,7 @@ if(INFRA_BUILD_EXAMPLES)
 endif()
 
 install(DIRECTORY include/ DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
-install(TARGETS infra_core infra_memory infra_concurrency infra_io infra_observability infra_execution infra_codec infra_hash infra_all
+install(TARGETS infra_core infra_memory infra_concurrency infra_io infra_observability infra_execution infra_codec infra_hash infra_filter infra_all
     EXPORT infraTargets)
 install(EXPORT infraTargets FILE infraTargets.cmake NAMESPACE infra::
     DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/infra)
