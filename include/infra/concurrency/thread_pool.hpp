@@ -80,6 +80,7 @@ public:
     [[nodiscard]] Status Submit(Task task, std::stop_token stop = {}) {
         if (!task) return Fail(Errc::invalid_argument, "empty task");
         std::unique_lock lock(mutex_);
+        std::unique_lock lock(mutex_);
         if (active_pool_ == this && tasks_.size() >= queue_capacity_)
             return Fail(Errc::would_deadlock, "worker cannot block on its own full queue");
 
