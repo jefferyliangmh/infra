@@ -41,7 +41,8 @@ public:
                       Compare compare = Compare{})
         : allocator_(resource), compare_(std::move(compare)) {}
 
-    ~SkipList() { Clear(); }
+    // Destruction requires exclusive ownership of the object; no lock is needed.
+    ~SkipList() { ClearUnlocked(); }
 
     SkipList(const SkipList&) = delete;
     SkipList& operator=(const SkipList&) = delete;
@@ -110,24 +111,17 @@ public:
         return true;
     }
 
-    void Clear() noexcept {
+    void Clear() {
         std::unique_lock lock(mutex_);
-        Node* current = head_[0];
-        while (current) {
-            Node* next = current->next[0];
-            DestroyNode(current);
-            current = next;
-        }
-        head_.fill(nullptr);
-        size_ = 0;
+        ClearUnlocked();
     }
 
-    [[nodiscard]] std::size_t Size() const noexcept {
+    [[nodiscard]] std::size_t Size() const {
         std::shared_lock lock(mutex_);
         return size_;
     }
 
-    [[nodiscard]] bool Empty() const noexcept { return Size() == 0; }
+    [[nodiscard]] bool Empty() const { return Size() == 0; }
 
     // Returns a stable, ordered copy; iteration never exposes internal nodes.
     [[nodiscard]] std::vector<std::pair<Key, Value>> Snapshot() const {
@@ -170,6 +164,17 @@ private:
             x >>= 2;
         }
         return height;
+    }
+
+    void ClearUnlocked() noexcept {
+        Node* current = head_[0];
+        while (current) {
+            Node* next = current->next[0];
+            DestroyNode(current);
+            current = next;
+        }
+        head_.fill(nullptr);
+        size_ = 0;
     }
 
     void DestroyNode(Node* node) noexcept {
