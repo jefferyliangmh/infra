@@ -42,14 +42,19 @@ public:
         if (!value || charge == 0) return false;
         Shard& shard = ShardFor(key);
         if (charge > shard.capacity) return false;
+        // Keep removed values alive until after the shard lock is released.
+        std::vector<std::shared_ptr<const Value>> retired_values;
         std::lock_guard lock(shard.mutex);
+        retired_values.reserve(shard.entries.size());
         const auto existing = shard.entries.find(key);
         if (existing != shard.entries.end()) {
             shard.charge -= existing->second.charge;
+            retired_values.push_back(std::move(existing->second.value));
             shard.lru.erase(existing->second.lru_position);
             shard.entries.erase(existing);
         }
-        while (shard.charge > shard.capacity - charge) EvictLeastRecent(shard);
+        while (shard.charge > shard.capacity - charge)
+            EvictLeastRecent(shard, retired_values);
         auto lru_position = shard.lru.insert(shard.lru.begin(), key);
         try {
             const auto [it, inserted] = shard.entries.emplace(
@@ -69,19 +74,30 @@ public:
 
     [[nodiscard]] bool Erase(const Key& key) {
         Shard& shard = ShardFor(key);
-        std::lock_guard lock(shard.mutex);
-        const auto it = shard.entries.find(key);
-        if (it == shard.entries.end()) return false;
-        shard.charge -= it->second.charge;
-        shard.lru.erase(it->second.lru_position);
-        shard.entries.erase(it);
+        std::shared_ptr<const Value> retired_value;
+        {
+            std::lock_guard lock(shard.mutex);
+            const auto it = shard.entries.find(key);
+            if (it == shard.entries.end()) return false;
+            shard.charge -= it->second.charge;
+            retired_value = std::move(it->second.value);
+            shard.lru.erase(it->second.lru_position);
+            shard.entries.erase(it);
+        }
         return true;
     }
 
     void Clear() {
+        // Values are released only after every shard lock has been dropped.
+        std::vector<std::shared_ptr<const Value>> retired_values;
         for (auto& ptr : shards_) {
             Shard& shard = *ptr;
             std::lock_guard lock(shard.mutex);
+            retired_values.reserve(retired_values.size() + shard.entries.size());
+            for (auto& [key, entry] : shard.entries) {
+                (void)key;
+                retired_values.push_back(std::move(entry.value));
+            }
             shard.entries.clear();
             shard.lru.clear();
             shard.charge = 0;
@@ -126,11 +142,13 @@ private:
     [[nodiscard]] Shard& ShardFor(const Key& key) const {
         return *shards_[Hash{}(key) % shards_.size()];
     }
-    static void EvictLeastRecent(Shard& shard) {
+    static void EvictLeastRecent(
+        Shard& shard, std::vector<std::shared_ptr<const Value>>& retired_values) {
         const Key& key = shard.lru.back();
         const auto it = shard.entries.find(key);
         if (it != shard.entries.end()) {
             shard.charge -= it->second.charge;
+            retired_values.push_back(std::move(it->second.value));
             shard.entries.erase(it);
         }
         shard.lru.pop_back();
