@@ -1,0 +1,147 @@
+#include "infra/encoding/byte_codec.hpp"
+#include "test_support.hpp"
+
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <iostream>
+#include <limits>
+#include <random>
+#include <vector>
+
+namespace {
+using infra::encoding::ByteReader;
+using infra::encoding::ByteWriter;
+
+void TestFixedWidthGoldenBytes() {
+    ByteWriter writer;
+    writer.WriteU16LE(0x1234u);
+    writer.WriteU32LE(0x89abcdefu);
+    writer.WriteU64LE(0x0123456789abcdefull);
+    const std::array<std::uint8_t, 14> expected{
+        0x34, 0x12, 0xef, 0xcd, 0xab, 0x89,
+        0xef, 0xcd, 0xab, 0x89, 0x67, 0x45, 0x23, 0x01
+    };
+    INFRA_CHECK(writer.Size() == expected.size());
+    for (std::size_t i = 0; i < expected.size(); ++i)
+        INFRA_CHECK(std::to_integer<std::uint8_t>(writer.View()[i]) == expected[i]);
+
+    ByteReader reader(writer.View());
+    std::uint16_t a = 0;
+    std::uint32_t b = 0;
+    std::uint64_t c = 0;
+    INFRA_CHECK(reader.ReadU16LE(&a) && a == 0x1234u);
+    INFRA_CHECK(reader.ReadU32LE(&b) && b == 0x89abcdefu);
+    INFRA_CHECK(reader.ReadU64LE(&c) && c == 0x0123456789abcdefull);
+    INFRA_CHECK(reader.Empty());
+}
+
+void TestVarintGoldenAndBoundaries() {
+    const std::array<std::pair<std::uint64_t, std::array<std::uint8_t, 10>>, 6> cases{{
+        {0, {0}},
+        {1, {1}},
+        {127, {127}},
+        {128, {0x80, 1}},
+        {16384, {0x80, 0x80, 1}},
+        {std::numeric_limits<std::uint64_t>::max(),
+         {0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,1}}
+    }};
+    for (const auto& [value, bytes] : cases) {
+        ByteWriter writer;
+        writer.WriteVarint64(value);
+        ByteReader reader(writer.View());
+        std::uint64_t decoded = 42;
+        INFRA_CHECK(reader.ReadVarint64(&decoded));
+        INFRA_CHECK(decoded == value && reader.Empty());
+    }
+
+    const std::array<std::uint32_t, 8> values{
+        0u, 1u, 127u, 128u, 16383u, 16384u,
+        0x0fffffffu, std::numeric_limits<std::uint32_t>::max()
+    };
+    for (auto value : values) {
+        ByteWriter writer;
+        writer.WriteVarint32(value);
+        ByteReader reader(writer.View());
+        std::uint32_t decoded = 0;
+        INFRA_CHECK(reader.ReadVarint32(&decoded));
+        INFRA_CHECK(decoded == value && reader.Empty());
+    }
+}
+
+void TestRandomRoundTrips() {
+    std::mt19937_64 random{0xB17EC0DEu};
+    ByteWriter writer;
+    std::vector<std::uint64_t> values;
+    for (int i = 0; i < 10000; ++i) {
+        const auto value = random();
+        values.push_back(value);
+        writer.WriteVarint64(value);
+    }
+    ByteReader reader(writer.View());
+    for (auto expected : values) {
+        std::uint64_t actual = 0;
+        INFRA_CHECK(reader.ReadVarint64(&actual));
+        INFRA_CHECK(actual == expected);
+    }
+    INFRA_CHECK(reader.Empty());
+}
+
+void TestFailureDoesNotAdvanceOrModifyOutput() {
+    const std::array<std::byte, 2> truncated{std::byte{0x80}, std::byte{0x80}};
+    ByteReader reader(truncated);
+    std::uint32_t value = 0xdeadbeefu;
+    INFRA_CHECK(!reader.ReadVarint32(&value));
+    INFRA_CHECK(reader.Position() == 0 && value == 0xdeadbeefu);
+    INFRA_CHECK(!reader.ReadU32LE(&value));
+    INFRA_CHECK(reader.Position() == 0 && value == 0xdeadbeefu);
+
+    const std::array<std::byte, 2> overlong{std::byte{0x80}, std::byte{0}};
+    ByteReader overlong_reader(overlong);
+    INFRA_CHECK(!overlong_reader.ReadVarint32(&value));
+    INFRA_CHECK(overlong_reader.Position() == 0);
+
+    const std::array<std::byte, 5> overflow32{
+        std::byte{0xff},std::byte{0xff},std::byte{0xff},std::byte{0xff},std::byte{0x10}
+    };
+    ByteReader overflow_reader(overflow32);
+    INFRA_CHECK(!overflow_reader.ReadVarint32(&value));
+    INFRA_CHECK(overflow_reader.Position() == 0);
+
+    std::span<const std::byte> output;
+    INFRA_CHECK(!reader.ReadBytes(3, &output));
+    INFRA_CHECK(reader.Position() == 0);
+    INFRA_CHECK(!reader.ReadBytes(0, nullptr));
+}
+
+void TestByteSlicesAndRelease() {
+    ByteWriter writer;
+    const std::array<std::byte, 3> input{std::byte{1},std::byte{2},std::byte{3}};
+    writer.WriteBytes(input);
+    ByteReader reader(writer.View());
+    std::span<const std::byte> view;
+    INFRA_CHECK(reader.ReadBytes(2, &view));
+    INFRA_CHECK(view.size() == 2 && view[1] == std::byte{2});
+    INFRA_CHECK(reader.Remaining() == 1);
+
+    auto storage = std::move(writer).Release();
+    INFRA_CHECK(storage.size() == 3);
+    writer.Clear();
+    INFRA_CHECK(writer.Empty());
+}
+} // namespace
+
+int main() {
+    try {
+        TestFixedWidthGoldenBytes();
+        TestVarintGoldenAndBoundaries();
+        TestRandomRoundTrips();
+        TestFailureDoesNotAdvanceOrModifyOutput();
+        TestByteSlicesAndRelease();
+        std::cout << "infra_encoding_tests: PASS\n";
+        return 0;
+    } catch (const std::exception& exception) {
+        std::cerr << "infra_encoding_tests: FAIL: " << exception.what() << '\n';
+        return 1;
+    }
+}
