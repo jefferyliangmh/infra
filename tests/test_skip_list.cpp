@@ -24,6 +24,14 @@ struct ReentrantValue final {
 
 int main() {
     try {
+        bool rejected_null_resource = false;
+        try {
+            infra::containers::SkipList<int, int> invalid(nullptr);
+        } catch (const std::invalid_argument&) {
+            rejected_null_resource = true;
+        }
+        INFRA_CHECK(rejected_null_resource);
+
         infra::containers::SkipList<int, std::string> list;
         INFRA_CHECK(list.Empty());
         INFRA_CHECK(list.Insert(4, "four"));
