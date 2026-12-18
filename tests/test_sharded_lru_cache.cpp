@@ -218,7 +218,7 @@ void TestConcurrentLookupInsertErase() {
                 }
 
                 auto hit = cache.Lookup(key);
-                if (hit && **hit > iteration) {
+                if (hit && *hit > iteration) {
                     failures.fetch_add(1, std::memory_order_relaxed);
                 }
 

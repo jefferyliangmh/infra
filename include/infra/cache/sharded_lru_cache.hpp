@@ -172,8 +172,6 @@ public:
         // values are destroyed only after the lock scope below has ended.
         std::list<Node> retired_nodes;
         Handle retired_replaced_value;
-        InsertDisposition disposition = InsertDisposition::cached;
-
         {
             std::lock_guard lock(shard.mutex);
 
@@ -230,7 +228,7 @@ public:
         }
 
         // retired_nodes and retired_replaced_value are released outside the lock.
-        return InsertOutcome{std::move(new_value), disposition};
+        return InsertOutcome{std::move(new_value), InsertDisposition::cached};
     }
 
     // Removes one key. Any previously returned Handle remains valid.
