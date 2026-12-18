@@ -4,11 +4,13 @@
 
 | 组件 | 来源 | infra 产物 | 状态 |
 |---|---|---|---|
-| Error / Result | include/lsm/status.h | include/infra/core/error.hpp | 首版，CI 待验 |
-| ByteView | include/lsm/slice.h | include/infra/core/byte_view.hpp | 首版，CI 待验 |
-| Buffer | Slice 借用语义配套 | include/infra/core/buffer.hpp | 新设计，CI 待验 |
-| Arena | include/lsm/arena.h | include/infra/memory/arena.hpp | 独立重写，CI 待验 |
-| ThreadPool | include/lsm/util/thread_pool.h + src/util/thread_pool.cpp | include/infra/concurrency/thread_pool.hpp | 独立重写，CI 待验 |
+| Error / Result | include/lsm/status.h | include/infra/core/error.hpp | 首版，CI 验证中 |
+| ByteView | include/lsm/slice.h | include/infra/core/byte_view.hpp | 首版，CI 验证中 |
+| Buffer | Slice 借用语义配套 | include/infra/core/buffer.hpp | 新设计，CI 验证中 |
+| Arena | include/lsm/arena.h | include/infra/memory/arena.hpp | 独立重写，CI 验证中 |
+| ThreadPool | include/lsm/util/thread_pool.h + src/util/thread_pool.cpp | include/infra/concurrency/thread_pool.hpp | 独立重写，CI 验证中 |
+
+每个模块拥有独立 CTest 目标：infra_core_tests、infra_memory_tests、infra_concurrency_tests。安装包另有独立 consumer smoke test。
 
 ## 有意修正
 
