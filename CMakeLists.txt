@@ -188,6 +188,8 @@ if(INFRA_BUILD_TESTS)
     infra_add_component_test(infra_compression_tests infra::compression tests/test_compression_registry.cpp)
     infra_add_component_test(infra_encoding_tests infra::encoding tests/test_byte_codec.cpp)
     infra_add_component_test(infra_integration_tests infra::infra tests/test_integration.cpp)
+
+    add_subdirectory(tests/api)
 endif()
 
 if(INFRA_BUILD_EXAMPLES)
