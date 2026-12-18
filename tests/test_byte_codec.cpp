@@ -115,6 +115,48 @@ void TestFailureDoesNotAdvanceOrModifyOutput() {
     INFRA_CHECK(!reader.ReadBytes(0, nullptr));
 }
 
+
+void TestLengthPrefixedFields() {
+    ByteWriter writer;
+    const std::array<std::byte, 4> first{
+        std::byte{0x10}, std::byte{0x20}, std::byte{0x30}, std::byte{0x40}
+    };
+    const std::array<std::byte, 0> empty{};
+    INFRA_CHECK(writer.WriteLengthPrefixedBytes(first));
+    INFRA_CHECK(writer.WriteLengthPrefixedBytes(empty));
+    INFRA_CHECK(writer.WriteLengthPrefixedBytes(first));
+
+    ByteReader reader(writer.View());
+    std::span<const std::byte> field;
+    INFRA_CHECK(reader.ReadLengthPrefixedBytes(4, &field));
+    INFRA_CHECK(field.size() == first.size() && field[2] == std::byte{0x30});
+    INFRA_CHECK(reader.ReadLengthPrefixedBytes(0, &field));
+    INFRA_CHECK(field.empty());
+    INFRA_CHECK(reader.ReadLengthPrefixedBytes(4, &field));
+    INFRA_CHECK(field.size() == 4 && reader.Empty());
+
+    const std::array<std::byte, 3> truncated{
+        std::byte{0x03}, std::byte{0xaa}, std::byte{0xbb}
+    };
+    ByteReader truncated_reader(truncated);
+    field = first;
+    INFRA_CHECK(!truncated_reader.ReadLengthPrefixedBytes(8, &field));
+    INFRA_CHECK(truncated_reader.Position() == 0 && field.data() == first.data());
+
+    const std::array<std::byte, 2> too_large{std::byte{0x04}, std::byte{0xaa}};
+    ByteReader limited_reader(too_large);
+    INFRA_CHECK(!limited_reader.ReadLengthPrefixedBytes(3, &field));
+    INFRA_CHECK(limited_reader.Position() == 0);
+
+    const std::array<std::byte, 2> malformed{
+        std::byte{0x80}, std::byte{0x00}
+    };
+    ByteReader malformed_reader(malformed);
+    INFRA_CHECK(!malformed_reader.ReadLengthPrefixedBytes(100, &field));
+    INFRA_CHECK(malformed_reader.Position() == 0);
+    INFRA_CHECK(!malformed_reader.ReadLengthPrefixedBytes(100, nullptr));
+}
+
 void TestByteSlicesAndRelease() {
     ByteWriter writer;
     const std::array<std::byte, 3> input{std::byte{1},std::byte{2},std::byte{3}};
@@ -138,6 +180,7 @@ int main() {
         TestVarintGoldenAndBoundaries();
         TestRandomRoundTrips();
         TestFailureDoesNotAdvanceOrModifyOutput();
+        TestLengthPrefixedFields();
         TestByteSlicesAndRelease();
         std::cout << "infra_encoding_tests: PASS\n";
         return 0;
