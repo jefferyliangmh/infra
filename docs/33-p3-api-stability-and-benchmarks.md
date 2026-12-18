@@ -21,6 +21,8 @@ tests/test_integration.cpp exercises one complete data path without adding a dat
 
 The test codec is local to the test executable. No third-party compression implementation or persistent record framing is introduced.
 
+ASan/UBSan and TSan options are applied at directory scope so both library implementation translation units and test/soak executables are instrumented. Keep sanitizer configurations in separate clean build directories.
+
 ## Public API review
 
 ### Ownership and lifetime
