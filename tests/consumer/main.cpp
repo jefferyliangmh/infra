@@ -1,4 +1,5 @@
 #include <infra/concurrency/thread_pool.hpp>
+#include <infra/codec/byte_codec.hpp>
 #include <infra/codec/crc32c.hpp>
 #include <infra/codec/xxh64.hpp>
 #include <infra/execution/rate_limiter.hpp>
@@ -8,6 +9,7 @@
 #include <infra/observability/logger.hpp>
 #include <infra/observability/metrics.hpp>
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <filesystem>
@@ -32,6 +34,13 @@ int main() {
     const auto checksum = infra::codec::CRC32C::Compute(infra::AsBytes("123456789"));
     if (checksum != 0xE3069283u) return 15;
     if (infra::codec::XXH64::Compute({}) != 0xEF46DB3751D8E999ULL) return 16;
+
+    std::array<std::byte, 8> codec_buffer{};
+    infra::codec::ByteWriter codec_writer{infra::MutableByteView{codec_buffer}};
+    if (!codec_writer.WriteVarint32(300u)) return 17;
+    infra::codec::ByteReader codec_reader{codec_writer.Written()};
+    const auto decoded_varint = codec_reader.ReadVarint32();
+    if (!decoded_varint || *decoded_varint != 300u || !codec_reader.AtEnd()) return 18;
 
     infra::execution::RateLimiter unlimited_limiter(0);
     if (!unlimited_limiter.Acquire(128)) return 13;

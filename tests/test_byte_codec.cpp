@@ -244,7 +244,7 @@ void TestWriterFailureIsTransactionalAndAliasingSafe() {
 void TestResetAndZeroLengthOperations() {
     std::array<std::byte, 8> storage{};
     ByteWriter writer{MutableByteView{storage}};
-    INFRA_CHECK(writer.WriteBytes({}));
+    INFRA_CHECK(writer.WriteBytes(ByteView{}));
     INFRA_CHECK(writer.Position() == 0);
     INFRA_CHECK(writer.WriteU8(0x01));
     writer.Reset();
