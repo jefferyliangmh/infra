@@ -128,7 +128,7 @@ void TestValidationAndConcurrentDispatch() {
     std::vector<std::jthread> workers;
     workers.reserve(kThreads);
     for (int thread = 0; thread < kThreads; ++thread) {
-        workers.emplace_back([&tracer, thread] {
+        workers.emplace_back([&tracer, &failures, thread] {
             for (int i = 0; i < kSpansPerThread; ++i) {
                 auto context = MakeContext(static_cast<std::uint8_t>(i + 1));
                 context.span_id.bytes[6] = static_cast<std::uint8_t>(thread);
