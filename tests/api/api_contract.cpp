@@ -54,7 +54,7 @@ static_assert(std::same_as<decltype(&infra::ThreadPool::Completed), std::size_t 
 // Rate-limiter clock injection and blocking/cancellable API.
 static_assert(std::same_as<typename infra::execution::BasicTokenBucket<>::TimePoint, std::chrono::steady_clock::time_point>);
 static_assert(std::same_as<decltype(&infra::execution::RateLimiter::Acquire), infra::Status (infra::execution::RateLimiter::*)(std::uint64_t, std::stop_token)>);
-static_assert(std::same_as<decltype(&infra::execution::RateLimiter::Rate), std::uint64_t (infra::execution::RateLimiter::*)() const noexcept>);
+static_assert(std::same_as<decltype(&infra::execution::RateLimiter::Rate), std::uint64_t (infra::execution::RateLimiter::*)() const>);
 
 // Cache and ordered-container ownership/thread-safety surface.
 using ApiCache = infra::cache::ShardedLRUCache<std::string, int>;
