@@ -88,10 +88,10 @@ int main() {
         INFRA_CHECK(reentrant.Insert(3, value()));
         reentrant.Clear();
         INFRA_CHECK(destructor_calls.load(std::memory_order_relaxed) == 3);
-        std::cout << "infra_containers_tests: PASS\\n";
+        std::cout << "infra_containers_tests: PASS\n";
         return 0;
     } catch (const std::exception& exception) {
-        std::cerr << "infra_containers_tests: FAIL: " << exception.what() << '\\n';
+        std::cerr << "infra_containers_tests: FAIL: " << exception.what() << '\n';
         return 1;
     }
 }
