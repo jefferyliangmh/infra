@@ -18,6 +18,7 @@
 | `infra::cache` | 泛型分片 LRU 缓存 | P2d 全矩阵验证通过 |
 | `infra::containers` | PMR 支持的泛型有序 SkipList | P2e 全矩阵与安装 consumer 验证通过 |
 | `infra::compression` | 可插拔压缩 Codec Registry 与输出大小策略 | P2f 全矩阵与 GCC/MSVC 安装 consumer 验证通过 |
+| `infra::encoding` | 有界字节读写、LE 定宽整数与 varint | P2g 全矩阵与 GCC/MSVC 安装 consumer 验证通过 |
 
 P0、P1a、P1b、P1c 已通过 Linux GCC、Linux Clang、Windows MSVC、ASan/UBSan、TSan 和三平台安装 consumer 验收。P2a CRC32C 已通过 Linux GCC、Linux Clang、Windows MSVC、ASan/UBSan、TSan 和三平台安装 consumer 验收，记录见 [P2a 验证报告](docs/21-p2a-validation-record.md)。
 
@@ -37,7 +38,7 @@ cmake --build build --parallel
 ctest --test-dir build --output-on-failure
 ```
 
-可单独运行模块测试：`infra_core_tests`、`infra_memory_tests`、`infra_concurrency_tests`、`infra_io_tests`、`infra_observability_tests`、`infra_execution_tests`、`infra_codec_tests`、`infra_hash_tests`、`infra_filter_tests`、`infra_cache_tests`、`infra_containers_tests`、`infra_compression_tests`。
+可单独运行模块测试：`infra_core_tests`、`infra_memory_tests`、`infra_concurrency_tests`、`infra_io_tests`、`infra_observability_tests`、`infra_execution_tests`、`infra_codec_tests`、`infra_hash_tests`、`infra_filter_tests`、`infra_cache_tests`、`infra_containers_tests`、`infra_compression_tests`、`infra_encoding_tests`。
 
 ASan/UBSan 与 TSan 必须使用独立的干净目录，参见 [事务规则](docs/07-transaction-rules.md)。
 
@@ -48,11 +49,11 @@ find_package(infra CONFIG REQUIRED)
 target_link_libraries(app PRIVATE infra::infra)
 ```
 
-也可以按需只链接具体模块 target：`infra::core`、`infra::memory`、`infra::concurrency`、`infra::io`、`infra::observability`、`infra::execution` 、`infra::codec`、`infra::hash`、`infra::filter`、`infra::cache` 、`infra::containers` 或 `infra::compression`。
+也可以按需只链接具体模块 target：`infra::core`、`infra::memory`、`infra::concurrency`、`infra::io`、`infra::observability`、`infra::execution` 、`infra::codec`、`infra::hash`、`infra::filter`、`infra::cache` 、`infra::containers`、`infra::compression` 或 `infra::encoding`。
 
 ## 设计规范与提取记录
 
-设计遵循高内聚低耦合、接口隔离、依赖倒置和显式生命周期契约，但不为形式上的模式增加空洞抽象。详见 [设计原则](docs/05-design-principles.md)、[模块架构](docs/06-architecture.md)、[文件系统契约](docs/10-filesystem-contracts.md)、[Observability 契约](docs/13-observability-contracts.md)、[RateLimiter 契约](docs/16-rate-limiter-contracts.md)、[CRC32C 契约](docs/19-crc32c-contracts.md)、[XXH64 契约](docs/22-xxh64-contracts.md)、[Bloom Filter 契约](docs/24-bloom-filter-contracts.md)、[Sharded LRU Cache 契约](docs/26-sharded-lru-cache-contracts.md)、[SkipList 契约](docs/28-skip-list-contracts.md)、[Compression Registry 契约](docs/29-compression-registry-contracts.md)。
+设计遵循高内聚低耦合、接口隔离、依赖倒置和显式生命周期契约，但不为形式上的模式增加空洞抽象。详见 [设计原则](docs/05-design-principles.md)、[模块架构](docs/06-architecture.md)、[文件系统契约](docs/10-filesystem-contracts.md)、[Observability 契约](docs/13-observability-contracts.md)、[RateLimiter 契约](docs/16-rate-limiter-contracts.md)、[CRC32C 契约](docs/19-crc32c-contracts.md)、[XXH64 契约](docs/22-xxh64-contracts.md)、[Bloom Filter 契约](docs/24-bloom-filter-contracts.md)、[Sharded LRU Cache 契约](docs/26-sharded-lru-cache-contracts.md)、[SkipList 契约](docs/28-skip-list-contracts.md)、[Compression Registry 契约](docs/29-compression-registry-contracts.md)、[Byte Encoding 契约](docs/30-byte-encoding-contracts.md)。
 
 源项目构建标准为 C++20；infra 统一采用 C++23。来源仓库无仓库级许可证声明，因此各批次独立重写，不复制源文件或第三方实现。
 
