@@ -97,7 +97,7 @@ public:
         return completed;
     }
 
-    std::uint64_t Size() const override { return size_; }
+    std::uint64_t Size() const noexcept override { return size_; }
 
 private:
     int descriptor_;
@@ -135,7 +135,7 @@ public:
         return PosixError("fsync writable file", saved);
     }
 
-    std::uint64_t Size() const noexcept override {
+    std::uint64_t Size() const override {
         std::lock_guard lock(mutex_);
         return size_;
     }

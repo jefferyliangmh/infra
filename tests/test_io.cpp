@@ -2,6 +2,7 @@
 #include "infra/core/byte_view.hpp"
 #include "test_support.hpp"
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>

@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cwchar>
 #include <limits>
 #include <mutex>
 #include <string>
@@ -83,7 +84,7 @@ public:
         return completed;
     }
 
-    std::uint64_t Size() const override { return size_; }
+    std::uint64_t Size() const noexcept override { return size_; }
 
 private:
     HANDLE handle_{INVALID_HANDLE_VALUE};
@@ -122,7 +123,7 @@ public:
         return WindowsError("FlushFileBuffers", saved);
     }
 
-    std::uint64_t Size() const noexcept override {
+    std::uint64_t Size() const override {
         std::lock_guard lock(mutex_);
         return size_;
     }
