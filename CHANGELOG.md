@@ -14,10 +14,16 @@ project version and tagged as `vX.Y.Z`.
 - PMR allocation-failure and I/O operation fault-injection regression tests.
 - Cross-platform release packaging, installed-consumer validation, and SHA-256
   checksums on version tags.
+- W3C Trace Context version 00 traceparent parsing and formatting without
+  introducing an RNG or telemetry SDK dependency.
+- Installed-package compatibility test for SameMajorVersion behavior.
+- Composed Bloom Filter and SkipList read-path workload benchmarks with
+  deterministic dataset sizes, hit-ratio matrix, and raw sample export.
 
 ### Changed
 
 - Documented the runtime dependency inventory and the pre-1.0 release boundary.
+- Clarified deprecation, source-compatibility, package-version, and ABI policies.
 
 ### Fixed
 

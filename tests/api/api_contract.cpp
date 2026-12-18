@@ -20,7 +20,10 @@
 #include <infra/memory/arena.hpp>
 #include <infra/observability/logger.hpp>
 #include <infra/observability/metrics.hpp>
+#include <infra/observability/trace_context.hpp>
+#include <infra/observability/tracing.hpp>
 
+#include <array>
 #include <chrono>
 #include <concepts>
 #include <cstddef>
@@ -35,7 +38,6 @@
 #include <utility>
 #include <vector>
 
-// Core error and borrowed/owned byte-view contracts.
 static_assert(std::same_as<infra::Result<int>, std::expected<int, infra::Error>>);
 static_assert(std::same_as<infra::Status, std::expected<void, infra::Error>>);
 static_assert(std::same_as<decltype(infra::Fail(infra::Errc::invalid_argument)), std::unexpected<infra::Error>>);
@@ -44,19 +46,16 @@ static_assert(std::same_as<infra::ByteView, std::span<const std::byte>>);
 static_assert(std::same_as<infra::MutableByteView, std::span<std::byte>>);
 static_assert(std::same_as<decltype(std::declval<const infra::Buffer&>().View()), infra::ByteView>);
 
-// Thread-pool lifecycle, bounded submission and observable counters.
 static_assert(!std::copy_constructible<infra::ThreadPool>);
 static_assert(!std::move_constructible<infra::ThreadPool>);
 static_assert(std::same_as<decltype(&infra::ThreadPool::TrySubmit), infra::Status (infra::ThreadPool::*)(infra::ThreadPool::Task)>);
 static_assert(std::same_as<decltype(&infra::ThreadPool::Shutdown), infra::Status (infra::ThreadPool::*)(infra::ShutdownMode)>);
 static_assert(std::same_as<decltype(&infra::ThreadPool::Completed), std::size_t (infra::ThreadPool::*)() const noexcept>);
 
-// Rate-limiter clock injection and blocking/cancellable API.
 static_assert(std::same_as<typename infra::execution::BasicTokenBucket<>::TimePoint, std::chrono::steady_clock::time_point>);
 static_assert(std::same_as<decltype(&infra::execution::RateLimiter::Acquire), infra::Status (infra::execution::RateLimiter::*)(std::uint64_t, std::stop_token)>);
 static_assert(std::same_as<decltype(&infra::execution::RateLimiter::Rate), std::uint64_t (infra::execution::RateLimiter::*)() const>);
 
-// Cache and ordered-container ownership/thread-safety surface.
 using ApiCache = infra::cache::ShardedLRUCache<std::string, int>;
 using ApiSkipList = infra::containers::SkipList<int, std::string>;
 static_assert(!std::copy_constructible<ApiCache> && !std::move_constructible<ApiCache>);
@@ -64,19 +63,14 @@ static_assert(!std::copy_constructible<ApiSkipList> && !std::move_constructible<
 static_assert(std::same_as<decltype(std::declval<ApiCache&>().Lookup(std::declval<const std::string&>())), std::shared_ptr<const int>>);
 static_assert(std::same_as<decltype(std::declval<const ApiSkipList&>().Snapshot()), std::vector<std::pair<int, std::string>>>);
 
-// Bloom filter builder is rvalue-finished; published filter is immutable.
 static_assert(std::same_as<decltype(&infra::filter::BloomFilter::MightContain), bool (infra::filter::BloomFilter::*)(infra::ByteView) const noexcept>);
 static_assert(std::same_as<decltype(&infra::filter::BloomFilterBuilder::Finish), infra::filter::BloomFilter (infra::filter::BloomFilterBuilder::*)() &&>);
-
-// Codec and hash entry points are stateless and noexcept.
 static_assert(std::same_as<decltype(&infra::codec::CRC32C::Compute), infra::codec::CRC32C::Value (*)(infra::ByteView) noexcept>);
 static_assert(std::same_as<decltype(&infra::hash::XXH64::Compute), infra::hash::XXH64::Value (*)(infra::ByteView, infra::hash::XXH64::Value) noexcept>);
 
-// Encoding reader is bounds-checked and does not throw on malformed input.
 static_assert(std::same_as<decltype(&infra::encoding::ByteReader::ReadVarint32), bool (infra::encoding::ByteReader::*)(std::uint32_t*) noexcept>);
 static_assert(std::same_as<decltype(&infra::encoding::PrefixBlockReader::IsValid), bool (infra::encoding::PrefixBlockReader::*)() const noexcept>);
 
-// Compression plug-in interface is polymorphic and owns codec lifetime through shared_ptr.
 static_assert(std::is_abstract_v<infra::compression::Codec>);
 static_assert(std::has_virtual_destructor_v<infra::compression::Codec>);
 static_assert(std::same_as<infra::compression::CodecResult, std::expected<infra::compression::Bytes, infra::compression::Error>>);
@@ -92,7 +86,6 @@ static_assert(std::is_abstract_v<infra::io::IDirectoryAccess>);
 static_assert(std::is_abstract_v<infra::io::IFileLockProvider>);
 static_assert(!std::copy_constructible<infra::io::NativeFileSystem>);
 
-// Arena allocation returns a Result of borrowed storage; metrics use fixed-width atomics.
 static_assert(std::same_as<decltype(std::declval<infra::Arena&>().Allocate(1)), infra::Result<infra::MutableByteView>>);
 static_assert(std::same_as<decltype(&infra::observability::Counter::Value), std::uint64_t (infra::observability::Counter::*)() const noexcept>);
 static_assert(std::same_as<decltype(&infra::observability::Gauge::Value), std::int64_t (infra::observability::Gauge::*)() const noexcept>);
@@ -100,3 +93,18 @@ static_assert(!std::copy_constructible<infra::observability::Histogram>);
 static_assert(std::is_abstract_v<infra::observability::ILogSink>);
 static_assert(std::has_virtual_destructor_v<infra::observability::ILogSink>);
 static_assert(!std::copy_constructible<infra::observability::Logger>);
+
+static_assert(std::is_trivially_copyable_v<infra::observability::TraceId>);
+static_assert(std::is_trivially_copyable_v<infra::observability::SpanId>);
+static_assert(std::is_trivially_copyable_v<infra::observability::TraceContext>);
+static_assert(std::same_as<infra::observability::TraceParent, std::array<char, 55>>);
+static_assert(noexcept(std::declval<const infra::observability::TraceContext&>().IsValid()));
+static_assert(noexcept(std::declval<const infra::observability::TraceContext&>().IsSampled()));
+static_assert(std::is_abstract_v<infra::observability::ITraceSink>);
+static_assert(std::has_virtual_destructor_v<infra::observability::ITraceSink>);
+static_assert(!std::copy_constructible<infra::observability::ScopedSpan>);
+static_assert(std::move_constructible<infra::observability::ScopedSpan>);
+static_assert(std::same_as<
+    decltype(std::declval<const infra::observability::Tracer&>().StartSpan(
+        std::declval<std::string_view>(), std::declval<infra::observability::TraceContext>())),
+    infra::Result<infra::observability::ScopedSpan>>);

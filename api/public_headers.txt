@@ -22,3 +22,5 @@ infra/io/native_file_system.hpp
 infra/memory/arena.hpp
 infra/observability/logger.hpp
 infra/observability/metrics.hpp
+infra/observability/trace_context.hpp
+infra/observability/tracing.hpp

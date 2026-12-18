@@ -11,18 +11,18 @@ permissions:
 
 jobs:
   benchmark:
-    name: Release microbenchmarks (Linux GCC)
+    name: Release benchmarks (Linux GCC)
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
       - name: Configure release benchmark build
         run: cmake -S . -B build-bench -DCMAKE_CXX_COMPILER=g++ -DCMAKE_BUILD_TYPE=Release -DINFRA_BUILD_TESTS=OFF -DINFRA_BUILD_EXAMPLES=OFF -DINFRA_BUILD_BENCHMARKS=ON
-      - name: Build benchmark executable
-        run: cmake --build build-bench --target infra_benchmarks --parallel 2
+      - name: Build benchmark executables
+        run: cmake --build build-bench --target infra_benchmarks infra_workload_benchmarks --parallel 2
       - name: Run microbenchmarks
         run: ./build-bench/infra_benchmarks
-      - name: Smoke test configurable benchmark options and statistics
+      - name: Smoke test configurable microbenchmark statistics
         run: |
           ./build-bench/infra_benchmarks --rounds 2 --serial-iterations 5 --parallel-iterations 5 --raw-samples build-bench/raw-samples.csv > build-bench/configurable-run.csv
           python3 - <<'PY'
@@ -42,4 +42,23 @@ jobs:
           expected_p95 = max(samples)
           assert abs(float(summary["median_ns_op"]) - expected_median) <= 0.011
           assert abs(float(summary["p95_ns_op"]) - expected_p95) <= 0.011
+          PY
+      - name: Run composed workload benchmarks
+        run: ./build-bench/infra_workload_benchmarks
+      - name: Smoke test workload matrix and raw samples
+        run: |
+          ./build-bench/infra_workload_benchmarks --rounds 2 --iterations 20 --raw-samples build-bench/workload-samples.csv > build-bench/workload-run.csv
+          python3 - <<'PY'
+          import csv
+
+          with open("build-bench/workload-run.csv", newline="") as stream:
+              lines = stream.readlines()
+          summary = list(csv.DictReader(lines[1:]))
+          assert len(summary) == 9, len(summary)
+          assert {row["items"] for row in summary} == {"256", "4096", "16384"}
+          assert {row["hit_ratio"] for row in summary} == {"1.00", "0.90", "0.50"}
+          with open("build-bench/workload-samples.csv", newline="") as stream:
+              raw = list(csv.DictReader(stream))
+          assert len(raw) == 18, len(raw)
+          assert all(float(row["ns_op"]) > 0 for row in raw)
           PY
