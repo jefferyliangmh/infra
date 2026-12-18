@@ -45,11 +45,11 @@ void TestCore() {
 
     infra::Buffer buffer;
     buffer.Resize(3);
-    buffer.mutable_view()[0] = std::byte{0x11};
-    buffer.mutable_view()[1] = std::byte{0x22};
-    buffer.mutable_view()[2] = std::byte{0x33};
-    CHECK(buffer.size() == 3);
-    CHECK(buffer.view()[1] == std::byte{0x22});
+    buffer.MutableView()[0] = std::byte{0x11};
+    buffer.MutableView()[1] = std::byte{0x22};
+    buffer.MutableView()[2] = std::byte{0x33};
+    CHECK(buffer.Size() == 3);
+    CHECK(buffer.View()[1] == std::byte{0x22});
     buffer.Clear();
     CHECK(buffer.empty());
 }

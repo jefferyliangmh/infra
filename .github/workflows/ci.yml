@@ -53,10 +53,6 @@ jobs:
       - name: Compiler version
         if: runner.os != 'Windows'
         run: ${{ matrix.compiler }} --version
-      - name: MSVC compiler version
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: cl /Bv 2>&1 | Select-Object -First 4; exit 0
 
   sanitizers:
     name: 'Sanitizers (${{ matrix.sanitizer }})'

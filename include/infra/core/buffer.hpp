@@ -12,16 +12,16 @@ public:
     Buffer() = default;
     explicit Buffer(std::size_t size) : bytes_(size) {}
 
-    [[nodiscard]] std::size_t size() const noexcept { return bytes_.size(); }
-    [[nodiscard]] bool empty() const noexcept { return bytes_.empty(); }
-    [[nodiscard]] std::size_t capacity() const noexcept { return bytes_.capacity(); }
+    [[nodiscard]] std::size_t Size() const noexcept { return bytes_.size(); }
+    [[nodiscard]] bool Empty() const noexcept { return bytes_.empty(); }
+    [[nodiscard]] std::size_t Capacity() const noexcept { return bytes_.capacity(); }
 
     void Resize(std::size_t size) { bytes_.resize(size); }
     void Reserve(std::size_t capacity) { bytes_.reserve(capacity); }
     void Clear() noexcept { bytes_.clear(); }
 
-    [[nodiscard]] ByteView view() const noexcept { return bytes_; }
-    [[nodiscard]] MutableByteView mutable_view() noexcept { return bytes_; }
+    [[nodiscard]] ByteView View() const noexcept { return bytes_; }
+    [[nodiscard]] MutableByteView MutableView() noexcept { return bytes_; }
 
 private:
     std::vector<std::byte> bytes_;

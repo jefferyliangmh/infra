@@ -9,10 +9,10 @@
 int main() {
     infra::Buffer buffer;
     buffer.Resize(4);
-    buffer.mutable_view()[0] = std::byte{0x49};
-    buffer.mutable_view()[1] = std::byte{0x4E};
-    buffer.mutable_view()[2] = std::byte{0x46};
-    buffer.mutable_view()[3] = std::byte{0x52};
+    buffer.MutableView()[0] = std::byte{0x49};
+    buffer.MutableView()[1] = std::byte{0x4E};
+    buffer.MutableView()[2] = std::byte{0x46};
+    buffer.MutableView()[3] = std::byte{0x52};
 
     infra::Arena arena;
     auto allocation = arena.Allocate(64, 16);
@@ -42,7 +42,7 @@ int main() {
     std::cout << "infra: "
               << std::string_view{"core + memory + concurrency"}
               << ", tasks=" << completed.load(std::memory_order_relaxed)
-              << ", buffer=" << buffer.size()
+              << ", buffer=" << buffer.Size()
               << ", arena=" << allocation->size()
               << '\n';
     return completed == 1 ? 0 : 1;
