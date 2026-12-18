@@ -44,6 +44,9 @@ public:
         if (charge > shard.capacity) return false;
         // Keep removed values alive until after the shard lock is released.
         std::vector<std::shared_ptr<const Value>> retired_values;
+        // Retain the incoming value too: a throwing map insertion may destroy
+        // its moved-from temporary while the shard lock is still held.
+        const std::shared_ptr<const Value> insertion_guard = value;
         std::lock_guard lock(shard.mutex);
         retired_values.reserve(shard.entries.size());
         const auto existing = shard.entries.find(key);
