@@ -1,4 +1,5 @@
 #include "infra/encoding/byte_codec.hpp"
+#include "infra/encoding/prefix_block.hpp"
 #include "test_support.hpp"
 
 #include <array>
@@ -7,6 +8,7 @@
 #include <iostream>
 #include <limits>
 #include <random>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -157,6 +159,55 @@ void TestLengthPrefixedFields() {
     INFRA_CHECK(!malformed_reader.ReadLengthPrefixedBytes(100, nullptr));
 }
 
+
+void TestPrefixCompressedBlocks() {
+    const auto bytes = [](std::string_view value) {
+        return std::span<const std::byte>(
+            reinterpret_cast<const std::byte*>(value.data()), value.size());
+    };
+
+    infra::encoding::PrefixBlockBuilder builder(2);
+    INFRA_CHECK(builder.Add(bytes("apple"), bytes("one")));
+    INFRA_CHECK(builder.Add(bytes("apply"), bytes("two")));
+    INFRA_CHECK(builder.Add(bytes("banana"), bytes("three")));
+    INFRA_CHECK(builder.Add(bytes("band"), bytes("four")));
+    INFRA_CHECK(builder.Add(bytes("cat"), bytes("five")));
+    INFRA_CHECK(!builder.Add(bytes("band"), bytes("duplicate")));
+    INFRA_CHECK(!builder.Add(bytes("aardvark"), bytes("out-of-order")));
+
+    auto block = builder.Finish();
+    INFRA_CHECK(block.size() == builder.Size());
+    infra::encoding::PrefixBlockReader reader(block);
+    INFRA_CHECK(reader.IsValid() && reader.EntryCount() == 5);
+
+    std::vector<std::byte> found_key;
+    std::span<const std::byte> found_value;
+    const std::array<std::pair<std::string_view, std::string_view>, 5> cases{{
+        {"apple", "one"}, {"apply", "two"}, {"banana", "three"},
+        {"band", "four"}, {"cat", "five"}
+    }};
+    for (const auto& [key, expected] : cases) {
+        INFRA_CHECK(reader.Find(bytes(key), &found_key, &found_value));
+        INFRA_CHECK(std::string_view(
+            reinterpret_cast<const char*>(found_key.data()), found_key.size()) == key);
+        INFRA_CHECK(std::string_view(
+            reinterpret_cast<const char*>(found_value.data()), found_value.size()) == expected);
+    }
+    INFRA_CHECK(!reader.Find(bytes("apricot"), &found_key, &found_value));
+
+    infra::encoding::PrefixBlockBuilder empty_builder;
+    const auto empty_block = empty_builder.Finish();
+    infra::encoding::PrefixBlockReader empty_reader(empty_block);
+    INFRA_CHECK(empty_reader.IsValid() && empty_reader.EntryCount() == 0);
+
+    auto corrupted = block;
+    const std::uint32_t restart_count = 3;
+    const std::size_t restart_array = corrupted.size() - 4 - restart_count * 4;
+    corrupted[restart_array] = std::byte{0xff};
+    infra::encoding::PrefixBlockReader invalid_reader(corrupted);
+    INFRA_CHECK(!invalid_reader.IsValid());
+}
+
 void TestByteSlicesAndRelease() {
     ByteWriter writer;
     const std::array<std::byte, 3> input{std::byte{1},std::byte{2},std::byte{3}};
@@ -181,6 +232,7 @@ int main() {
         TestRandomRoundTrips();
         TestFailureDoesNotAdvanceOrModifyOutput();
         TestLengthPrefixedFields();
+        TestPrefixCompressedBlocks();
         TestByteSlicesAndRelease();
         std::cout << "infra_encoding_tests: PASS\n";
         return 0;
