@@ -9,6 +9,7 @@
 - Insert、Erase、Clear 同样按 shard 加锁。
 - TotalCharge 和 Size 逐 shard 汇总，返回跨 shard 弱一致快照。
 - 返回值为 `shared_ptr<const Value>`；替换、逐出、Erase 或 Clear 不会使已返回句柄失效。
+- 缓存释放条目时会把 `Value` 的最后一个 `shared_ptr` 引用延迟到 shard 锁释放后销毁，避免析构函数重入缓存造成自锁。
 - 缓存结构线程安全；Value 本身通过只读句柄暴露。
 
 ## 容量模型
