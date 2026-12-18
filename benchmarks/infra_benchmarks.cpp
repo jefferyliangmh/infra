@@ -11,6 +11,7 @@
 #include <atomic>
 #include <barrier>
 #include <chrono>
+#include <cmath>
 #include <charconv>
 #include <cstddef>
 #include <cstdint>
@@ -51,17 +52,27 @@ std::vector<std::string> MakeKeys() {
     return keys;
 }
 
-double Percentile(std::vector<double> samples, double percentile) {
-    std::sort(samples.begin(), samples.end());
-    const auto index = static_cast<std::size_t>(
-        percentile * static_cast<double>(samples.size()));
-    return samples[index];
+double Median(const std::vector<double>& sorted_samples) {
+    const auto middle = sorted_samples.size() / 2;
+    if (sorted_samples.size() % 2 == 0) {
+        return (sorted_samples[middle - 1] + sorted_samples[middle]) / 2.0;
+    }
+    return sorted_samples[middle];
+}
+
+double NearestRankPercentile(const std::vector<double>& sorted_samples,
+                             double percentile) {
+    const auto rank = static_cast<std::size_t>(
+        std::ceil(percentile * static_cast<double>(sorted_samples.size())));
+    return sorted_samples[std::max<std::size_t>(1, rank) - 1];
 }
 
 void PrintResult(std::string_view name, std::size_t threads,
                  std::size_t iterations, const std::vector<double>& samples) {
-    const double median = Percentile(samples, 0.50);
-    const double p95 = Percentile(samples, 0.95);
+    auto sorted_samples = samples;
+    std::sort(sorted_samples.begin(), sorted_samples.end());
+    const double median = Median(sorted_samples);
+    const double p95 = NearestRankPercentile(sorted_samples, 0.95);
     std::cout << name << ',' << threads << ',' << kItems << ',' << kRounds << ','
               << iterations << ',' << std::fixed << std::setprecision(2)
               << median << ',' << p95 << ',' << std::setprecision(0)
