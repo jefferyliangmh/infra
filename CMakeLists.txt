@@ -10,6 +10,7 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 
 option(INFRA_BUILD_TESTS "Build infra tests" ON)
 option(INFRA_BUILD_EXAMPLES "Build infra examples" ON)
+option(INFRA_BUILD_BENCHMARKS "Build infra microbenchmarks" OFF)
 option(INFRA_ENABLE_ASAN_UBSAN "Enable AddressSanitizer and UndefinedBehaviorSanitizer" OFF)
 option(INFRA_ENABLE_TSAN "Enable ThreadSanitizer" OFF)
 if(INFRA_ENABLE_ASAN_UBSAN AND INFRA_ENABLE_TSAN)
@@ -186,6 +187,7 @@ if(INFRA_BUILD_TESTS)
     infra_add_component_test(infra_containers_tests infra::containers tests/test_skip_list.cpp)
     infra_add_component_test(infra_compression_tests infra::compression tests/test_compression_registry.cpp)
     infra_add_component_test(infra_encoding_tests infra::encoding tests/test_byte_codec.cpp)
+    infra_add_component_test(infra_integration_tests infra::infra tests/test_integration.cpp)
 endif()
 
 if(INFRA_BUILD_EXAMPLES)
@@ -212,3 +214,11 @@ write_basic_package_version_file(${CMAKE_CURRENT_BINARY_DIR}/infraConfigVersion.
 install(FILES ${CMAKE_CURRENT_BINARY_DIR}/infraConfig.cmake
     ${CMAKE_CURRENT_BINARY_DIR}/infraConfigVersion.cmake
     DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/infra)
+
+if(INFRA_BUILD_BENCHMARKS)
+    add_executable(infra_benchmarks benchmarks/infra_benchmarks.cpp)
+    target_link_libraries(infra_benchmarks PRIVATE infra::infra)
+    target_compile_features(infra_benchmarks PRIVATE cxx_std_23)
+    set_target_properties(infra_benchmarks PROPERTIES
+        CXX_STANDARD 23 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
+endif()
