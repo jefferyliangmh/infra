@@ -18,8 +18,9 @@ public:
 
     [[nodiscard]] static Value Compute(ByteView input, Value seed = 0) noexcept;
 
-    // Hashes each borrowed input independently. Output must contain at least
-    // inputs.size() elements. No input view is retained after this call.
+    // Hashes each borrowed input independently. Writes min(inputs.size(),
+    // output.size()) values; any remaining output elements are untouched.
+    // No input view is retained after this call.
     static void ComputeBatch(
         std::span<const ByteView> inputs,
         std::span<Value> output,
