@@ -22,11 +22,11 @@ For each manifest entry, CMake generates a translation unit whose only project i
 
 ### Curated API contract assertions
 
-tests/api/api_contract.cpp checks selected high-value type and interface contracts using the compiler: Result<T> and Status aliases, Fail return type, abstract file interfaces, virtual destructors, and the noexcept distinction between readable and writable file size queries. Extend these assertions when a public contract is intentionally added or changed. Avoid text/regex parsing of C++ declarations.
+tests/api/api_contract.cpp uses compile-time assertions for selected contracts across core error/byte views, ThreadPool lifecycle and counters, RateLimiter clock/cancellation signatures, cache and SkipList ownership/return types, BloomFilter builder semantics, CRC32C/XXH64 entry points, encoding reader signatures, compression and file-system polymorphic interfaces, Arena allocation, and observability types. These assertions are intentionally curated rather than an exhaustive declaration inventory. Extend them when a public contract is intentionally added or changed; avoid text/regex parsing of C++ declarations.
 
 ### Installed-package consumer
 
-The installed consumer verifies both the umbrella target (infra::infra) and every exported component target independently. It uses only installed headers and find_package, exercising generated package config, imported target names, C++23 propagation, and transitive Threads::Threads discovery.
+The installed consumer verifies the umbrella target (infra::infra) and each of the 13 exported component targets in a separate executable that links only that component. It uses only installed headers and find_package, exercising generated package config, imported target names, C++23 propagation, and each target's transitive include/link requirements, including Threads::Threads where applicable.
 
 ## Running locally
 
