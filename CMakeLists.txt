@@ -71,11 +71,17 @@ target_compile_features(infra_observability PUBLIC cxx_std_23)
 set_target_properties(infra_observability PROPERTIES
     CXX_STANDARD 23 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
 
+add_library(infra_execution INTERFACE)
+add_library(infra::execution ALIAS infra_execution)
+set_target_properties(infra_execution PROPERTIES EXPORT_NAME execution)
+target_link_libraries(infra_execution INTERFACE infra::core Threads::Threads)
+target_compile_features(infra_execution INTERFACE cxx_std_23)
+
 add_library(infra_all INTERFACE)
 add_library(infra::infra ALIAS infra_all)
 set_target_properties(infra_all PROPERTIES EXPORT_NAME infra)
 target_link_libraries(infra_all INTERFACE
-    infra::core infra::memory infra::concurrency infra::io infra::observability)
+    infra::core infra::memory infra::concurrency infra::io infra::observability infra::execution)
 target_compile_features(infra_all INTERFACE cxx_std_23)
 
 if(INFRA_BUILD_TESTS)
@@ -105,6 +111,7 @@ if(INFRA_BUILD_TESTS)
     infra_add_component_test(infra_concurrency_tests infra::concurrency tests/test_thread_pool.cpp)
     infra_add_component_test(infra_io_tests infra::io tests/test_io.cpp)
     infra_add_component_test(infra_observability_tests infra::observability tests/test_observability.cpp)
+    infra_add_component_test(infra_execution_tests infra::execution tests/test_rate_limiter.cpp)
 endif()
 
 if(INFRA_BUILD_EXAMPLES)
@@ -119,7 +126,7 @@ if(INFRA_BUILD_EXAMPLES)
 endif()
 
 install(DIRECTORY include/ DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
-install(TARGETS infra_core infra_memory infra_concurrency infra_io infra_observability infra_all
+install(TARGETS infra_core infra_memory infra_concurrency infra_io infra_observability infra_execution infra_all
     EXPORT infraTargets)
 install(EXPORT infraTargets FILE infraTargets.cmake NAMESPACE infra::
     DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/infra)

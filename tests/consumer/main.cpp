@@ -1,4 +1,5 @@
 #include <infra/concurrency/thread_pool.hpp>
+#include <infra/execution/rate_limiter.hpp>
 #include <infra/core/buffer.hpp>
 #include <infra/io/native_file_system.hpp>
 #include <infra/memory/arena.hpp>
@@ -25,6 +26,10 @@ int main() {
     if (!pool.Submit([&value] { value.store(23, std::memory_order_relaxed); })) return 2;
     if (!pool.Shutdown()) return 3;
     if (value.load(std::memory_order_relaxed) != 23) return 4;
+
+    infra::execution::RateLimiter unlimited_limiter(0);
+    if (!unlimited_limiter.Acquire(128)) return 13;
+    if (!unlimited_limiter.TryAcquire(64)) return 14;
 
     infra::observability::Counter request_counter;
     request_counter.Increment(23);
