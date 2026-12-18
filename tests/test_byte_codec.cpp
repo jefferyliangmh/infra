@@ -139,7 +139,7 @@ void TestLengthPrefixedFields() {
         std::byte{0x03}, std::byte{0xaa}, std::byte{0xbb}
     };
     ByteReader truncated_reader(truncated);
-    field = first;
+    field = std::span<const std::byte>{first};
     INFRA_CHECK(!truncated_reader.ReadLengthPrefixedBytes(8, &field));
     INFRA_CHECK(truncated_reader.Position() == 0 && field.data() == first.data());
 
