@@ -1,4 +1,5 @@
 #include <infra/concurrency/thread_pool.hpp>
+#include <infra/codec/crc32c.hpp>
 #include <infra/execution/rate_limiter.hpp>
 #include <infra/core/buffer.hpp>
 #include <infra/io/native_file_system.hpp>
@@ -26,6 +27,9 @@ int main() {
     if (!pool.Submit([&value] { value.store(23, std::memory_order_relaxed); })) return 2;
     if (!pool.Shutdown()) return 3;
     if (value.load(std::memory_order_relaxed) != 23) return 4;
+
+    const auto checksum = infra::codec::CRC32C::Compute(infra::AsBytes("123456789"));
+    if (checksum != 0xE3069283u) return 15;
 
     infra::execution::RateLimiter unlimited_limiter(0);
     if (!unlimited_limiter.Acquire(128)) return 13;

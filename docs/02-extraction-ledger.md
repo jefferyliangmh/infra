@@ -15,10 +15,12 @@
 | Logger | include/lsm/logger.h / options.h / db.cpp | include/infra/observability/logger.hpp | P1b CI 通过 |
 | Metrics primitives | include/lsm/metrics.h / src/metrics.cpp | include/infra/observability/metrics.hpp | P1b CI 通过 |
 | RateLimiter | include/lsm/rate_limiter.h | include/infra/execution/rate_limiter.hpp | P1c CI 通过 |
+| CRC32C | include/lsm/crc32c.h / src/crc32c_hw_sse42.cpp | include/infra/codec/crc32c.hpp / src/codec/crc32c.cpp | P2a CI 通过 |
 
 P1a 文件系统提交：`145284b99f6f349493941fefa12930e1df5a822e`，Actions run `50234474015` 通过。
 P1b observability 最终代码提交：`0d5c2cd99cc354378702f2259c3f9c470a9014f2`，Actions run `50235474077` 通过。
 P1c RateLimiter 最终代码提交：`c4e81374ad0a743b4165838d13a79b2898009e0d`，Actions run `50236999680` 通过；详见 [P1c 验证记录](18-p1c-validation-record.md)。
+P2a CRC32C 最终代码提交：`02963b57a8c20662b634befd41a08976993f1690`，Actions run `50238371890` 通过；详见 [P2a 验证记录](21-p2a-validation-record.md)。
 
 ## 接口隔离与平台差异
 
@@ -27,10 +29,18 @@ P1c RateLimiter 最终代码提交：`c4e81374ad0a743b4165838d13a79b2898009e0d`�
 - Logger sink 独立负责输出端并发；Metrics 只作 relaxed 原子观测，不承担业务正确性同步。
 - RateLimiter 把纯令牌桶状态与线程安全等待门面分开；FIFO、取消、改速唤醒与部分令牌不退款均有契约。
 
+## P2a CRC32C 的边界
+
+- CRC32C 是错误检测码，不是密码学 MAC；不负责业务格式的字段布局。
+- 软件路径与硬件路径使用同一初值/最终异或语义；硬件仅在 CPUID 确认 SSE4.2 后启用。
+- 后端选择由函数局部 static 一次确定，不暴露运行期 Configure 或环境变量状态。
+- CRC32C 不包含 xxHash/Bloom 专用逻辑，不依赖 LSM 的 WAL/SST 类型。
+
 ## 后续
 
+- XXH64：提取为通用稳定算法 API，确定 seed/字节序语义并用独立参考实现验证。
+- ByteCodec：设计有界 reader/writer、固定/变长整数和溢出/非法输入契约。
 - Cache：handle pin 生命周期与 eviction 模型。
-- CRC/Hash/ByteCodec：独立 oracle、malformed input 与边界测试。
 - MPSC：参考模型、内存序、ABA 与节点回收。
 - RCU：domain/TLS/线程退出/延迟回收。
 - Async I/O：buffer ownership、cancel、wait-error 收割和 shutdown 矩阵。
