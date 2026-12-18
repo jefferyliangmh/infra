@@ -28,6 +28,11 @@ physical reclamation until their own release/destruction.
 - Find returns a copied optional value.
 - Erase returns false when the key is absent.
 - Snapshot is ordered according to Compare.
+
+User-supplied Compare operations and Key/Value copy operations invoked while
+reading or inserting must not re-enter the same SkipList. Erase and Clear detach
+nodes under the exclusive lock and run Key/Value destructors after releasing it.
+A null memory_resource is rejected with std::invalid_argument.
 - Copy and move are disabled because synchronization and resource ownership are
   explicit.
 
