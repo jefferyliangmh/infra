@@ -1,0 +1,25 @@
+name: infra-benchmarks
+
+on:
+  pull_request:
+  push:
+    branches:
+      - 'integration/**'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  benchmark:
+    name: Release microbenchmarks (Linux GCC)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure release benchmark build
+        run: cmake -S . -B build-bench -DCMAKE_CXX_COMPILER=g++ -DCMAKE_BUILD_TYPE=Release -DINFRA_BUILD_TESTS=OFF -DINFRA_BUILD_EXAMPLES=OFF -DINFRA_BUILD_BENCHMARKS=ON
+      - name: Build benchmark executable
+        run: cmake --build build-bench --target infra_benchmarks --parallel 2
+      - name: Run microbenchmarks
+        run: ./build-bench/infra_benchmarks
