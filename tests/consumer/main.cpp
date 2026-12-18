@@ -1,5 +1,6 @@
 #include <infra/concurrency/thread_pool.hpp>
 #include <infra/codec/crc32c.hpp>
+#include <infra/hash/xxh64.hpp>
 #include <infra/execution/rate_limiter.hpp>
 #include <infra/core/buffer.hpp>
 #include <infra/io/native_file_system.hpp>
@@ -30,6 +31,9 @@ int main() {
 
     const auto checksum = infra::codec::CRC32C::Compute(infra::AsBytes("123456789"));
     if (checksum != 0xE3069283u) return 15;
+
+    const auto hash = infra::hash::XXH64::Compute(infra::AsBytes("abc"));
+    if (hash != 0x44BC2CF5AD770999ULL) return 16;
 
     infra::execution::RateLimiter unlimited_limiter(0);
     if (!unlimited_limiter.Acquire(128)) return 13;
