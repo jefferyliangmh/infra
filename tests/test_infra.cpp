@@ -51,7 +51,7 @@ void TestCore() {
     CHECK(buffer.Size() == 3);
     CHECK(buffer.View()[1] == std::byte{0x22});
     buffer.Clear();
-    CHECK(buffer.empty());
+    CHECK(buffer.Empty());
 }
 
 void TestArena() {
