@@ -17,12 +17,14 @@
 | RateLimiter | include/lsm/rate_limiter.h | include/infra/execution/rate_limiter.hpp | P1c CI 通过 |
 | CRC32C | include/lsm/crc32c.h / src/crc32c_hw_sse42.cpp | include/infra/codec/crc32c.hpp / src/codec/crc32c.cpp | P2a CI 通过 |
 | XXH64 | include/lsm/hash_avx2.h | include/infra/codec/xxh64.hpp / src/codec/xxh64.cpp | P2b CI 通过 |
+| ByteCodec | include/lsm/block.h / src/block.cpp（Varint32） | include/infra/codec/byte_codec.hpp / src/codec/byte_codec.cpp | P2c CI 通过 |
 
 P1a 文件系统提交：`145284b99f6f349493941fefa12930e1df5a822e`，Actions run `50234474015` 通过。
 P1b observability 最终代码提交：`0d5c2cd99cc354378702f2259c3f9c470a9014f2`，Actions run `50235474077` 通过。
 P1c RateLimiter 最终代码提交：`c4e81374ad0a743b4165838d13a79b2898009e0d`，Actions run `50236999680` 通过；详见 [P1c 验证记录](18-p1c-validation-record.md)。
 P2a CRC32C 最终代码提交：`02963b57a8c20662b634befd41a08976993f1690`，Actions run `50238371890` 通过；详见 [P2a 验证记录](21-p2a-validation-record.md)。
 P2b XXH64 最终代码提交：`068ce97e418643d38d9571eee7847542f22fd738`，Actions run `50239522494` 通过；详见 [P2b 验证记录](24-p2b-validation-record.md)。
+P2c ByteCodec 最终代码提交：`0b0405a039b6849c47e3972e746ea6745784105b`，Actions run `50241380701` 通过；详见 [P2c 验证记录](27-p2c-validation-record.md)。
 
 ## 接口隔离与平台差异
 
@@ -46,10 +48,17 @@ P2b XXH64 最终代码提交：`068ce97e418643d38d9571eee7847542f22fd738`，Acti
 - XXH64 是非加密型哈希，不应用作密码认证或 MAC。
 - SIMD batch adapter 如有实际性能需求，再独立设计、benchmark 并证明与标量结果逐位一致。
 
+## P2c ByteCodec 的边界
+
+- Reader/Writer 仅借用输入/输出 span，不拥有或扩容底层缓冲。
+- 固定宽度整数统一 little-endian；Varint32/64 使用 canonical unsigned LEB128。
+- Reader 遇到截断、溢出、超长或非最短 varint 时不推进游标；长度前缀连同完整 payload 一起预检。
+- Writer 在写入前检查总容量；容量不足时不改输出字节和游标。
+- 不承载 Block entry、restart array、SST trailer 等数据库专用布局。
+
 ## 后续
 
-- ByteCodec：设计有界 reader/writer、固定/变长整数和溢出/非法输入契约。
-- Cache：handle pin 生命周期与 eviction 模型。
+- Sharded Cache：handle pin 生命周期与 eviction 模型。
 - MPSC：参考模型、内存序、ABA 与节点回收。
 - RCU：domain/TLS/线程退出/延迟回收。
 - Async I/O：buffer ownership、cancel、wait-error 收割和 shutdown 矩阵。
