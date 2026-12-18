@@ -173,7 +173,6 @@ if(INFRA_BUILD_TESTS)
         set_target_properties(${target} PROPERTIES
             CXX_STANDARD 23 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
 
-
         add_test(NAME ${target} COMMAND ${target})
     endfunction()
 
@@ -265,5 +264,4 @@ if(INFRA_BUILD_SOAK_TESTS)
     target_compile_features(infra_soak_tests PRIVATE cxx_std_23)
     set_target_properties(infra_soak_tests PROPERTIES
         CXX_STANDARD 23 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
-
 endif()
