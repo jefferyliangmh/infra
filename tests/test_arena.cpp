@@ -1,0 +1,59 @@
+#include "infra/memory/arena.hpp"
+#include "test_support.hpp"
+
+#include <cstdint>
+#include <iostream>
+#include <limits>
+#include <type_traits>
+
+namespace {
+struct SmallObject final {
+    explicit SmallObject(int initial) : value(initial) {}
+    int value{};
+};
+static_assert(std::is_trivially_destructible_v<SmallObject>);
+
+void TestArenaAllocationAndAlignment() {
+    infra::Arena arena(128);
+    auto first = arena.Allocate(24, 64);
+    INFRA_CHECK(first && reinterpret_cast<std::uintptr_t>(first->data()) % 64 == 0);
+
+    auto second = arena.Allocate(512, 128);
+    INFRA_CHECK(second && reinterpret_cast<std::uintptr_t>(second->data()) % 128 == 0);
+    INFRA_CHECK(arena.BlockCount() >= 2);
+    INFRA_CHECK(arena.BytesReserved() >= 536);
+
+    auto invalid = arena.Allocate(8, 3);
+    INFRA_CHECK(!invalid && invalid.error().code == infra::Errc::invalid_alignment);
+
+    auto overflow = arena.Allocate(std::numeric_limits<std::size_t>::max(), 64);
+    INFRA_CHECK(!overflow && overflow.error().code == infra::Errc::resource_exhausted);
+
+    auto object = arena.Create<SmallObject>(17);
+    INFRA_CHECK(object && (*object)->value == 17);
+}
+
+void TestArenaReset() {
+    infra::Arena arena(256);
+    INFRA_CHECK(arena.Allocate(32));
+    INFRA_CHECK(arena.BlockCount() == 1);
+    arena.Reset();
+    INFRA_CHECK(arena.BlockCount() == 0);
+    INFRA_CHECK(arena.BytesReserved() == 0);
+
+    auto empty = arena.Allocate(0);
+    INFRA_CHECK(empty && empty->empty());
+}
+} // namespace
+
+int main() {
+    try {
+        TestArenaAllocationAndAlignment();
+        TestArenaReset();
+        std::cout << "infra_memory_tests: PASS\n";
+        return 0;
+    } catch (const std::exception& exception) {
+        std::cerr << "infra_memory_tests: FAIL: " << exception.what() << '\n';
+        return 1;
+    }
+}

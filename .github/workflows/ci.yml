@@ -1,0 +1,77 @@
+name: infra-ci
+
+on:
+  push:
+    branches:
+      - main
+      - 'extract/**'
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: 'Build (${{ matrix.name }})'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Linux GCC
+            os: ubuntu-latest
+            compiler: g++
+          - name: Linux Clang
+            os: ubuntu-latest
+            compiler: clang++
+          - name: Windows MSVC
+            os: windows-latest
+            compiler: msvc
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Clean build directory
+        run: cmake -E rm -rf build
+      - name: Configure (Unix)
+        if: runner.os != 'Windows'
+        run: cmake -S . -B build -DCMAKE_CXX_COMPILER=${{ matrix.compiler }} -DCMAKE_BUILD_TYPE=Release -DINFRA_BUILD_TESTS=ON -DINFRA_BUILD_EXAMPLES=ON
+      - name: Configure (Windows)
+        if: runner.os == 'Windows'
+        run: cmake -S . -B build -A x64 -DINFRA_BUILD_TESTS=ON -DINFRA_BUILD_EXAMPLES=ON
+      - name: Build
+        run: cmake --build build --config Release --parallel 2
+      - name: Test
+        run: ctest --test-dir build -C Release --output-on-failure
+      - name: Install package
+        run: cmake --install build --config Release --prefix install-prefix
+      - name: Configure installed consumer
+        run: cmake -S tests/consumer -B consumer-build -DCMAKE_PREFIX_PATH=${{ github.workspace }}/install-prefix
+      - name: Build installed consumer
+        run: cmake --build consumer-build --config Release --parallel 2
+      - name: Test installed consumer
+        run: ctest --test-dir consumer-build -C Release --output-on-failure
+      - name: Compiler version
+        if: runner.os != 'Windows'
+        run: ${{ matrix.compiler }} --version
+
+  sanitizers:
+    name: 'Sanitizers (${{ matrix.sanitizer }})'
+    strategy:
+      fail-fast: false
+      matrix:
+        sanitizer: [asan_ubsan, tsan]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Clean sanitizer build
+        run: cmake -E rm -rf build-sanitizer
+      - name: Configure ASan/UBSan
+        if: matrix.sanitizer == 'asan_ubsan'
+        run: cmake -S . -B build-sanitizer -DCMAKE_CXX_COMPILER=g++ -DCMAKE_BUILD_TYPE=Debug -DINFRA_ENABLE_ASAN_UBSAN=ON
+      - name: Configure TSan
+        if: matrix.sanitizer == 'tsan'
+        run: cmake -S . -B build-sanitizer -DCMAKE_CXX_COMPILER=g++ -DCMAKE_BUILD_TYPE=Debug -DINFRA_ENABLE_TSAN=ON
+      - name: Build sanitizer
+        run: cmake --build build-sanitizer --parallel 2
+      - name: Test sanitizer
+        run: ctest --test-dir build-sanitizer --output-on-failure
