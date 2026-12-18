@@ -58,3 +58,11 @@ target_link_libraries(app PRIVATE infra::infra)
 源项目构建标准为 C++20；infra 统一采用 C++23。来源仓库无仓库级许可证声明，因此各批次独立重写，不复制源文件或第三方实现。
 
 版本状态：`0.1.0-dev`，不得作为生产稳定依赖。
+
+
+## P3：跨模块集成、API 稳定性与性能基准
+
+- 跨模块集成测试覆盖 PrefixBlock 编码、Bloom Filter、SkipList、Compression Registry、CRC32C 和 XXH64 的完整数据流。
+- API 稳定性审查记录所有权、借用生命周期、异常和并发契约；修正 SkipList 在获取 shared_mutex 时错误声明 noexcept 的接口。
+- 可选 Release microbenchmark：配置 `-DINFRA_BUILD_BENCHMARKS=ON`；CI 输出 CSV 风格的 ns/op 与 ops/s 诊断结果，不设置跨机器性能门槛。
+- 全矩阵 CI（GCC、Clang、MSVC、ASan/UBSan、TSan）及 GCC/Clang/MSVC 安装 consumer 验证通过。详见 `docs/33-p3-api-stability-and-benchmarks.md`。
