@@ -12,7 +12,7 @@ endforeach()
 
 file(GLOB_RECURSE _infra_actual_headers CONFIGURE_DEPENDS LIST_DIRECTORIES false
     RELATIVE "${INFRA_ROOT_DIR}/include"
-    "${PROJECT_SOURCE_DIR}/include/infra/*.hpp")
+    "${INFRA_ROOT_DIR}/include/infra/*.hpp")
 list(SORT _infra_manifest_headers)
 list(SORT _infra_actual_headers)
 if(NOT _infra_manifest_headers STREQUAL _infra_actual_headers)
