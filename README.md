@@ -9,13 +9,13 @@
 | `infra::core` | Error / Result、ByteView、Buffer | 首批验证通过 |
 | `infra::memory` | Arena | 首批验证通过 |
 | `infra::concurrency` | 有界 ThreadPool | 首批验证通过 |
-| `infra::io` | 文件句柄、文件操作、目录操作、进程锁 | P1 实现候选，待 CI |
+| `infra::io` | 文件句柄、路径级文件操作、目录操作、进程锁 | <badge>待验证</badge> |
 | `infra::observability` | Logger / Metrics | 计划中 |
 | `infra::cache` | 泛型分片缓存 | 计划中 |
 | `infra::codec` | CRC32C / Hash / ByteCodec | 计划中 |
 | `infra::execution` | RateLimiter 等执行原语 | 计划中 |
 
-首批 P0 通过 Linux GCC、Linux Clang、Windows MSVC、ASan/UBSan、TSan 和三平台安装 consumer 验收。P1 文件系统正在独立分支验证，尚未宣布稳定。
+P0 已通过 Linux GCC、Linux Clang、Windows MSVC、ASan/UBSan、TSan 和三平台安装 consumer 验收。P1 的文件系统子批次已完成实现和跨平台验证，具体证据见 [P1 验证记录](docs/12-p1-validation-record.md)。P1 的 Logger/Metrics/RateLimiter 尚未完成。
 
 ## 技术要求
 

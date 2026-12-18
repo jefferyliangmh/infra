@@ -29,9 +29,13 @@
 7. Windows 目录 Flush 不支持时返回显式 not_supported；权限错误必须失败关闭。
 8. FileLock 通过 RAII 持有句柄，busy 是可识别的独立错误。
 
-## 验收路径
+## 验收
 
-- 干净构建并独立运行 `infra_io_tests`。
-- 覆盖短读/EOF、偏移读写、追加、覆盖、文件长度、截断、原子替换、目录枚举/同步、硬链接、锁冲突与显式释放。
+- 独立目标 `infra_io_tests` 通过。
+- 覆盖 EOF/短读、并发位置读、偏移写、溢出拒绝、并发追加、Flush/Sync、路径存在性/长度/删除/截断、替换已有目标、硬链接、目录枚举/同步、锁冲突与显式释放。
 - 用注入的 writer 验证 Sync 错误会完整向上传播。
-- GCC、Clang、MSVC C++23；ASan/UBSan、TSan；三平台安装 consumer 必须实际使用 infra::io。
+- GCC、Clang、MSVC C++23；ASan/UBSan、TSan；三个平台安装 consumer 均通过。
+
+验证 commit：`145284b99f6f349493941fefa12930e1df5a822e`。
+GitHub Actions：<https://github.com/jefferyliangmh/infra/actions/runs/50234474015>。
+详细 job 和验证范围见 [P1 验证记录](12-p1-validation-record.md)。

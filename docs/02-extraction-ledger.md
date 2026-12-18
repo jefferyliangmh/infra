@@ -9,11 +9,11 @@
 | Buffer | Slice 借用语义配套 | include/infra/core/buffer.hpp | P0 CI 通过 |
 | Arena | include/lsm/arena.h | include/infra/memory/arena.hpp | P0 CI 通过 |
 | ThreadPool | include/lsm/util/thread_pool.h + src/util/thread_pool.cpp | include/infra/concurrency/thread_pool.hpp | P0 CI 通过 |
-| File handles | include/lsm/env.h / env_posix.cpp / env_win.cpp | include/infra/io/file*.hpp | P1 实现候选，待 CI |
-| Directory operations | include/lsm/env.h / env_posix.cpp / env_win.cpp | include/infra/io/directory_access.hpp | P1 实现候选，待 CI |
-| Process lock | include/lsm/env.h / env_posix.cpp / env_win.cpp | include/infra/io/file_lock.hpp | P1 实现候选，待 CI |
+| File handles | include/lsm/env.h / env_posix.cpp / env_win.cpp | include/infra/io/file*.hpp | P1a CI 通过 |
+| Directory operations | include/lsm/env.h / env_posix.cpp / env_win.cpp | include/infra/io/directory_access.hpp | P1a CI 通过 |
+| Process lock | include/lsm/env.h / env_posix.cpp / env_win.cpp | include/infra/io/file_lock.hpp | P1a CI 通过 |
 
-P1 实现提交：`c5bbfe199915cc82b0ba143f01e8e1a437c9690b`（之后的修订提交会记录在 P1 PR 中）。
+P1a 最终提交：`145284b99f6f349493941fefa12930e1df5a822e`；Actions run `50234474015` 全部 job 成功；详见 [P1 验证记录](12-p1-validation-record.md)。
 
 ## P1 的接口隔离与平台差异
 
@@ -26,8 +26,8 @@ P1 实现提交：`c5bbfe199915cc82b0ba143f01e8e1a437c9690b`（之后的修订�
 
 ## 延后
 
-- RateLimiter：定义公平性、取消、时钟可测性。
 - Logger/Metrics：定义多 sink、多 producer 的 backpressure 和关闭语义。
+- RateLimiter：定义公平性、取消、时钟可测性。
 - MPSC：独立参考模型、内存序、ABA 与节点回收审查。
 - RCU：domain/TLS/线程退出/延迟回收测试。
 - Cache：handle pin 生命周期与 eviction 模型。

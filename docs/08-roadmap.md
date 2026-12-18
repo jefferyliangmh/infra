@@ -3,8 +3,8 @@
 | 阶段 | 组件 | 核心验收 |
 |---|---|---|
 | P0 已实现 | Error/Result、ByteView/Buffer、Arena、ThreadPool | C++23、多平台、生命周期/并发契约、clean build、sanitizers |
-| P1 当前 | File access、file operations、directory operations、FileLock | 接口隔离、POSIX/Windows 能力矩阵、故障注入、安装 consumer |
-| P1 后续 | Logger、Metrics、RateLimiter | sink/collector 替换、可控时钟、取消和背压 |
+| P1a 已实现 | FileAccess、FileOperations、DirectoryAccess、FileLock | 接口隔离、POSIX/Windows 后端、故障传播、consumer |
+| P1b 待实现 | Logger、Metrics、RateLimiter | sink/collector 替换、可控时钟、取消和背压 |
 | P2 | CRC32C、Hash、ByteCodec、Sharded Cache | 独立 oracle、性能基准、句柄生命周期 |
 | P3 | MPSC、Snapshot/RCU、Async I/O | 模型测试、内存序审查、buffer 生命周期与关闭矩阵 |
 | P4 | 跨项目组合与迁移 | 独立 consumer、示例项目、安装和版本策略 |
