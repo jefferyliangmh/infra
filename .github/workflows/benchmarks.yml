@@ -56,7 +56,7 @@ jobs:
       - name: Run core-component contention benchmarks
         run: ./build-bench/infra_core_contention_benchmarks
       - name: Run advanced native I/O benchmarks (Linux io_uring)
-        run: sudo ./build-bench/infra_native_async_io_benchmarks --rounds 2 --operations 128 --raw-samples build-bench/native-io-samples.csv | tee build-bench/native-io-run.csv
+        run: sudo ./build-bench/infra_native_async_io_benchmarks --rounds 21 --operations 128 --raw-samples build-bench/native-io-samples.csv | tee build-bench/native-io-run.csv
       - name: Smoke test native io_uring benchmark matrix
         run: |
           python3 - <<'PY'
@@ -186,7 +186,7 @@ jobs:
       - name: Build native I/O benchmark
         run: cmake --build build-bench --config Release --target infra_native_async_io_benchmarks --parallel 2
       - name: Run IOCP batch-size matrix
-        run: .\build-bench\Release\infra_native_async_io_benchmarks.exe --rounds 2 --operations 128 --raw-samples build-bench/native-iocp-samples.csv | Tee-Object -FilePath build-bench/native-iocp-run.csv
+        run: .\build-bench\Release\infra_native_async_io_benchmarks.exe --rounds 21 --operations 128 --raw-samples build-bench/native-iocp-samples.csv | Tee-Object -FilePath build-bench/native-iocp-run.csv
       - name: Smoke test IOCP batch-size matrix
         shell: pwsh
         run: |
@@ -198,5 +198,5 @@ jobs:
           if (Compare-Object $expected $modes) { throw "Unexpected IOCP batch matrix: $($modes -join ',')" }
           if (@($rows | Where-Object { [double]$_.median_ns_op -le 0 -or [double]$_.mib_per_second -le 0 }).Count -ne 0) { throw "Invalid IOCP benchmark metrics" }
           $samples = Import-Csv build-bench/native-iocp-samples.csv
-          if ($samples.Count -ne 40) { throw "Expected 40 raw IOCP samples, got $($samples.Count)" }
+          if ($samples.Count -ne 420) { throw "Expected 40 raw IOCP samples, got $($samples.Count)" }
           if (@($samples | Where-Object { [double]$_.ns_op -le 0 }).Count -ne 0) { throw "Invalid IOCP raw samples" }

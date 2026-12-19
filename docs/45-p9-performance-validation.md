@@ -36,7 +36,9 @@ after the timed interval.
 
 Output columns include workload/mode, payload size, operations, rounds,
 Median, nearest-rank P95, operations/sec, MiB/sec and checksum. Optional raw
-per-round samples are supported through `--raw-samples`.
+per-round samples are supported through `--raw-samples`. The standard CI run
+uses 21 rounds (rather than a two-round smoke-only sample) so nearest-rank P95
+is not merely the maximum of two measurements.
 
 ## CI
 

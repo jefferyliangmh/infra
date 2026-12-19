@@ -40,7 +40,7 @@ constexpr std::size_t kQueueDepth = 64;
 constexpr std::size_t kRegisteredBufferSize = 64u * 1024u;
 constexpr std::size_t kPayloadSizes[] = {4096, 64u * 1024u};
 
-std::size_t g_rounds = 3;
+std::size_t g_rounds = 21;
 std::size_t g_operations = 256;
 std::ofstream g_raw_samples;
 
