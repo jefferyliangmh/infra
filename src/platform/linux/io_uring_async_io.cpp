@@ -483,6 +483,10 @@ private:
     void Cancel(const std::shared_ptr<Operation>& operation) noexcept {
         std::lock_guard lock(mutex_);
         if (stopping_ || !pending_.contains(operation->id)) return;
+        // fsync is submitted directly to the kernel and may already be carrying
+        // out a durability operation. Do not send an async-cancel SQE for it;
+        // wait for its original CQE and report the actual durability result.
+        if (operation->kind == OperationKind::sync) return;
         operation->cancel_requested.store(true, std::memory_order_release);
         io_uring_sqe* sqe = ::io_uring_get_sqe(&ring_);
         if (sqe == nullptr) return; // Cancellation is best-effort under SQ pressure.
