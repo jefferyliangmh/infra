@@ -25,6 +25,7 @@ void TestKnownVectors() {
 }
 
 void TestOfficialReferenceVectorsAndUnalignedInputs() {
+    using infra::hash::XXH64;
     // Official XXH64 sanity vectors and deterministic input generator from
     // Cyan4973/xxHash tests/sanity_test_vectors.h + tests/sanity_test.c.
     // The upstream generator starts at PRIME32 and multiplies by PRIME64
