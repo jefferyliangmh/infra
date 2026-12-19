@@ -12,6 +12,8 @@
 #include "test_support.hpp"
 #include <algorithm>
 #include <array>
+#include <cstddef>
+#include <cstdint>
 #include <atomic>
 #include <chrono>
 #include <filesystem>
@@ -19,6 +21,8 @@
 #include <memory>
 #include <optional>
 #include <span>
+#include <stdexcept>
+#include <system_error>
 #include <string>
 #include <string_view>
 #include <thread>
