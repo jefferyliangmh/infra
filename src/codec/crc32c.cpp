@@ -102,7 +102,10 @@ CRC32C::ImplFn CRC32C::Resolve() noexcept {
 }
 
 Crc32cBackend CRC32C::EffectiveBackend() noexcept {
-    return Resolve() == &ComputeHardware
+    // Do not infer the selected backend from function-pointer identity:
+    // link-time identical-code folding can merge the software-only stubs
+    // on architectures where SSE4.2 is not compiled in.
+    return HardwareAvailable()
         ? Crc32cBackend::hardware_sse42
         : Crc32cBackend::software;
 }
