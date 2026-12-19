@@ -12,7 +12,7 @@ The small file envelope is test-fixture framing only. It is not a new infra stor
 
 ## Platform matrix
 
-The main build and installed-consumer/API compatibility gates cover Linux x86_64 and ARM64, macOS 26 ARM64 and Intel x86_64, and Windows x86_64 and ARM64. Each matrix entry compiles and executes the full test suite and installed consumer tests.
+The main build and installed-consumer/API compatibility gates cover Linux x86_64 and ARM64, macOS 15 ARM64 and Intel x86_64, and Windows x86_64 and ARM64. Each matrix entry compiles and executes the full test suite and installed consumer tests.
 
 Sanitizer and fuzz jobs remain on their established Linux x86_64 runners; this does not imply sanitizer support on every platform. The x86 CRC32C implementation remains runtime-dispatched and the software path is retained on non-x86 architectures. Endianness-sensitive fields are encoded explicitly rather than using host object layout.
 
@@ -31,7 +31,7 @@ The workload is deterministic and designed to compare component composition and 
 
 ## Validation boundaries
 
-Main CI and API compatibility gates exercise Linux x86_64, Linux ARM64, macOS 26 ARM64, macOS 26 Intel, Windows x86_64, and Windows ARM64. ASan/UBSan and TSan continue on Linux x86_64. Fuzz and soak jobs continue on their established Linux runners. Performance runs are smoke-tested in CI; timings are diagnostics, not pass/fail performance thresholds.
+Main CI and API compatibility gates exercise Linux x86_64, Linux ARM64, macOS 15 ARM64, macOS 15 Intel, Windows x86_64, and Windows ARM64. ASan/UBSan and TSan continue on Linux x86_64. Fuzz and soak jobs continue on their established Linux runners. Performance runs are smoke-tested in CI; timings are diagnostics, not pass/fail performance thresholds.
 
 
 The macOS jobs select the Homebrew GCC toolchain so the tested standard library provides the C++23 move_only_function and the C++20 stop-token/jthread facilities used by ThreadPool; the platform under test remains the native macOS runner.

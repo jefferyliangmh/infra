@@ -27,11 +27,11 @@ jobs:
             compiler: g++
             arch: ""
           - name: macOS ARM64 GCC
-            os: macos-26
+            os: macos-15
             compiler: g++
             arch: ""
           - name: macOS Intel GCC
-            os: macos-26-intel
+            os: macos-15-intel
             compiler: g++
             arch: ""
           - name: Windows MSVC x64
@@ -48,7 +48,7 @@ jobs:
       - name: Install GCC C++23 toolchain (macOS)
         if: runner.os == 'macOS'
         run: |
-          brew install gcc
+          HOMEBREW_NO_AUTO_UPDATE=1 brew install --force-bottle gcc
           python3 - <<'PY'
           import glob
           import os
