@@ -33,9 +33,11 @@ jobs:
           if [ "$EVENT_NAME" != "pull_request" ]; then
             exit 0
           fi
-          run_ids="$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs?per_page=100" --jq '.workflow_runs[] | select(.event == "pull_request" and .head_branch == env.PR_BRANCH and .name == env.WORKFLOW_NAME and .id != (env.CURRENT_RUN_ID | tonumber) and .status != "completed") | .id')"
+          run_ids="$(gh run list --branch "$PR_BRANCH" --workflow "$WORKFLOW_NAME" --limit 100 --json databaseId,status --jq '.[] | select(.status != "completed") | .databaseId')"
           for run_id in $run_ids; do
-            gh api --method POST "repos/$GITHUB_REPOSITORY/actions/runs/$run_id/cancel" || true
+            if [ "$run_id" != "$CURRENT_RUN_ID" ]; then
+              gh run cancel "$run_id" || true
+            fi
           done
   build:
     needs: cancel-superseded
