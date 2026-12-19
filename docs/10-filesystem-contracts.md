@@ -79,3 +79,55 @@
 ## 9. 不在本批范围内
 
 异步 I/O、内存映射、目录递归删除、符号链接策略、文件 watcher、权限/ACL 配置、预分配、直接 I/O、跨卷复制、目录树原子发布和硬实时持久性承诺暂不提供。它们必须按真实调用需求单独设计。
+
+
+## 10. Crash consistency and durable replacement protocol
+
+For a single-file replacement that must preserve the previous complete version
+until the replacement is published, use a staging file in the destination
+directory (and therefore on the same filesystem/volume):
+
+1. Create/truncate the staging file and write the complete framed payload.
+2. Call `Sync()` on the staging file and propagate any error. Close the staging
+   writer before publishing when practical.
+3. Call `AtomicReplace(stage, destination)`. Do not implement a cross-volume
+   copy-and-delete fallback; the atomic contract is same-filesystem/volume only.
+4. Call `SyncDirectory(destination.parent_path())`. If source and destination
+   are in different directories on the same filesystem, also sync the source
+   parent directory because the rename removes the source directory entry.
+5. Treat `DirectorySyncResult::not_supported` as an explicit durability
+   downgrade, not as success. The application must either reject the commit or
+   apply a documented weaker durability policy.
+
+The expected recovery states are:
+
+- Before replacement: the destination remains the previous complete version;
+  an unreferenced staging file may remain and can be removed during recovery.
+- After replacement but before successful destination-directory sync: the new
+  version is visible to live processes, but the post-power-loss namespace
+  outcome is not guaranteed by this interface.
+- After file Sync, AtomicReplace, and successful parent-directory Sync: the
+  library has issued the platform durability requests in the required order.
+  This is the strongest guarantee exposed here, not a promise against dishonest
+  device caches, controller/firmware bugs, remote filesystem semantics,
+  hypervisor behavior, or hardware failure.
+
+Platform notes:
+
+- Linux uses `fsync(file)`, same-filesystem `rename()`, and
+  `fsync(parent-directory)`. A filesystem may reject directory fsync; the
+  backend reports `not_supported` only for explicitly recognized unsupported
+  errors and propagates other failures.
+- Windows uses `FlushFileBuffers(file)` and
+  `MoveFileExW(..., MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)`.
+  Directory `FlushFileBuffers` is attempted; a documented unsupported result
+  is returned as `not_supported`. A successful file flush and write-through
+  rename are not a universal hardware power-loss guarantee.
+- Network filesystems, container overlay filesystems, virtual disks, and
+  storage devices with volatile write caches require deployment-specific
+  validation. The library does not claim uniform crash durability across them.
+
+A child-process termination/reopen test validates application-level transaction
+ordering and resource cleanup after process exit. It is not a power-cut test:
+only VM/device power interruption or an equivalent storage fault-injection
+environment can establish post-power-loss behavior for a particular deployment.

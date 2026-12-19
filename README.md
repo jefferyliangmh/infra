@@ -95,3 +95,10 @@ target_link_libraries(app PRIVATE infra::infra)
 - Windows IOCP worker 使用 GetQueuedCompletionStatusEx 按配置 batch size 批量移除 completion packet，每个 worker 的 OVERLAPPED_ENTRY 数组在启动时预分配。
 - 注册资源、SQPOLL、multishot 与 SEND_ZC 均可独立关闭；受限内核返回明确的 not_supported/permission error。Windows 不暴露 Linux 专属 socket SEND_ZC API。
 - 测试覆盖 registered file/buffer read/write、SQPOLL 探测与 I/O、socket multishot 多消息读取/取消、SEND_ZC loopback 传输和 IOCP batch 高并发负载；性能结果记录环境，不设跨机器阈值。
+
+
+## 生产可靠性加固
+
+P0 加固范围、事务顺序、持久化边界、崩溃恢复验证、Append 失败语义、
+1.0 兼容策略与发布前置条件见
+[Production Readiness Hardening](docs/42-production-readiness-hardening.md)。

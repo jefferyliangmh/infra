@@ -596,14 +596,52 @@ bool TestNativeBackend(bool require_native) {
         INFRA_CHECK(cancelled_or_completed->Size() <= large_size);
     }
 
+    // A submitted Append permanently reserves its full tail range. Cancellation
+    // may leave an unwritten suffix, but the next Append must never reuse or
+    // overlap that range. The outcome is intentionally race-tolerant.
+    const std::uint64_t reserved_append_offset = writer->Size();
+    constexpr std::size_t reserved_append_size = 2u * 1024u * 1024u;
+    infra::Buffer reserved_append_payload(reserved_append_size);
+    std::fill(reserved_append_payload.MutableView().begin(),
+              reserved_append_payload.MutableView().end(), std::byte{0xc3});
+    auto reserved_append = service->Append(
+        writer, std::move(reserved_append_payload));
+    INFRA_CHECK(reserved_append);
+    reserved_append->Cancel();
+    const auto reserved_append_result = reserved_append->Get();
+    if (reserved_append_result)
+        INFRA_CHECK(*reserved_append_result == reserved_append_size);
+
+    constexpr std::byte tail_marker{0xd7};
+    auto tail_append = service->Append(writer, MakeBuffer({0xd7}));
+    INFRA_CHECK(tail_append);
+    const auto tail_append_result = tail_append->Get();
+    INFRA_CHECK(tail_append_result && *tail_append_result == 1);
+    const std::uint64_t expected_tail_offset =
+        reserved_append_offset + reserved_append_size;
+    INFRA_CHECK(writer->Size() == expected_tail_offset + 1);
+
+    auto append_sync = service->Sync(writer);
+    INFRA_CHECK(append_sync && append_sync->Get());
+    auto tail_reader_result = service->OpenRead(path);
+    INFRA_CHECK(tail_reader_result);
+    auto tail_reader = std::move(*tail_reader_result);
+    auto tail_read = service->ReadAt(tail_reader, expected_tail_offset, 1);
+    INFRA_CHECK(tail_read);
+    const auto tail_read_result = tail_read->Get();
+    INFRA_CHECK(tail_read_result && tail_read_result->Size() == 1);
+    INFRA_CHECK(tail_read_result->View()[0] == tail_marker);
+
     INFRA_CHECK(service->InFlight() == 0);
     INFRA_CHECK(service->Capacity() == 64);
 
-    auto drain_request = service->ReadAt(reader, 0, 1);
+    // Shutdown must drain already-accepted work before the completion
+    // dispatcher/workers and their pinned request state are torn down.
+    auto drain_request = service->ReadAt(tail_reader, 0, large_size);
     INFRA_CHECK(drain_request);
     INFRA_CHECK(service->Shutdown());
     auto drained_result = drain_request->Get();
-    INFRA_CHECK(drained_result && drained_result->Size() == 1);
+    INFRA_CHECK(drained_result && drained_result->Size() == large_size);
 
     auto after_shutdown = service->ReadAt(reader, 0, 1);
     INFRA_CHECK(!after_shutdown &&
@@ -630,6 +668,7 @@ bool TestNativeBackend(bool require_native) {
     INFRA_CHECK(std::filesystem::file_size(path) ==
                 file_size_before_rejected_open);
 
+    tail_reader.reset();
     concurrent_reader.reset();
     reader.reset();
     writer.reset();

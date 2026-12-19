@@ -202,9 +202,11 @@ public:
 
     // WriteAt returns the number of bytes written by its kernel operation; a
     // short write is reported and may be resumed by the caller at offset + count.
-    // Append completes the entire owned Buffer or returns an error. On a
-    // single NativeAsyncFile, tail reservation/submission is serialized while
-    // kernel completions may occur out of order over disjoint ranges.
+    // Append attempts to write the entire owned Buffer. A successful submission
+    // reserves its complete tail range before returning; that reservation is never
+    // rolled back if the request is later cancelled or fails after partial progress.
+    // Later appends therefore use the next reserved range, and a failed append may
+    // leave a hole. Completion order may differ over disjoint reserved ranges.
     [[nodiscard]] Result<NativeAsyncIoRequest<std::size_t>> WriteAt(
         const std::shared_ptr<NativeAsyncFile>& file,
         std::uint64_t offset, Buffer data);

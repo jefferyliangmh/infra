@@ -8,6 +8,10 @@ project version and tagged as `vX.Y.Z`.
 
 ### Added
 
+- Child-process termination and reopen tests for staged file replacement recovery.
+- Explicit native async Append reservation semantics and cancellation-race coverage.
+- Production readiness hardening plan and P0 release criteria.
+
 - CMake configure, build, and test presets for GCC, Clang, sanitizers,
   benchmarks, and static analysis.
 - Curated Clang-Tidy checks and a pull-request static-analysis job.
