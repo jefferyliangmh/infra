@@ -66,10 +66,10 @@ jobs:
               raise SystemExit("Homebrew GCC compiler was not found")
           compiler = max(
               candidates,
-              key=lambda path: tuple(int(part) for part in re.findall(r"\\d+", path.rsplit("-", 1)[-1])),
+              key=lambda path: tuple(int(part) for part in re.findall(r"\d+", path.rsplit("-", 1)[-1])),
           )
           with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as env:
-              env.write(f"INFRA_CXX_COMPILER={compiler}\\n")
+              env.write(f"INFRA_CXX_COMPILER={compiler}\n")
           PY
       - name: Configure (Unix)
         if: runner.os != 'Windows'
