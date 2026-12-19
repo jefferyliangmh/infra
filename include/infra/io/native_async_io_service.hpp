@@ -84,7 +84,7 @@ public:
         try {
             cancel_();
         } catch (...) {
-            // Cancellation is advisory; the operation remains owned by the backend.
+            // Cancel 仅是尽力请求；请求仍由后端持有，直到原始 I/O 进入终态。
         }
     }
 
@@ -268,8 +268,8 @@ public:
         const std::shared_ptr<NativeAsyncSocket>& socket, Buffer data);
 #endif
 
-    // Rejects new submissions and drains all accepted operations and terminal
-    // kernel notifications before stopping the completion dispatcher/workers.
+    // 拒绝新请求，并排空所有已接受操作及其终态内核通知，
+    // 然后才停止完成事件 dispatcher/worker。
     [[nodiscard]] Status Shutdown();
     // 当前已接受且尚未终结的请求数量；是并发观测值，不用于代替 Shutdown 或同步屏障。
     [[nodiscard]] std::size_t InFlight() const noexcept;

@@ -152,7 +152,7 @@ public:
     // NativeFileSystem 没有用户态写缓冲，Flush 是 no-op；真正请求稳定存储同步使用 Sync/fsync。
     Status Flush() override {
         std::lock_guard lock(mutex_);
-        // Native backend does not buffer writes in userspace.
+        // 原生后端不提供用户态写缓冲。
         return {};
     }
 
@@ -259,7 +259,7 @@ Result<std::uint64_t> StatFileSize(const std::filesystem::path& path) {
 Result<std::unique_ptr<IReadableFile>> NativeFileSystem::OpenRead(
     const std::filesystem::path& path) {
     if (path.empty()) return Fail(Errc::invalid_argument, "OpenRead path is empty");
-    // O_NONBLOCK prevents FIFO opens from hanging before fstat rejects non-regular files.
+    // O_NONBLOCK 可避免在 fstat 拒绝非普通文件前，打开 FIFO 时因等待 writer 而挂起。
     const int descriptor = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK);
     if (descriptor < 0) {
         const int saved = errno;

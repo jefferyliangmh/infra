@@ -341,9 +341,8 @@ public:
             auto future = operation->sync_completion.get_future();
             const Status submitted = SubmitSync(operation);
             if (!submitted) return std::unexpected(submitted.error());
-            // Sync is a non-cancellable durability operation. The original
-            // IOCP work packet dispatches FlushFileBuffers and owns the state
-            // until the completion worker reports the result.
+            // Sync 是不可取消的耐久性操作。原始 IOCP 内部 work packet 会执行 FlushFileBuffers，
+            // 并持续持有请求状态，直到 completion worker 报告执行结果。
             return NativeAsyncIoRequest<void>(std::move(future));
         } catch (const std::bad_alloc&) {
             return Fail(Errc::out_of_memory, "IOCP sync request allocation failed");
@@ -430,9 +429,8 @@ private:
         if (path.empty())
             return Fail(Errc::invalid_argument, "native async file path is empty");
 
-        // Hold the admission mutex over CreateFileW and IOCP association. In
-        // particular, CREATE_ALWAYS must not truncate a path after Shutdown
-        // has already closed admission.
+        // 在 CreateFileW 与 IOCP 关联的整个过程持有 admission mutex。尤其要防止
+        // Shutdown 已关闭请求入口后，CREATE_ALWAYS 仍截断目标路径。
         std::lock_guard lock(mutex_);
         if (stopping_ || shutdown_complete_ || port_ == nullptr)
             return Fail(Errc::closed, "IOCP service is shutting down");
@@ -580,7 +578,7 @@ private:
         if (operation->kind == OperationKind::sync) {
             operation->cancel_requested.store(true, std::memory_order_release);
         } else {
-            // Serialize with continuation OVERLAPPED reset/resubmission.
+            // 与 Append 短写续写过程中的 OVERLAPPED 重置和重新提交串行化。
             (void)::CancelIoEx(
                 operation->file->Handle(), &operation->overlapped);
         }
@@ -692,8 +690,7 @@ private:
         // Sync 内部包到达仅表示 worker 已取到调度任务；FlushFileBuffers 才是真正耐久性调用。
         // 同步 API 在 worker 线程运行，结果通过 sync_completion 交回用户；Sync 不提供取消句柄。
         if (operation->kind == OperationKind::sync || key == kSyncKey) {
-            // Sync has no cancellation callback: always report the actual
-            // FlushFileBuffers result for the submitted durability operation.
+            // Sync 没有取消回调：必须始终报告此次已提交耐久性操作的真实 FlushFileBuffers 结果。
             if (!failure.has_value() &&
                 ::FlushFileBuffers(operation->file->Handle())) {
                 operation->sync_completion.set_value(Status{});
@@ -774,8 +771,8 @@ private:
             // 批量出队可能一次取走多个 stop packet；当前 worker 消耗其中一个后，
             // 将其余 stop packet 重新投递，使每个剩余 worker 都有机会取到一个退出信号。
             if (stop_packets != 0) {
-                // A batch can contain more than one stop packet. Requeue all
-                // but one so every completion worker receives its own stop.
+                // 一次批量出队可能包含多个 stop packet。重新投递除当前 worker 消耗之外的其余 stop packet，
+                // 确保每个完成 worker 都能收到自己的退出事件。
                 for (std::size_t index = 1; index < stop_packets; ++index)
                     (void)::PostQueuedCompletionStatus(
                         port_, 0, kStopKey, nullptr);

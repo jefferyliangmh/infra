@@ -589,8 +589,8 @@ public:
             auto future = operation->sync_completion.get_future();
             const auto submitted = Submit(operation);
             if (!submitted) return std::unexpected(submitted.error());
-            // A submitted fsync is not cancellable; its original CQE reports
-            // the durability result and releases the operation state.
+            // 已提交的 fsync 不可取消；必须等待原始 CQE 返回真实的耐久性结果，
+            // 并由该完成事件释放请求状态。
             return NativeAsyncIoRequest<void>(std::move(future));
         } catch (const std::bad_alloc&) {
             return Fail(Errc::out_of_memory, "io_uring sync request allocation failed");
@@ -791,9 +791,8 @@ public:
             stopping_ = true;
             const Status cancelled = CancelAllMultishotLocked();
             if (!cancelled) return cancelled;
-            // CreateNativeAsyncIoBackend destroys a partially initialized
-            // backend after Initialize() fails. In that case there is no
-            // dispatcher to wake and the ring may already have been torn down.
+            // Initialize() 失败时，CreateNativeAsyncIoBackend 会销毁尚未完整初始化的后端。
+            // 此时可能尚未创建 dispatcher 可供唤醒，且 ring 也可能已在失败清理中销毁。
             if (ring_initialized_ && dispatcher_.joinable()) {
                 const Status awakened = WakeDispatcherLocked();
                 if (!awakened) return awakened;
@@ -906,9 +905,8 @@ public:
                 if (submitted == 0) std::this_thread::yield();
             } while (submitted == 0 || submitted == -EINTR);
             if (submitted < 0) {
-                // Wake the consumer, but keep the pool registered and pinned.
-                // A failed cancel submission does not prove that the kernel
-                // stopped reading from the ring.
+                // 唤醒消费者，但保持 buffer pool 处于注册且内存固定（pinned）状态。
+                // 取消 SQE 提交失败并不能证明内核已经停止读取该 ring。
                 stream->MarkFinished(Error{
                     MapErrno(-submitted), "submit multishot cancellation",
                     std::error_code(-submitted, std::generic_category())});
@@ -928,12 +926,11 @@ public:
                 MapErrno(-submitted), "submit multishot cancellation",
                 std::error_code(-submitted, std::generic_category())});
         }
-        // Original multishot CQE remains authoritative for releasing the ring.
+        // 原始 multishot CQE 才是释放 ring 的最终依据。
     }
 
-    // Called by file-state destructors after the last in-flight operation releases
-    // its shared file reference. Registration updates are serialized with SQE
-    // submission and shutdown.
+    // 最后一个在途 Operation 释放共享文件引用后，由文件状态析构函数调用。
+    // 注册表更新必须与 SQE 提交和 Shutdown 串行化。
     
 private:
     // 注册 sparse fixed-file 表，初始 slot 全部为空；打开文件/Socket 时通过 register_files_update 填充。
@@ -1045,8 +1042,8 @@ private:
             &ring_, static_cast<unsigned>(slot), &invalid_descriptor, 1);
         if (result == 1)
             registered_files_[static_cast<std::size_t>(slot)] = -1;
-        // On update failure keep the slot occupied. Reusing an uncertain slot
-        // could direct a later request to a stale kernel file reference.
+        // 更新失败时必须继续占用该 slot；复用状态不确定的 slot，
+        // 可能使后续请求指向内核中已过期的文件引用。
     }
 
     void AcquireRegisteredBufferLocked(Operation& operation) noexcept {
@@ -1357,9 +1354,8 @@ private:
     void Cancel(const std::shared_ptr<Operation>& operation) noexcept {
         std::lock_guard lock(mutex_);
         if (stopping_ || !pending_.contains(operation->id)) return;
-        // fsync is submitted directly to the kernel and may already be carrying
-        // out a durability operation. Do not send an async-cancel SQE for it;
-        // wait for its original CQE and report the actual durability result.
+        // fsync 已直接提交给内核，并可能已经在执行耐久性操作；不要为它提交异步取消 SQE，
+        // 应等待原始 CQE 并报告实际耐久性结果。
         if (operation->kind == OperationKind::sync) return;
         operation->cancel_requested.store(true, std::memory_order_release);
         io_uring_sqe* sqe = ::io_uring_get_sqe(&ring_);
@@ -1371,8 +1367,8 @@ private:
             result = ::io_uring_submit(&ring_);
             if (result == 0) std::this_thread::yield();
         } while (result == 0 || result == -EINTR);
-        // The original request's CQE remains authoritative. Its buffer and
-        // file reference stay pinned until that CQE is consumed.
+        // 原始请求的 CQE 才是终态依据；在该 CQE 被消费前，
+        // 请求缓冲区和文件引用必须保持固定且有效。
     }
 
     // 唯一 CQ 消费线程。所有 CQE 先复制 user_data/result/flags，再立即 io_uring_cqe_seen；
@@ -1380,11 +1376,9 @@ private:
     void Dispatch() noexcept {
         for (;;) {
             io_uring_cqe* cqe = nullptr;
-            // Do not use io_uring_wait_cqe_timeout() here. On kernels without
-            // IORING_FEAT_EXT_ARG liburing implements it with an internal
-            // timeout SQE, which mutates the submission queue. The backend has
-            // a separate completion thread and concurrent submitters, so that
-            // helper would violate the split SQ/CQ synchronization contract.
+            // 此处不要调用 io_uring_wait_cqe_timeout()。对于不支持 IORING_FEAT_EXT_ARG 的内核，
+            // liburing 会通过内部 timeout SQE 实现该接口，而该 SQE 会修改提交队列。后端同时存在
+            // 独立完成线程和并发提交方，因此该辅助接口会破坏 SQ 与 CQ 分离的同步约定。
             const int waited = ::io_uring_wait_cqe(&ring_, &cqe);
 
             if (waited == 0 && cqe != nullptr) {
@@ -1397,8 +1391,8 @@ private:
                     (user_data & kCancelBit) == 0)
                     Complete(user_data, result, flags);
             } else if (waited != -EINTR && waited < 0) {
-                // Preserve pending operation and all buffers across transient
-                // CQ wait failures; a kernel request may still be using them.
+                // 暂时性 CQ 等待失败时，必须继续保留 pending 请求及其全部缓冲区，
+                // 因为内核请求仍可能正在访问它们。
                 std::this_thread::sleep_for(std::chrono::milliseconds(10));
             }
 
@@ -1469,8 +1463,8 @@ private:
                                         terminal = true;
                                         stream_finish = true;
                                     } else {
-                                        // The multishot SQE remains active. The
-                                        // buffer ID is recycled only by Stream::Next.
+                                        // multishot SQE 仍处于活动状态；只有 Stream::Next 将 buffer ID 对应的缓冲区
+                                        // 所有权交给调用方之后，才允许回收该 ID。
                                         return;
                                     }
                                 } else {
@@ -1504,8 +1498,7 @@ private:
                     terminal = true;
                     stream_finish = true;
                 } else if (result == -ENOBUFS) {
-                    // The provided-buffer ring is temporarily empty because
-                    // queued packets have not been consumed by the application.
+                    // provided-buffer ring 暂时为空，是因为排队的数据包尚未被应用消费者取走。
                     operation->stream->MarkInactive(true);
                     terminal = true;
                 } else {
@@ -1817,7 +1810,7 @@ private:
 
     // user_data 高位区分取消请求 CQE；普通 Operation ID 禁止占用该位。
     static constexpr std::uint64_t kCancelBit = std::uint64_t{1} << 63;
-    // Operation IDs begin at one; zero is reserved for the shutdown wake NOP.
+    // Operation ID 从 1 开始分配；0 保留为 Shutdown 时唤醒 dispatcher 的 NOP 请求 ID。
     static constexpr std::uint64_t kWakeId = 0;
     const NativeAsyncIoOptions options_;
     const std::size_t capacity_;

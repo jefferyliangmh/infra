@@ -138,7 +138,7 @@ public:
     // 需要持久性请求时调用 Sync/FlushFileBuffers。
     Status Flush() override {
         std::lock_guard lock(mutex_);
-        // Native backend writes directly through synchronous Win32 calls.
+        // 原生后端通过同步 Win32 调用直接写入。
         return {};
     }
 

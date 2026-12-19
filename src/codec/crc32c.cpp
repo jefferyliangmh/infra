@@ -122,9 +122,9 @@ CRC32C::ImplFn CRC32C::Resolve() noexcept {
 
 // 返回当前构建/运行环境实际可采用的后端；它与 Resolve 的能力检查保持同一条件。
 Crc32cBackend CRC32C::EffectiveBackend() noexcept {
-    // Do not infer the selected backend from function-pointer identity:
-    // link-time identical-code folding can merge the software-only stubs
-    // on architectures where SSE4.2 is not compiled in.
+    // 不要通过函数指针地址推断最终选用的后端：
+    // 在未编译 SSE4.2 路径的架构上，链接期相同代码折叠（ICF）可能会
+    // 合并仅用于软件回退的桩函数，使不同逻辑入口具有相同地址。
     return HardwareAvailable()
         ? Crc32cBackend::hardware_sse42
         : Crc32cBackend::software;
