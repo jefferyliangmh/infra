@@ -16,7 +16,7 @@ Native async is a distinct target/API; the P7 ThreadPool offload service remains
 - The backend owns a bounded pending-operation registry. Submission returns queue_full at the configured capacity and closed after shutdown begins.
 - Linux SQEs hold shared operation state. CQE processing is the only path that releases the original read/write Buffer and file state. A cancel SQE produces its own CQE; it does not finish or reclaim the original request.
 - Windows file handles are created with FILE_FLAG_OVERLAPPED and associated with one IOCP instance. Each OVERLAPPED object and Buffer stays owned by the pending registry until its completion packet is dequeued. CancelIoEx is advisory; the original operation completion is still consumed.
-- Append submissions on a single NativeAsyncFile serialize tail-offset reservation and submission only; the asynchronous writes may complete out of order while targeting disjoint ranges. Other requests are not globally ordered.
+- WriteAt exposes a short completion byte count. Append internally continues partial kernel writes until its entire owned buffer is written or the operation fails. Append submissions on a single NativeAsyncFile serialize tail-offset reservation and submission only; the asynchronous writes may complete out of order while targeting disjoint ranges. Other requests are not globally ordered.
 - Shutdown closes admission, waits for pending operations to complete, then stops CQ/IOCP workers and releases the backend.
 - Sync is io_uring fsync on Linux and FlushFileBuffers dispatched from IOCP completion workers on Windows. Flush is an immediate completion because writes bypass an application buffer.
 

@@ -153,7 +153,17 @@ bool TestNativeBackend(bool require_native) {
     INFRA_CHECK(concurrent_appends.size() == concurrent_append_count);
     for (auto& request : concurrent_appends) {
         auto result = request.Get();
-        INFRA_CHECK(result && *result == append_record_size);
+        if (!result) {
+            throw std::runtime_error(
+                "concurrent append completion failed: " +
+                result.error().ToString());
+        }
+        if (*result != append_record_size) {
+            throw std::runtime_error(
+                "concurrent append short completion: " +
+                std::to_string(*result) + " of " +
+                std::to_string(append_record_size) + " bytes");
+        }
     }
     const auto concurrent_append_bytes =
         concurrent_append_count * append_record_size;

@@ -15,6 +15,7 @@
 #include <memory>
 #include <mutex>
 #include <new>
+#include <optional>
 #include <system_error>
 #include <thread>
 #include <unordered_map>
@@ -121,6 +122,9 @@ private:
         Buffer buffer;
         std::uint64_t offset{0};
         std::size_t length{0};
+        std::size_t completed{0};
+        bool append_full_write{false};
+        std::atomic<bool> cancel_requested{false};
         std::promise<Result<Buffer>> read_completion;
         std::promise<Result<std::size_t>> write_completion;
         std::promise<Status> sync_completion;
@@ -309,6 +313,7 @@ public:
         try {
             auto operation = std::make_shared<Operation>();
             operation->kind = OperationKind::write;
+            operation->append_full_write = true;
             operation->file = std::move(native);
             std::lock_guard append_lock(operation->file->AppendMutex());
             operation->offset = operation->file->AppendOffset();
@@ -471,17 +476,18 @@ private:
         return [weak_backend, weak_operation] {
             const auto request = weak_operation.lock();
             const auto backend = weak_backend.lock();
-            if (request && backend) backend->Cancel(request->id);
+            if (request && backend) backend->Cancel(request);
         };
     }
 
-    void Cancel(std::uint64_t id) noexcept {
+    void Cancel(const std::shared_ptr<Operation>& operation) noexcept {
         std::lock_guard lock(mutex_);
-        if (stopping_ || !pending_.contains(id)) return;
+        if (stopping_ || !pending_.contains(operation->id)) return;
+        operation->cancel_requested.store(true, std::memory_order_release);
         io_uring_sqe* sqe = ::io_uring_get_sqe(&ring_);
         if (sqe == nullptr) return; // Cancellation is best-effort under SQ pressure.
-        ::io_uring_prep_cancel64(sqe, id, 0);
-        sqe->user_data = id | kCancelBit;
+        ::io_uring_prep_cancel64(sqe, operation->id, 0);
+        sqe->user_data = operation->id | kCancelBit;
         int result = 0;
         do {
             result = ::io_uring_submit(&ring_);
@@ -522,32 +528,112 @@ private:
 
     void Complete(std::uint64_t id, int result) noexcept {
         std::shared_ptr<Operation> operation;
+        std::optional<Error> failure;
+        bool terminal = false;
+
         {
             std::lock_guard lock(mutex_);
             const auto found = pending_.find(id);
             if (found == pending_.end()) return;
-            operation = std::move(found->second);
-            pending_.erase(found);
-            in_flight_.fetch_sub(1, std::memory_order_relaxed);
+            operation = found->second;
+
+            if (result < 0) {
+                const int error = -result;
+                failure = Error{
+                    MapErrno(error), "io_uring operation",
+                    std::error_code(error, std::generic_category())};
+                terminal = true;
+            } else if (operation->kind == OperationKind::write &&
+                       operation->append_full_write) {
+                const auto bytes = static_cast<std::size_t>(result);
+                const auto remaining = operation->length - operation->completed;
+                if (bytes == 0) {
+                    failure = Error{
+                        Errc::io_error,
+                        "io_uring append write made no forward progress",
+                        std::error_code(EIO, std::generic_category())};
+                    terminal = true;
+                } else if (bytes > remaining) {
+                    failure = Error{
+                        Errc::internal_error,
+                        "io_uring append completion exceeded remaining bytes",
+                        {}};
+                    terminal = true;
+                } else {
+                    operation->completed += bytes;
+                    if (operation->completed < operation->length &&
+                        operation->cancel_requested.load(std::memory_order_acquire)) {
+                        failure = Error{
+                            Errc::cancelled,
+                            "io_uring append cancelled before remaining bytes were submitted",
+                            std::error_code(ECANCELED, std::generic_category())};
+                        terminal = true;
+                    } else if (operation->completed < operation->length) {
+                        io_uring_sqe* sqe = ::io_uring_get_sqe(&ring_);
+                        if (sqe == nullptr) {
+                            failure = Error{
+                                Errc::queue_full,
+                                "io_uring submission queue is full during append continuation",
+                                {}};
+                            terminal = true;
+                        } else {
+                            const auto next_offset =
+                                operation->offset + operation->completed;
+                            const auto next_length =
+                                operation->length - operation->completed;
+                            ::io_uring_prep_write(
+                                sqe, operation->file->Descriptor(),
+                                operation->buffer.View().data() +
+                                    operation->completed,
+                                static_cast<unsigned>(next_length), next_offset);
+                            sqe->user_data = operation->id;
+
+                            int submitted = 0;
+                            do {
+                                submitted = ::io_uring_submit(&ring_);
+                                if (submitted == 0) std::this_thread::yield();
+                            } while (submitted == 0 || submitted == -EINTR);
+
+                            if (submitted < 0) {
+                                const int error = -submitted;
+                                failure = Error{
+                                    MapErrno(error),
+                                    "io_uring_submit append continuation",
+                                    std::error_code(error, std::generic_category())};
+                                terminal = true;
+                            } else {
+                                // Keep the original operation, file and buffer
+                                // pinned in pending_ until the continuation CQE.
+                                return;
+                            }
+                        }
+                    } else {
+                        terminal = true;
+                    }
+                }
+            } else {
+                terminal = true;
+            }
+
+            if (terminal) {
+                pending_.erase(found);
+                in_flight_.fetch_sub(1, std::memory_order_relaxed);
+            }
         }
+
+        if (!terminal) return;
         pending_changed_.notify_all();
 
-        if (result < 0) {
-            const int error = -result;
-            const Error failure = Error{
-                MapErrno(error), "io_uring operation",
-                std::error_code(error, std::generic_category())};
-            switch (operation->kind) {
-            case OperationKind::read:
-                operation->read_completion.set_value(std::unexpected(failure));
-                break;
-            case OperationKind::write:
-                operation->write_completion.set_value(std::unexpected(failure));
-                break;
-            case OperationKind::sync:
-                operation->sync_completion.set_value(std::unexpected(failure));
-                break;
-            }
+        if (failure.has_value()) {
+            if (operation->kind == OperationKind::read)
+                operation->read_completion.set_value(std::unexpected(*failure));
+            else if (operation->kind == OperationKind::write) {
+                if (operation->append_full_write && operation->completed != 0)
+                    operation->file->UpdateSize(
+                        operation->offset, operation->completed);
+                operation->write_completion.set_value(std::unexpected(*failure));
+            } else
+                operation->sync_completion.set_value(std::unexpected(*failure));
             return;
         }
 
@@ -565,7 +651,9 @@ private:
             break;
         }
         case OperationKind::write: {
-            const auto bytes = static_cast<std::size_t>(result);
+            const auto bytes = operation->append_full_write
+                ? operation->completed
+                : static_cast<std::size_t>(result);
             operation->file->UpdateSize(operation->offset, bytes);
             operation->write_completion.set_value(bytes);
             break;
@@ -575,7 +663,6 @@ private:
             break;
         }
     }
-
 
     static constexpr std::uint64_t kCancelBit = std::uint64_t{1} << 63;
     const std::size_t capacity_;

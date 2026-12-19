@@ -128,10 +128,11 @@ public:
         const std::shared_ptr<NativeAsyncFile>& file,
         std::uint64_t offset, std::size_t length);
 
-    // WriteAt/Append return the number of bytes accepted by the kernel. A short
-    // write is reported to the caller, which may resubmit the remaining bytes.
-    // Append calls on a single NativeAsyncFile serialize offset reservation and
-    // submit in reservation order. Completion order may differ.
+    // WriteAt returns the number of bytes written by its kernel operation; a
+    // short write is reported and may be resumed by the caller at offset + count.
+    // Append completes the entire owned Buffer or returns an error. On a
+    // single NativeAsyncFile, tail reservation/submission is serialized while
+    // kernel completions may occur out of order over disjoint ranges.
     [[nodiscard]] Result<NativeAsyncIoRequest<std::size_t>> WriteAt(
         const std::shared_ptr<NativeAsyncFile>& file,
         std::uint64_t offset, Buffer data);

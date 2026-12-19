@@ -12,6 +12,7 @@
 #include <memory>
 #include <mutex>
 #include <new>
+#include <optional>
 #include <system_error>
 #include <thread>
 #include <unordered_map>
@@ -112,6 +113,8 @@ private:
         Buffer buffer;
         std::uint64_t offset{0};
         std::size_t length{0};
+        std::size_t completed{0};
+        bool append_full_write{false};
         std::atomic<bool> cancel_requested{false};
         std::promise<Result<Buffer>> read_completion;
         std::promise<Result<std::size_t>> write_completion;
@@ -254,6 +257,7 @@ public:
         try {
             auto operation = std::make_shared<Operation>();
             operation->kind = OperationKind::write;
+            operation->append_full_write = true;
             operation->file = std::move(native);
             std::lock_guard append_lock(operation->file->AppendMutex());
             operation->offset = operation->file->AppendOffset();
@@ -512,14 +516,21 @@ private:
         return [weak_backend, weak_operation] {
             const auto request = weak_operation.lock();
             const auto backend = weak_backend.lock();
-            if (!request || !backend) return;
-            if (request->kind == OperationKind::sync) {
-                request->cancel_requested.store(true, std::memory_order_release);
-            } else {
-                (void)::CancelIoEx(
-                    request->file->Handle(), &request->overlapped);
-            }
+            if (request && backend) backend->Cancel(request);
         };
+    }
+
+    void Cancel(const std::shared_ptr<Operation>& operation) noexcept {
+        std::lock_guard lock(mutex_);
+        const auto found = pending_.find(&operation->overlapped);
+        if (found == pending_.end()) return;
+        if (operation->kind == OperationKind::sync) {
+            operation->cancel_requested.store(true, std::memory_order_release);
+        } else {
+            // Serialize with continuation OVERLAPPED reset/resubmission.
+            (void)::CancelIoEx(
+                operation->file->Handle(), &operation->overlapped);
+        }
     }
 
     void Complete() noexcept {
@@ -536,54 +547,130 @@ private:
             }
 
             std::shared_ptr<Operation> operation;
+            std::optional<Error> failure;
+            bool terminal = false;
+            DWORD completion_error = succeeded ? ERROR_SUCCESS : ::GetLastError();
+
             {
                 std::lock_guard lock(mutex_);
                 const auto found = pending_.find(overlapped);
                 if (found == pending_.end()) continue;
-                operation = std::move(found->second);
-                pending_.erase(found);
-                in_flight_.fetch_sub(1, std::memory_order_relaxed);
+                operation = found->second;
+
+                if (operation->kind == OperationKind::write &&
+                    operation->append_full_write && succeeded) {
+                    const auto remaining = operation->length - operation->completed;
+                    if (bytes == 0) {
+                        failure = Error{
+                            Errc::io_error,
+                            "IOCP append write made no forward progress",
+                            std::error_code(ERROR_WRITE_FAULT, std::system_category())};
+                        terminal = true;
+                    } else if (bytes > remaining) {
+                        failure = Error{
+                            Errc::internal_error,
+                            "IOCP append completion exceeded remaining bytes",
+                            {}};
+                        terminal = true;
+                    } else {
+                        operation->completed += static_cast<std::size_t>(bytes);
+                        if (operation->completed < operation->length) {
+                            operation->overlapped = OVERLAPPED{};
+                            const auto next_offset =
+                                operation->offset + operation->completed;
+                            operation->overlapped.Offset =
+                                static_cast<DWORD>(next_offset & 0xFFFFFFFFull);
+                            operation->overlapped.OffsetHigh =
+                                static_cast<DWORD>(next_offset >> 32);
+                            const auto next_length =
+                                operation->length - operation->completed;
+                            DWORD immediate = 0;
+                            const BOOL issued = ::WriteFile(
+                                operation->file->Handle(),
+                                operation->buffer.View().data() +
+                                    operation->completed,
+                                static_cast<DWORD>(next_length),
+                                &immediate,
+                                &operation->overlapped);
+                            if (issued || ::GetLastError() == ERROR_IO_PENDING) {
+                                // Keep the original operation, OVERLAPPED and
+                                // buffer pinned until the continuation packet.
+                                continue;
+                            }
+                            completion_error = ::GetLastError();
+                            failure = WinError(
+                                "overlapped append continuation",
+                                completion_error).error();
+                            terminal = true;
+                        } else {
+                            terminal = true;
+                        }
+                    }
+                } else {
+                    terminal = true;
+                    if (!succeeded) {
+                        if (operation->kind == OperationKind::read &&
+                            completion_error == ERROR_HANDLE_EOF) {
+                            // EOF is a successful zero-byte read.
+                        } else {
+                            failure = WinError(
+                                operation->kind == OperationKind::read
+                                    ? "IOCP ReadFile completion"
+                                    : operation->kind == OperationKind::write
+                                        ? "IOCP WriteFile completion"
+                                        : "IOCP sync completion",
+                                completion_error).error();
+                        }
+                    }
+                }
+
+                if (terminal) {
+                    pending_.erase(found);
+                    in_flight_.fetch_sub(1, std::memory_order_relaxed);
+                }
             }
+
+            if (!terminal) continue;
             pending_changed_.notify_all();
 
             if (operation->kind == OperationKind::sync || key == kSyncKey) {
                 if (operation->cancel_requested.load(std::memory_order_acquire)) {
                     operation->sync_completion.set_value(
                         Fail(Errc::cancelled, "IOCP sync cancelled before execution"));
-                } else if (::FlushFileBuffers(operation->file->Handle())) {
+                } else if (!failure.has_value() &&
+                           ::FlushFileBuffers(operation->file->Handle())) {
                     operation->sync_completion.set_value(Status{});
                 } else {
-                    const DWORD saved = ::GetLastError();
+                    const DWORD saved = failure.has_value()
+                        ? completion_error
+                        : ::GetLastError();
                     operation->sync_completion.set_value(
                         WinError("FlushFileBuffers native async sync", saved));
                 }
                 continue;
             }
 
-            if (!succeeded) {
-                const DWORD saved = ::GetLastError();
-                if (operation->kind == OperationKind::read &&
-                    saved == ERROR_HANDLE_EOF) {
-                    operation->buffer.Resize(0);
-                    operation->read_completion.set_value(
-                        std::move(operation->buffer));
-                    continue;
-                }
-                const auto failure = WinError(
-                    operation->kind == OperationKind::read
-                        ? "IOCP ReadFile completion"
-                        : "IOCP WriteFile completion",
-                    saved);
-                const std::unexpected<Error> completion_error{failure.error()};
+            if (failure.has_value()) {
                 if (operation->kind == OperationKind::read)
-                    operation->read_completion.set_value(completion_error);
-                else
-                    operation->write_completion.set_value(completion_error);
+                    operation->read_completion.set_value(
+                        std::unexpected(*failure));
+                else {
+                    if (operation->append_full_write &&
+                        operation->completed != 0)
+                        operation->file->UpdateSize(
+                            operation->offset, operation->completed);
+                    operation->write_completion.set_value(
+                        std::unexpected(*failure));
+                }
                 continue;
             }
 
             if (operation->kind == OperationKind::read) {
-                if (bytes > operation->length) {
+                if (!succeeded && completion_error == ERROR_HANDLE_EOF) {
+                    operation->buffer.Resize(0);
+                    operation->read_completion.set_value(
+                        std::move(operation->buffer));
+                } else if (bytes > operation->length) {
                     operation->read_completion.set_value(
                         Fail(Errc::internal_error,
                              "IOCP returned an oversized read completion"));
@@ -593,12 +680,15 @@ private:
                         std::move(operation->buffer));
                 }
             } else {
-                operation->file->UpdateSize(operation->offset, bytes);
-                operation->write_completion.set_value(
-                    static_cast<std::size_t>(bytes));
+                const auto written = operation->append_full_write
+                    ? operation->completed
+                    : static_cast<std::size_t>(bytes);
+                operation->file->UpdateSize(operation->offset, written);
+                operation->write_completion.set_value(written);
             }
         }
     }
+
 
     const std::size_t capacity_;
     const std::size_t completion_threads_;
