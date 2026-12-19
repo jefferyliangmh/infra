@@ -71,8 +71,14 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size
             const auto bit = static_cast<unsigned>(data[(i + 1) % size] & 7u);
             mutated[position] ^= static_cast<std::byte>(1u << bit);
             const infra::encoding::PrefixBlockReader candidate(mutated);
-            if (candidate.IsValid() && candidate.EntryCount() == count)
-                CheckGeneratedBlock(candidate, bytes, count);
+            if (candidate.IsValid() && candidate.EntryCount() == count) {
+                // A bit mutation can produce a different but still-valid block;
+                // do not compare it with the original payload. Exercise lookup
+                // without imposing the generated block's content oracle.
+                std::vector<std::byte> found_key;
+                std::span<const std::byte> found_value;
+                (void)candidate.Find(input, &found_key, &found_value);
+            }
         }
     }
     return 0;
