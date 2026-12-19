@@ -62,10 +62,6 @@ jobs:
             os: macos-15
             compiler: g++
             arch: ""
-          - name: macOS Intel GCC
-            os: macos-15-intel
-            compiler: g++
-            arch: ""
           - name: Windows MSVC x64
             os: windows-latest
             compiler: msvc

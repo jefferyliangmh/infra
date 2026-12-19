@@ -12,7 +12,7 @@ The small file envelope is test-fixture framing only. It is not a new infra stor
 
 ## Platform matrix
 
-The main build and installed-consumer/API compatibility gates cover Linux x86_64 and ARM64, macOS 15 ARM64 and Intel x86_64, and Windows x86_64 and ARM64. Each matrix entry compiles and executes the full test suite and installed consumer tests.
+The main build and installed-consumer/API compatibility gates cover Linux x86_64 and ARM64, macOS 15 ARM64, and Windows x86_64 and ARM64. Each matrix entry compiles and executes the full test suite and installed consumer tests.
 
 Sanitizer and fuzz jobs remain on their established Linux x86_64 runners; this does not imply sanitizer support on every platform. The x86 CRC32C implementation remains runtime-dispatched and the software path is retained on non-x86 architectures. Endianness-sensitive fields are encoded explicitly rather than using host object layout.
 
