@@ -36,7 +36,7 @@
 
 ### 明确边界
 
-当前 io_uring/IOCP 实现覆盖常用 regular-file read/write/append/fsync、取消请求、完成分派和 drain；未实现 fixed buffers/files、SQPOLL、multishot、zero-copy、direct I/O 与 IOCP batching。上述扩展需要另行 profile/benchmark 论证。
+当前 io_uring/IOCP 实现覆盖 regular-file read/write/append/fsync、取消请求、完成分派和 drain。P9 已增加 registered buffers/files、SQPOLL、multishot receive、SEND_ZC 与 IOCP completion batching；direct I/O、SQPOLL CPU affinity、multishot send 和 adaptive batching 仍是 P9+ 候选。P9 性能工作通过独立基准评估注册资源、SQPOLL、multishot、SEND_ZC 与 IOCP batch size，不设置跨机器绝对性能门槛。
 
 EpochDomain 是 mutex-backed retire/collect 的 epoch/QSBR 风格回收域；reader fast path 使用 per-participant atomic epoch announce，但全套 API 不声称 lock-free。Participant thread-affinity、RAII guard 和显式 quiescent 是调用契约。
 
@@ -75,3 +75,23 @@ full required CI matrix against the final SHA. P2 is accepted only when all
 required jobs pass on Linux x86_64 GCC/Clang and Windows x64 MSVC, the repository
 remains C++23-only, the source `lsm-tree` remains untouched, and PR #24 remains
 open/draft/unmerged.
+
+## P9 — Advanced native-I/O performance validation
+
+The P9 feature set (registered buffers/files, SQPOLL, multishot receive,
+SEND_ZC, and IOCP completion batching) is implemented. Add the separate
+`infra_native_async_io_benchmarks` executable and CI coverage:
+
+- Linux x86_64: ordinary io_uring, registered buffers, fixed files, combined
+  registration, SQPOLL, multishot receive and SEND_ZC versus ordinary TCP send.
+- Windows x64: IOCP batch sizes 1/8/32/128/256.
+- Report Median/P95, ops/sec, MiB/sec, checksums and optional raw samples.
+  The measured path includes submit and terminal completion; setup/payload
+  creation and post-operation byte verification are excluded.
+- Run the same matrix on the supported Linux/Windows x64 CI targets. Skip only
+  capability-dependent optional modes with an explicit reason; never silently
+  downgrade SQPOLL or a requested registration mode.
+
+P9+ optimization is evidence-driven. Direct I/O, affinity tuning, multishot send
+and adaptive batch-size policies remain deferred until benchmark results show
+a repeatable bottleneck and their contracts receive separate API review.

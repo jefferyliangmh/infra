@@ -1,0 +1,63 @@
+# P9 — Native async-I/O performance validation
+
+## Implemented feature set
+
+The feature implementation and lifecycle contracts are documented in
+[docs/41-p9-advanced-io-uring-iocp-batching.md](41-p9-advanced-io-uring-iocp-batching.md).
+This document adds performance evidence collection, not a second implementation
+of those features.
+
+## Benchmark matrix
+
+### Linux x86_64
+
+- Regular-file ReadAt/WriteAt with 4 KiB and 64 KiB payloads:
+  ordinary io_uring, registered buffers, sparse fixed files, both registration
+  modes together, and SQPOLL with fixed files.
+- Stream-socket receive using multishot/provided-buffer ring.
+- TCP loopback send using normal send and SEND_ZC.
+
+### Windows x64
+
+- Regular-file ReadAt/WriteAt with 4 KiB and 64 KiB payloads.
+- IOCP completion batch sizes: 1, 8, 32, 128, and 256.
+- The existing preallocated OVERLAPPED_ENTRY arrays and completion workers are
+  exercised under bounded outstanding I/O.
+
+## Measurement method
+
+The runner uses a bounded pipeline (queue depth 64 for file I/O). Dataset setup,
+temporary file creation, and write-payload generation are outside the timed
+interval. The timed interval includes request submission and terminal completion
+waits. Read payload comparison happens after timing. Socket benchmarks use a
+concurrent loopback receiver; send/receive payloads are compared byte-for-byte
+after the timed interval.
+
+Output columns include workload/mode, payload size, operations, rounds,
+Median, nearest-rank P95, operations/sec, MiB/sec and checksum. Optional raw
+per-round samples are supported through `--raw-samples`.
+
+## CI
+
+- Linux benchmark job runs the io_uring variants and the socket paths. SQPOLL
+  and other host-dependent modes may report explicit SKIP with a reason; the
+  required native integration workflow remains responsible for proving core
+  registered-resource, multishot and SEND_ZC operation.
+- Windows benchmark job exercises every configured IOCP batch size.
+- Smoke validation checks required matrix rows, positive timings/throughput,
+  byte-level verification, and raw sample integrity. No absolute performance
+  thresholds are imposed across different hosted runners.
+
+## Interpretation
+
+Compare variants only within the same runner, compiler, kernel, filesystem,
+payload, queue depth and concurrency configuration. Registered buffers include
+the owning Buffer-to-pinned-slot copy for writes and the pinned-slot-to-owning
+Buffer copy for reads; the benchmark measures the public API's complete cost.
+SEND_ZC transfers use owning Buffer payloads and wait for the data/notification
+CQE lifecycle before the request completes. IOCP batch-size comparisons include
+submission and the terminal completion dispatch path.
+
+Do not infer that a faster result on one hosted runner guarantees a production
+workload win. Any follow-on tuning requires repeated measurements on target
+hardware, including tail latency and CPU utilization.

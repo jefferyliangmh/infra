@@ -23,7 +23,7 @@ jobs:
       - name: Configure release benchmark build
         run: cmake -S . -B build-bench -DCMAKE_CXX_COMPILER=g++ -DCMAKE_BUILD_TYPE=Release -DINFRA_BUILD_TESTS=OFF -DINFRA_BUILD_EXAMPLES=OFF -DINFRA_BUILD_BENCHMARKS=ON
       - name: Build benchmark executables
-        run: cmake --build build-bench --target infra_benchmarks infra_workload_benchmarks infra_business_workload_benchmarks infra_concurrency_benchmarks infra_core_contention_benchmarks --parallel 2
+        run: cmake --build build-bench --target infra_benchmarks infra_workload_benchmarks infra_business_workload_benchmarks infra_concurrency_benchmarks infra_core_contention_benchmarks infra_native_async_io_benchmarks --parallel 2
       - name: Run microbenchmarks
         run: ./build-bench/infra_benchmarks
       - name: Smoke test configurable microbenchmark statistics
@@ -55,6 +55,33 @@ jobs:
         run: ./build-bench/infra_concurrency_benchmarks
       - name: Run core-component contention benchmarks
         run: ./build-bench/infra_core_contention_benchmarks
+      - name: Run advanced native I/O benchmarks (Linux io_uring)
+        run: sudo ./build-bench/infra_native_async_io_benchmarks --rounds 2 --operations 128 --raw-samples build-bench/native-io-samples.csv > build-bench/native-io-run.csv
+      - name: Smoke test native io_uring benchmark matrix
+        run: |
+          python3 - <<'PY'
+          import csv
+
+          with open("build-bench/native-io-run.csv", newline="") as stream:
+              lines = stream.readlines()
+          data_lines = [line for line in lines if line.strip() and not line.startswith("#")]
+          rows = list(csv.DictReader(data_lines))
+          assert any(row["workload"] == "file_write" and row["mode"] == "io_uring_plain" and row["payload_bytes"] == "4096" for row in rows), rows
+          assert any(row["workload"] == "file_read" and row["mode"] == "io_uring_plain" and row["payload_bytes"] == "65536" for row in rows), rows
+          assert any(row["mode"] == "registered_buffers" for row in rows) or any("SKIP registered_buffers" in line for line in lines)
+          assert any(row["mode"] == "fixed_files" for row in rows) or any("SKIP fixed_files" in line for line in lines)
+          assert any(row["mode"] == "registered_buffers_fixed_files" for row in rows) or any("SKIP registered_buffers_fixed_files" in line for line in lines)
+          assert any(row["mode"] == "sqpoll_fixed_files" for row in rows) or any("SKIP sqpoll_fixed_files" in line for line in lines)
+          assert any(row["mode"] == "send" and row["workload"] == "socket_send" for row in rows)
+          assert any(row["mode"] == "multishot" and row["workload"] == "socket_receive" for row in rows) or any("SKIP multishot_receive" in line for line in lines) or any("SKIP multishot_receive and send_zc" in line for line in lines)
+          assert any(row["mode"] == "send_zc" and row["workload"] == "socket_send" for row in rows) or any("SKIP send_zc" in line for line in lines) or any("SKIP multishot_receive and send_zc" in line for line in lines)
+          assert all(float(row["median_ns_op"]) > 0 and float(row["p95_ns_op"]) > 0 for row in rows)
+          assert all(float(row["mib_per_second"]) > 0 for row in rows)
+          with open("build-bench/native-io-samples.csv", newline="") as stream:
+              raw = list(csv.DictReader(stream))
+          assert len(raw) >= len(rows), (len(raw), len(rows))
+          assert all(float(row["ns_op"]) > 0 for row in raw)
+          PY
       - name: Smoke test core-component contention matrix and raw samples
         run: |
           ./build-bench/infra_core_contention_benchmarks --rounds 2 --operations 20 --raw-samples build-bench/core-contention-samples.csv > build-bench/core-contention-run.csv
@@ -146,3 +173,29 @@ jobs:
           assert len(raw) == 18, len(raw)
           assert all(float(row["ns_op"]) > 0 for row in raw)
           PY
+
+  windows-iocp-benchmark:
+    name: Native IOCP batching benchmarks (Windows x64)
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure release benchmark build
+        run: cmake -S . -B build-bench -DINFRA_BUILD_TESTS=OFF -DINFRA_BUILD_EXAMPLES=OFF -DINFRA_BUILD_BENCHMARKS=ON
+      - name: Build native I/O benchmark
+        run: cmake --build build-bench --config Release --target infra_native_async_io_benchmarks --parallel 2
+      - name: Run IOCP batch-size matrix
+        run: .\build-bench\Release\infra_native_async_io_benchmarks.exe --rounds 2 --operations 128 --raw-samples build-bench/native-iocp-samples.csv > build-bench/native-iocp-run.csv
+      - name: Smoke test IOCP batch-size matrix
+        shell: pwsh
+        run: |
+          $csvLines = Get-Content build-bench/native-iocp-run.csv | Where-Object { $_ -and -not $_.StartsWith("#") }
+          $rows = @($csvLines | ConvertFrom-Csv)
+          if ($rows.Count -ne 20) { throw "Expected 20 IOCP rows, got $($rows.Count)" }
+          $modes = @($rows | Select-Object -ExpandProperty mode -Unique | Sort-Object)
+          $expected = @("iocp_batch_1", "iocp_batch_128", "iocp_batch_256", "iocp_batch_32", "iocp_batch_8")
+          if (Compare-Object $expected $modes) { throw "Unexpected IOCP batch matrix: $($modes -join ',')" }
+          if (@($rows | Where-Object { [double]$_.median_ns_op -le 0 -or [double]$_.mib_per_second -le 0 }).Count -ne 0) { throw "Invalid IOCP benchmark metrics" }
+          $samples = Import-Csv build-bench/native-iocp-samples.csv
+          if ($samples.Count -ne 40) { throw "Expected 40 raw IOCP samples, got $($samples.Count)" }
+          if (@($samples | Where-Object { [double]$_.ns_op -le 0 }).Count -ne 0) { throw "Invalid IOCP raw samples" }

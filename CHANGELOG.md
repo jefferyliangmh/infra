@@ -8,6 +8,8 @@ project version and tagged as `vX.Y.Z`.
 
 ### Added
 
+- Add a native async-I/O performance matrix for Linux registered resources/SQPOLL/multishot/SEND_ZC and Windows IOCP completion batching, with percentile and raw-sample reporting.
+
 - P2 core-component hardening for transactional cache updates, exception-safe prefix-block building, checked Bloom batches, and codec output-limit postconditions.
 
 - P1 integration hardening for filesystem special-file rejection, concurrent logging/metrics, and queued RateLimiter cancellation.

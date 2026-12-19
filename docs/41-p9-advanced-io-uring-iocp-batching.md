@@ -77,9 +77,9 @@ The native integration test covers:
 - TCP loopback SEND_ZC, verifying the peer receives the exact payload;
 - concurrent file Append requests under configurable Windows completion batch size;
 - resource-bound validation and Windows rejection of Linux-only options;
-- full CTest, installed package consumer, API compatibility, sanitizer, soak and four-architecture release matrices.
+- full CTest, installed package consumer, API compatibility, sanitizer, soak, and the supported Linux x86_64 / Windows x64 release matrix.
 
-The dedicated Linux native-I/O workflow runs `infra_native_async_io_tests --require-native`: registered file/buffer, multishot and SEND_ZC tests must execute successfully. SQPOLL is separately capability-gated because hosted runner privileges vary; its test logs an explicit SKIP if the host denies SQPOLL. Windows x64 and ARM64 run the IOCP batching tests in their normal full suite and installed-consumer/release jobs.
+The dedicated Linux native-I/O workflow runs `infra_native_async_io_tests --require-native`: registered file/buffer, multishot and SEND_ZC tests must execute successfully. SQPOLL is separately capability-gated because hosted runner privileges vary; its test logs an explicit SKIP if the host denies SQPOLL. Windows x64 runs the IOCP batching tests in the normal full suite and installed-consumer/release jobs.
 
 ## Deferred work
 
@@ -96,3 +96,27 @@ Sync is a non-cancellable durability operation on both platforms. Cancel() on a 
 The Linux completion dispatcher uses the untimed `io_uring_wait_cqe()` API. It deliberately does not call `io_uring_wait_cqe_timeout()`: on kernels without `IORING_FEAT_EXT_ARG`, liburing implements the timeout helper by acquiring and submitting an internal timeout SQE. That helper mutates the submission queue and is not safe when SQ submission and CQ consumption are split across threads without shared synchronization. The backend keeps SQ submission serialized under its admission mutex while the dispatcher consumes the CQ independently.
 
 Shutdown posts a reserved NOP SQE with `user_data == 0` under the same submission mutex. The dispatcher consumes this wake CQE, observes the stopping/drained state and exits. Normal operation IDs start at one, and cancellation CQEs use the high-bit namespace, so the wake identifier cannot collide with an operation or cancellation request. The wake SQE does not alter pending-operation accounting.
+
+
+## P9 performance profiling
+
+The dedicated `infra_native_async_io_benchmarks` executable measures the
+features above without adding production API or runtime dependencies:
+
+- Linux regular-file ReadAt/WriteAt compares ordinary submissions, registered
+  buffers, fixed files, the combined mode, and SQPOLL with fixed files. Payloads
+  are 4 KiB and 64 KiB; requests are pipelined at a bounded queue depth.
+- Linux socket benchmarks compare normal TCP send with SEND_ZC and measure
+  multishot receive over a local socket pair. Payload verification is outside
+  the timed interval, while ownership, completion, buffer recycling and stream
+  shutdown remain inside the measured operation.
+- Windows runs the same regular-file workload for IOCP batch sizes 1, 8, 32,
+  128 and 256, using the preallocated completion arrays in the backend.
+
+The runner reports compiler, architecture, queue depth, Median, nearest-rank
+P95, operations/sec, MiB/sec, checksum, and optional per-round raw CSV. File
+payload construction is outside the timed interval; submission and completion
+waits are included. Socket tests include a concurrent receiver so the sender
+cannot benchmark an unbounded in-process buffer. All results are diagnostic:
+CI checks matrix coverage, positive metrics, byte-for-byte correctness and raw
+sample integrity, but deliberately imposes no cross-machine performance gate.

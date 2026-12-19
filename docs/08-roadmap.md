@@ -9,6 +9,7 @@
 | P5–P6 | Tracing、生产组合、业务 workload、平台发行包 | Linux/Windows x64、ASan/UBSan、TSan、Fuzz、Soak |
 | P7 | Bounded MPSC、SnapshotStore、portable AsyncIoService | 确定性交错、pin lifetime、bounded queue、drain |
 | P8 | Native io_uring、Windows IOCP、Epoch/QSBR | 原始 completion lifetime、取消竞态、grace-period reclamation、跨平台测试 |
+| P9 | registered buffers/fixed files、SQPOLL、multishot、SEND_ZC、IOCP batching | 资源生命周期、取消/终态 completion、真实 backend 测试 |
 
 ## P8 实施内容
 
@@ -18,11 +19,17 @@
 - EpochDomain：per-thread participant、nested read-side guards、epoch advance、retire/collect、grace-period synchronize、timeout。
 - 评估依赖/限制：Linux 安装 liburing-dev；Windows 不引入第三方 runtime；native buffer/fd state 直到原始完成 packet 安全回收；epoch reader 必须最终 quiescent。
 
-## P9+ 候选
+## P9 性能验证与 P9+ 候选
 
-- io_uring registered buffers/files、SQPOLL、multishot、zero-copy；需真实负载证明收益并验证资源固定/取消清理。
-- IOCP 批量 completion dequeue 与异步 flush optimization；需微基准和文件系统行为证据。
-- Epoch participant 注册池、分段 epoch 和 QSBR heartbeat；需在 participant 规模及读写比例 profile 后优化。
+P9 的 registered buffers/files、SQPOLL、multishot receive、SEND_ZC 和 IOCP
+completion batching 已实现。下一轮基准在 Linux x86_64 比较普通提交、注册资源、
+SQPOLL、multishot 和 SEND_ZC；Windows x64 比较多个 IOCP batch size。测试报告
+记录 Median/P95/吞吐量与 raw samples，不设置跨机器绝对阈值。
+
+P9+ 候选：
+- direct I/O / registered buffer selection heuristics：先以真实文件系统负载和对齐要求证明收益。
+- SQPOLL CPU affinity 与 adaptive IOCP batch size：必须先有延迟分布和 CPU 使用率证据。
+- Epoch participant 注册池、分段 epoch 和 QSBR heartbeat：需在 participant 规模及读写比例 profile 后优化。
 - database/network/serial(Modbus) 消费方适配依然在上层，不将领域模型引入 infra。
 
 
@@ -46,3 +53,11 @@ P2-8 is the final documentation/scope audit and full-CI acceptance on one final
 SHA. The supported matrix remains Linux x86_64 (GCC/Clang) and Windows x64
 (MSVC), C++23 is required, `lsm-tree` is read-only, and PR #24 stays Draft and
 unmerged.
+
+## P9 advanced native-I/O performance matrix
+
+P9 features are already implemented and function-tested. The dedicated native-I/O
+benchmark target now compares Linux registered buffers/fixed files/SQPOLL,
+multishot receive and SEND_ZC, plus Windows IOCP batch sizes. The CI benchmark
+workflow validates both Linux io_uring and Windows x64 IOCP outputs, including
+the performance summary and raw per-round samples.

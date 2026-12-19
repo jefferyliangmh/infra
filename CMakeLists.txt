@@ -311,6 +311,13 @@ if(INFRA_BUILD_BENCHMARKS)
     target_compile_features(infra_core_contention_benchmarks PRIVATE cxx_std_23)
     set_target_properties(infra_core_contention_benchmarks PROPERTIES
         CXX_STANDARD 23 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
+
+    add_executable(infra_native_async_io_benchmarks
+        benchmarks/infra_native_async_io_benchmarks.cpp)
+    target_link_libraries(infra_native_async_io_benchmarks PRIVATE infra::native_async_io)
+    target_compile_features(infra_native_async_io_benchmarks PRIVATE cxx_std_23)
+    set_target_properties(infra_native_async_io_benchmarks PROPERTIES
+        CXX_STANDARD 23 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
 endif()
 
 option(INFRA_BUILD_FUZZERS "Build Clang libFuzzer targets" OFF)

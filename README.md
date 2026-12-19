@@ -130,3 +130,14 @@ mixed read/write; and Bloom Filter Add versus AddBatch full-build throughput.
 Use `--rounds N --operations N --raw-samples FILE` for repeatable runs and raw
 per-round CSV. Parallel timings include barrier overhead; CI validates workload
 coverage and invariants without imposing machine-specific performance limits.
+
+## Native async I/O performance benchmarks
+
+With `-DINFRA_BUILD_BENCHMARKS=ON`, build and run
+`infra_native_async_io_benchmarks`. Linux compares ordinary io_uring with
+registered buffers/fixed files and SQPOLL, and measures multishot receive plus
+SEND_ZC against ordinary TCP send. Windows compares IOCP completion batch sizes
+1, 8, 32, 128 and 256. Use `--rounds N --operations N --raw-samples FILE`.
+Reports include median/P95 latency, operations/sec, MiB/sec and payload
+checksums. CI validates correctness and report coverage without hardware-
+specific performance thresholds.
