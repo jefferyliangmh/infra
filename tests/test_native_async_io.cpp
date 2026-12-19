@@ -6,6 +6,8 @@
 #include <atomic>
 #include <chrono>
 #include <cstddef>
+#include <cerrno>
+#include <cstring>
 #include <cstdint>
 #include <filesystem>
 #include <initializer_list>
@@ -15,8 +17,15 @@
 #include <mutex>
 #include <string>
 #include <string_view>
+#include <stdexcept>
 #include <thread>
 #include <vector>
+#if defined(__linux__)
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <unistd.h>
+#endif
 
 namespace {
 
@@ -35,10 +44,365 @@ void TestInvalidOptions() {
     auto no_workers = infra::io::NativeAsyncIoService::Create({4, 0});
     INFRA_CHECK(!no_workers &&
                 no_workers.error().code == infra::Errc::invalid_argument);
+
+    infra::io::NativeAsyncIoOptions invalid_batch{};
+    invalid_batch.queue_depth = 4;
+    invalid_batch.completion_threads = 1;
+    invalid_batch.completion_batch_size = 0;
+    auto no_batch = infra::io::NativeAsyncIoService::Create(invalid_batch);
+    INFRA_CHECK(!no_batch &&
+                no_batch.error().code == infra::Errc::invalid_argument);
+
+    infra::io::NativeAsyncIoOptions mismatched_buffers{};
+    mismatched_buffers.queue_depth = 4;
+    mismatched_buffers.completion_threads = 1;
+    mismatched_buffers.registered_buffer_count = 2;
+    auto incomplete_registration =
+        infra::io::NativeAsyncIoService::Create(mismatched_buffers);
+    INFRA_CHECK(!incomplete_registration &&
+                incomplete_registration.error().code == infra::Errc::invalid_argument);
+
+    infra::io::NativeAsyncIoOptions oversized_registration{};
+    oversized_registration.queue_depth = 4;
+    oversized_registration.completion_threads = 1;
+    oversized_registration.registered_buffer_count = 4096;
+    oversized_registration.registered_buffer_size = 16u * 1024u * 1024u;
+    auto over_budget =
+        infra::io::NativeAsyncIoService::Create(oversized_registration);
+    INFRA_CHECK(!over_budget &&
+                over_budget.error().code == infra::Errc::invalid_argument);
+#if defined(_WIN32)
+    infra::io::NativeAsyncIoOptions linux_only{};
+    linux_only.queue_depth = 4;
+    linux_only.completion_threads = 1;
+    linux_only.registered_file_count = 4;
+    auto unsupported_registration =
+        infra::io::NativeAsyncIoService::Create(linux_only);
+    INFRA_CHECK(!unsupported_registration &&
+                unsupported_registration.error().code == infra::Errc::not_supported);
+#endif
 }
 
+#if defined(__linux__)
+bool IsOptionalKernelFeatureError(const infra::Error& error) {
+    if (error.code == infra::Errc::not_supported ||
+        error.code == infra::Errc::permission_denied)
+        return true;
+    const int native_error = error.system_error.value();
+    return native_error == EPERM || native_error == EACCES ||
+           native_error == ENOSYS || native_error == EOPNOTSUPP ||
+           native_error == EINVAL;
+}
+
+void TestRegisteredResources(bool require_native) {
+    infra::io::NativeAsyncIoOptions options{};
+    options.queue_depth = 64;
+    options.completion_threads = 2;
+    options.registered_buffer_count = 4;
+    options.registered_buffer_size = 4096;
+    options.registered_file_count = 16;
+    options.completion_batch_size = 16;
+
+    auto created = infra::io::NativeAsyncIoService::Create(options);
+    if (!created) {
+        if (!require_native && IsOptionalKernelFeatureError(created.error())) {
+            std::cout << "advanced feature SKIP: registered files/buffers: "
+                      << created.error().ToString() << '\n';
+            return;
+        }
+        throw std::runtime_error(
+            "registered file/buffer service creation failed: " +
+            created.error().ToString());
+    }
+    auto service = std::move(*created);
+    const auto path = std::filesystem::temp_directory_path() /
+        ("infra-native-registered-" +
+         std::to_string(
+             std::chrono::steady_clock::now().time_since_epoch().count()) +
+         ".bin");
+    auto writer_result = service->OpenWrite(path, infra::io::WriteMode::truncate);
+    INFRA_CHECK(writer_result);
+    auto writer = std::move(*writer_result);
+
+    infra::Buffer payload(512);
+    for (std::size_t index = 0; index < payload.Size(); ++index)
+        payload.MutableView()[index] = static_cast<std::byte>((index * 37u) & 0xFFu);
+    auto write = service->WriteAt(writer, 0, payload);
+    INFRA_CHECK(write);
+    auto written = write->Get();
+    INFRA_CHECK(written && *written == payload.Size());
+    auto sync = service->Sync(writer);
+    INFRA_CHECK(sync);
+    INFRA_CHECK(sync->Get());
+
+    auto reader_result = service->OpenRead(path);
+    INFRA_CHECK(reader_result);
+    auto reader = std::move(*reader_result);
+    auto read = service->ReadAt(reader, 0, payload.Size());
+    INFRA_CHECK(read);
+    auto read_result = read->Get();
+    INFRA_CHECK(read_result && read_result->Size() == payload.Size());
+    INFRA_CHECK(std::equal(
+        payload.View().begin(), payload.View().end(),
+        read_result->View().begin()));
+
+    INFRA_CHECK(service->Shutdown());
+    reader.reset();
+    writer.reset();
+    INFRA_CHECK(std::filesystem::remove(path));
+
+    // A one-slot fixed-file table must report backpressure while occupied,
+    // then reuse the slot after the last file-state reference is released.
+    infra::io::NativeAsyncIoOptions slot_options{};
+    slot_options.queue_depth = 8;
+    slot_options.completion_threads = 1;
+    slot_options.registered_file_count = 1;
+    auto slot_service_result =
+        infra::io::NativeAsyncIoService::Create(slot_options);
+    if (!slot_service_result) {
+        if (!require_native && IsOptionalKernelFeatureError(
+                slot_service_result.error())) {
+            std::cout << "advanced feature SKIP: fixed-file slot lifecycle: "
+                      << slot_service_result.error().ToString() << '\n';
+            return;
+        }
+        throw std::runtime_error(
+            "fixed-file slot lifecycle service creation failed: " +
+            slot_service_result.error().ToString());
+    }
+    auto slot_service = std::move(*slot_service_result);
+    const auto first_path = std::filesystem::temp_directory_path() /
+        ("infra-native-fixed-slot-a-" +
+         std::to_string(
+             std::chrono::steady_clock::now().time_since_epoch().count()) +
+         ".bin");
+    const auto second_path = first_path.string() + ".second";
+    auto first_file_result = slot_service->OpenWrite(
+        first_path, infra::io::WriteMode::truncate);
+    INFRA_CHECK(first_file_result);
+    auto first_file = std::move(*first_file_result);
+    auto table_full = slot_service->OpenWrite(
+        second_path, infra::io::WriteMode::truncate);
+    INFRA_CHECK(!table_full &&
+                table_full.error().code == infra::Errc::queue_full);
+    first_file.reset();
+
+    auto reused_slot_result = slot_service->OpenWrite(
+        second_path, infra::io::WriteMode::truncate);
+    INFRA_CHECK(reused_slot_result);
+    auto reused_slot = std::move(*reused_slot_result);
+    INFRA_CHECK(slot_service->Shutdown());
+    reused_slot.reset();
+    INFRA_CHECK(std::filesystem::remove(first_path));
+    INFRA_CHECK(std::filesystem::remove(second_path));
+}
+
+void TestSqpoll(bool require_native) {
+    infra::io::NativeAsyncIoOptions options{};
+    options.queue_depth = 32;
+    options.completion_threads = 1;
+    options.registered_file_count = 8;
+    options.sqpoll = true;
+    options.sqpoll_idle_ms = 1000;
+
+    auto created = infra::io::NativeAsyncIoService::Create(options);
+    if (!created) {
+        if (IsOptionalKernelFeatureError(created.error())) {
+            std::cout << "advanced feature SKIP: SQPOLL: "
+                      << created.error().ToString() << '\n';
+            return;
+        }
+        throw std::runtime_error(
+            "SQPOLL service creation failed: " + created.error().ToString());
+    }
+    auto service = std::move(*created);
+    const auto path = std::filesystem::temp_directory_path() /
+        ("infra-native-sqpoll-" +
+         std::to_string(
+             std::chrono::steady_clock::now().time_since_epoch().count()) +
+         ".bin");
+    auto writer_result = service->OpenWrite(path, infra::io::WriteMode::truncate);
+    INFRA_CHECK(writer_result);
+    auto writer = std::move(*writer_result);
+    auto write = service->WriteAt(writer, 0, MakeBuffer({9, 8, 7, 6}));
+    INFRA_CHECK(write);
+    auto result = write->Get();
+    INFRA_CHECK(result && *result == 4);
+    INFRA_CHECK(service->Shutdown());
+    writer.reset();
+    INFRA_CHECK(std::filesystem::remove(path));
+    (void)require_native;
+}
+
+void TestMultishotReceive(
+    const std::shared_ptr<infra::io::NativeAsyncIoService>& service,
+    bool require_native) {
+    int sockets[2]{-1, -1};
+    INFRA_CHECK(::socketpair(AF_UNIX, SOCK_STREAM, 0, sockets) == 0);
+    auto adopted = service->AdoptSocket(
+        static_cast<std::uintptr_t>(sockets[0]));
+    INFRA_CHECK(adopted);
+    (void)::close(sockets[0]);
+    sockets[0] = -1;
+
+    auto stream_result = service->ReceiveMultishot(*adopted, 4096, 8);
+    if (!stream_result) {
+        (void)::close(sockets[1]);
+        if (!require_native && IsOptionalKernelFeatureError(stream_result.error())) {
+            std::cout << "advanced feature SKIP: multishot receive: "
+                      << stream_result.error().ToString() << '\n';
+            return;
+        }
+        throw std::runtime_error(
+            "multishot receive submission failed: " +
+            stream_result.error().ToString());
+    }
+    auto stream = std::move(*stream_result);
+
+    constexpr std::string_view first = "multishot-first";
+    INFRA_CHECK(::send(sockets[1], first.data(), first.size(), MSG_NOSIGNAL) ==
+                static_cast<ssize_t>(first.size()));
+    auto first_result = stream.Next();
+    INFRA_CHECK(first_result && first_result->has_value());
+    INFRA_CHECK(std::string(
+        reinterpret_cast<const char*>((*first_result)->View().data()),
+        (*first_result)->Size()) == first);
+
+    constexpr std::string_view second = "multishot-second";
+    INFRA_CHECK(::send(sockets[1], second.data(), second.size(), MSG_NOSIGNAL) ==
+                static_cast<ssize_t>(second.size()));
+    auto second_result = stream.Next();
+    INFRA_CHECK(second_result && second_result->has_value());
+    INFRA_CHECK(std::string(
+        reinterpret_cast<const char*>((*second_result)->View().data()),
+        (*second_result)->Size()) == second);
+
+    stream.Cancel();
+    auto terminal = stream.Next();
+    if (!terminal) {
+        INFRA_CHECK(terminal.error().code == infra::Errc::cancelled ||
+                    terminal.error().code == infra::Errc::closed);
+    } else {
+        INFRA_CHECK(!terminal->has_value());
+    }
+    (void)::close(sockets[1]);
+}
+
+void TestZeroCopySend(
+    const std::shared_ptr<infra::io::NativeAsyncIoService>& service,
+    bool require_native) {
+    int listener = ::socket(AF_INET, SOCK_STREAM, 0);
+    INFRA_CHECK(listener >= 0);
+    int reuse = 1;
+    (void)::setsockopt(listener, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
+
+    sockaddr_in address{};
+    address.sin_family = AF_INET;
+    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    address.sin_port = 0;
+    INFRA_CHECK(::bind(listener, reinterpret_cast<sockaddr*>(&address),
+                       sizeof(address)) == 0);
+    INFRA_CHECK(::listen(listener, 1) == 0);
+    socklen_t address_size = sizeof(address);
+    INFRA_CHECK(::getsockname(listener, reinterpret_cast<sockaddr*>(&address),
+                              &address_size) == 0);
+
+    const int client = ::socket(AF_INET, SOCK_STREAM, 0);
+    INFRA_CHECK(client >= 0);
+    INFRA_CHECK(::connect(client, reinterpret_cast<sockaddr*>(&address),
+                          sizeof(address)) == 0);
+    const int peer = ::accept(listener, nullptr, nullptr);
+    INFRA_CHECK(peer >= 0);
+
+    auto adopted = service->AdoptSocket(static_cast<std::uintptr_t>(client));
+    INFRA_CHECK(adopted);
+    infra::Buffer payload(64 * 1024);
+    for (std::size_t index = 0; index < payload.Size(); ++index)
+        payload.MutableView()[index] =
+            static_cast<std::byte>((index * 19u + 7u) & 0xFFu);
+
+    auto request = service->SendZeroCopy(*adopted, std::move(payload));
+    if (!request) {
+        (void)::close(peer);
+        (void)::close(client);
+        (void)::close(listener);
+        if (!require_native && IsOptionalKernelFeatureError(request.error())) {
+            std::cout << "advanced feature SKIP: SEND_ZC: "
+                      << request.error().ToString() << '\n';
+            return;
+        }
+        throw std::runtime_error(
+            "SEND_ZC submission failed: " + request.error().ToString());
+    }
+
+    auto sent = request->Get();
+    if (!sent) {
+        (void)::close(peer);
+        (void)::close(client);
+        (void)::close(listener);
+        if (!require_native && IsOptionalKernelFeatureError(sent.error())) {
+            std::cout << "advanced feature SKIP: SEND_ZC completion: "
+                      << sent.error().ToString() << '\n';
+            return;
+        }
+        throw std::runtime_error(
+            "SEND_ZC completion failed: " + sent.error().ToString());
+    }
+    INFRA_CHECK(*sent > 0 && *sent <= 64 * 1024);
+    INFRA_CHECK(::shutdown(client, SHUT_WR) == 0);
+
+    std::vector<std::byte> received(*sent);
+    std::size_t total = 0;
+    while (total < received.size()) {
+        const auto count = ::recv(
+            peer, received.data() + total, received.size() - total, 0);
+        INFRA_CHECK(count > 0);
+        total += static_cast<std::size_t>(count);
+    }
+    INFRA_CHECK(total == *sent);
+    for (std::size_t index = 0; index < received.size(); ++index)
+        INFRA_CHECK(received[index] ==
+                    static_cast<std::byte>((index * 19u + 7u) & 0xFFu));
+
+    (void)::close(peer);
+    (void)::close(client);
+    (void)::close(listener);
+}
+
+void TestAdvancedLinuxIo(bool require_native) {
+    TestRegisteredResources(require_native);
+    TestSqpoll(require_native);
+
+    infra::io::NativeAsyncIoOptions options{};
+    options.queue_depth = 64;
+    options.completion_threads = 2;
+    options.registered_file_count = 16;
+    options.completion_batch_size = 16;
+    auto created = infra::io::NativeAsyncIoService::Create(options);
+    if (!created) {
+        if (!require_native && IsOptionalKernelFeatureError(created.error())) {
+            std::cout << "advanced feature SKIP: socket backend: "
+                      << created.error().ToString() << '\n';
+            return;
+        }
+        throw std::runtime_error(
+            "advanced socket service creation failed: " +
+            created.error().ToString());
+    }
+    auto service = std::shared_ptr<infra::io::NativeAsyncIoService>(
+        std::move(*created));
+    TestMultishotReceive(service, require_native);
+    TestZeroCopySend(service, require_native);
+    INFRA_CHECK(service->Shutdown());
+}
+#endif
+
 bool TestNativeBackend(bool require_native) {
-    auto created = infra::io::NativeAsyncIoService::Create({64, 2});
+    infra::io::NativeAsyncIoOptions options{};
+    options.queue_depth = 64;
+    options.completion_threads = 2;
+    options.completion_batch_size = 16;
+    auto created = infra::io::NativeAsyncIoService::Create(options);
     if (!created) {
 #if defined(__linux__)
         if (created.error().code == infra::Errc::not_supported && !require_native) {
@@ -273,6 +637,9 @@ bool TestNativeBackend(bool require_native) {
     reader.reset();
     writer.reset();
     INFRA_CHECK(std::filesystem::remove(path));
+#if defined(__linux__)
+    TestAdvancedLinuxIo(require_native);
+#endif
     return true;
 }
 

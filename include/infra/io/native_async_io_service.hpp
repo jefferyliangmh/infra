@@ -12,12 +12,17 @@
 #include <future>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <utility>
 
 namespace infra::io {
 namespace detail {
 class NativeAsyncFileState;
 class NativeAsyncIoBackend;
+#if defined(__linux__)
+class NativeAsyncSocketState;
+class NativeAsyncReadStreamState;
+#endif
 }
 
 struct NativeAsyncIoOptions final {
@@ -26,6 +31,20 @@ struct NativeAsyncIoOptions final {
     std::size_t queue_depth{256};
     // IOCP completion worker count. Linux io_uring uses one CQ dispatcher.
     std::size_t completion_threads{2};
+    // Linux: pin this many reusable buffers into the ring. Requests up to
+    // registered_buffer_size use READ_FIXED/WRITE_FIXED; larger requests or
+    // an exhausted pool fall back to ordinary owning-buffer I/O.
+    std::size_t registered_buffer_count{0};
+    std::size_t registered_buffer_size{0};
+    // Linux: register this many sparse fixed-file slots. Opened descriptors
+    // use IOSQE_FIXED_FILE while a slot is available.
+    std::size_t registered_file_count{0};
+    // Linux: enable the SQPOLL submission kernel thread. Unsupported or
+    // permission-denied kernels return Errc::not_supported; there is no fallback.
+    bool sqpoll{false};
+    std::uint32_t sqpoll_idle_ms{2000};
+    // Windows: maximum IOCP packets removed by one GetQueuedCompletionStatusEx.
+    std::size_t completion_batch_size{32};
 };
 
 template <class T>
@@ -102,11 +121,64 @@ private:
     std::weak_ptr<detail::NativeAsyncIoBackend> owner_;
 };
 
+#if defined(__linux__)
+// Linux socket extensions. AdoptSocket duplicates the supplied descriptor;
+// the caller retains ownership of its original descriptor.
+class NativeAsyncSocket final {
+public:
+    NativeAsyncSocket(const NativeAsyncSocket&) = delete;
+    NativeAsyncSocket& operator=(const NativeAsyncSocket&) = delete;
+    NativeAsyncSocket(NativeAsyncSocket&&) = delete;
+    NativeAsyncSocket& operator=(NativeAsyncSocket&&) = delete;
+    ~NativeAsyncSocket() = default;
+
+private:
+    friend class NativeAsyncIoService;
+    NativeAsyncSocket(
+        std::shared_ptr<detail::NativeAsyncSocketState> state,
+        std::weak_ptr<detail::NativeAsyncIoBackend> owner) noexcept
+        : state_(std::move(state)), owner_(std::move(owner)) {}
+
+    std::shared_ptr<detail::NativeAsyncSocketState> state_;
+    std::weak_ptr<detail::NativeAsyncIoBackend> owner_;
+};
+
+// A bounded multishot receive stream. Next() is single-consumer and blocks
+// until a message arrives or the stream is cancelled/closed.
+class NativeAsyncReadStream final {
+public:
+    NativeAsyncReadStream(const NativeAsyncReadStream&) = delete;
+    NativeAsyncReadStream& operator=(const NativeAsyncReadStream&) = delete;
+    NativeAsyncReadStream(NativeAsyncReadStream&& other) noexcept
+        : state_(std::move(other.state_)) {}
+    NativeAsyncReadStream& operator=(NativeAsyncReadStream&& other) noexcept {
+        if (this != &other) {
+            Cancel();
+            state_ = std::move(other.state_);
+        }
+        return *this;
+    }
+    ~NativeAsyncReadStream() { Cancel(); }
+
+    [[nodiscard]] Result<std::optional<Buffer>> Next();
+    void Cancel() noexcept;
+
+private:
+    friend class NativeAsyncIoService;
+    explicit NativeAsyncReadStream(
+        std::shared_ptr<detail::NativeAsyncReadStreamState> state) noexcept
+        : state_(std::move(state)) {}
+
+    std::shared_ptr<detail::NativeAsyncReadStreamState> state_;
+};
+#endif
+
 // Native kernel completion service:
-// - Linux: liburing-backed io_uring read/write/fsync operations.
-// - Windows: overlapped file handles associated with an I/O completion port.
-// Files must be opened through this service to bind them to its backend.
-// Shutdown drains accepted operations; service destruction also drains.
+// - Linux: io_uring file I/O, optional registered resources/SQPOLL, and
+//   Linux-only stream socket multishot receive/SEND_ZC extensions.
+// - Windows: overlapped file handles, IOCP batched completion dequeue.
+// Files and sockets must be adopted/opened through this service.
+// Shutdown drains accepted operations and terminal notification CQEs.
 class NativeAsyncIoService final {
 public:
     [[nodiscard]] static Result<std::unique_ptr<NativeAsyncIoService>> Create(
@@ -146,6 +218,19 @@ public:
     [[nodiscard]] Result<NativeAsyncIoRequest<void>> Sync(
         const std::shared_ptr<NativeAsyncFile>& file);
 
+#if defined(__linux__)
+    [[nodiscard]] Result<std::shared_ptr<NativeAsyncSocket>> AdoptSocket(
+        std::uintptr_t native_socket);
+    [[nodiscard]] Result<NativeAsyncReadStream> ReceiveMultishot(
+        const std::shared_ptr<NativeAsyncSocket>& socket,
+        std::size_t buffer_size = 64 * 1024,
+        std::size_t buffer_count = 32);
+    // The returned request retains the payload until the SEND_ZC notification
+    // CQE confirms that the kernel no longer references the user buffer.
+    [[nodiscard]] Result<NativeAsyncIoRequest<std::size_t>> SendZeroCopy(
+        const std::shared_ptr<NativeAsyncSocket>& socket, Buffer data);
+#endif
+
     [[nodiscard]] Status Shutdown();
     [[nodiscard]] std::size_t InFlight() const noexcept;
     [[nodiscard]] std::size_t Capacity() const noexcept;
@@ -157,6 +242,10 @@ private:
 
     [[nodiscard]] Status ValidateFile(
         const std::shared_ptr<NativeAsyncFile>& file) const;
+#if defined(__linux__)
+    [[nodiscard]] Status ValidateSocket(
+        const std::shared_ptr<NativeAsyncSocket>& socket) const;
+#endif
 
     std::shared_ptr<detail::NativeAsyncIoBackend> backend_;
 };

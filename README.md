@@ -82,3 +82,16 @@ target_link_libraries(app PRIVATE infra::infra)
 - 新增 EpochDomain / EpochParticipant / EpochGuard：线程注册、嵌套读侧临界区、Retire/Collect、Synchronize 和超时同步。该实现不承诺 lock-free reclamation；长时间不 quiescent 的 reader 会延迟回收。
 - Linux 构建依赖 liburing-dev 与 pkg-config；Windows 使用系统 IOCP API。测试包含 native I/O、epoch race、Soak 和对应 benchmark。
 - P7 的 ThreadPool AsyncIoService 继续保留，适用于跨平台 blocking-I/O offload；native backend 独立 opt-in。
+
+
+## P9：高级 io_uring 与 IOCP completion batching
+
+设计与资源生命周期说明见 [P9 advanced native I/O design](docs/41-p9-advanced-io-uring-iocp-batching.md)。Linux 编译要求 liburing 2.5 或更新版本。
+
+- Linux io_uring 可选注册页对齐 buffers 与 sparse fixed-file slots；匹配大小的文件请求使用 READ_FIXED/WRITE_FIXED 和 IOSQE_FIXED_FILE，池耗尽或请求较大时退回普通 owning-buffer I/O。
+- SQPOLL 为显式 opt-in；需要内核/权限支持，不支持时创建失败并返回 not_supported，不静默切换为普通提交。
+- Multishot receive 使用 Linux socket + provided-buffer ring，Next() 单消费者按需取出消息并归还 buffer；取消/关闭等待原始 multishot CQE 后再释放 ring。
+- Linux SEND_ZC 只用于 stream socket。payload 直到数据 CQE 与可能出现的 IORING_CQE_F_NOTIF 通知 CQE 均处理后才释放；该操作是内核 zero-copy send 请求，不保证每个内核/网络栈都能实际避免复制。
+- Windows IOCP worker 使用 GetQueuedCompletionStatusEx 按配置 batch size 批量移除 completion packet，每个 worker 的 OVERLAPPED_ENTRY 数组在启动时预分配。
+- 注册资源、SQPOLL、multishot 与 SEND_ZC 均可独立关闭；受限内核返回明确的 not_supported/permission error。Windows 不暴露 Linux 专属 socket SEND_ZC API。
+- 测试覆盖 registered file/buffer read/write、SQPOLL 探测与 I/O、socket multishot 多消息读取/取消、SEND_ZC loopback 传输和 IOCP batch 高并发负载；性能结果记录环境，不设跨机器阈值。

@@ -62,6 +62,10 @@ using ApiEpochGuard = infra::concurrency::EpochGuard;
 using ApiNativeAsyncIoService = infra::io::NativeAsyncIoService;
 using ApiNativeAsyncIoRequest = infra::io::NativeAsyncIoRequest<infra::Buffer>;
 using ApiNativeAsyncFile = infra::io::NativeAsyncFile;
+#if defined(__linux__)
+using ApiNativeAsyncSocket = infra::io::NativeAsyncSocket;
+using ApiNativeAsyncReadStream = infra::io::NativeAsyncReadStream;
+#endif
 static_assert(!std::copy_constructible<ApiMpscQueue> && !std::move_constructible<ApiMpscQueue>);
 static_assert(std::same_as<decltype(std::declval<ApiMpscQueue&>().TryPop()),
                            std::optional<std::uint64_t>>);
@@ -88,6 +92,34 @@ static_assert(!std::copy_constructible<ApiNativeAsyncIoRequest> &&
               std::move_constructible<ApiNativeAsyncIoRequest>);
 static_assert(std::same_as<decltype(&ApiNativeAsyncFile::Size),
                            std::uint64_t (ApiNativeAsyncFile::*)() const noexcept>);
+static_assert(std::same_as<
+    decltype(std::declval<ApiNativeAsyncIoService&>().Capacity()),
+    std::size_t>);
+#if defined(__linux__)
+static_assert(!std::copy_constructible<ApiNativeAsyncSocket>);
+static_assert(!std::move_constructible<ApiNativeAsyncSocket>);
+static_assert(!std::copy_constructible<ApiNativeAsyncReadStream>);
+static_assert(std::move_constructible<ApiNativeAsyncReadStream>);
+static_assert(std::same_as<
+    decltype(std::declval<ApiNativeAsyncReadStream&>().Next()),
+    infra::Result<std::optional<infra::Buffer>>>);
+static_assert(std::same_as<
+    decltype(std::declval<ApiNativeAsyncReadStream&>().Cancel()), void>);
+static_assert(std::same_as<
+    decltype(std::declval<ApiNativeAsyncIoService&>().AdoptSocket(
+        std::uintptr_t{})),
+    infra::Result<std::shared_ptr<ApiNativeAsyncSocket>>>);
+static_assert(std::same_as<
+    decltype(std::declval<ApiNativeAsyncIoService&>().ReceiveMultishot(
+        std::declval<const std::shared_ptr<ApiNativeAsyncSocket>&>(),
+        std::size_t{}, std::size_t{})),
+    infra::Result<ApiNativeAsyncReadStream>>);
+static_assert(std::same_as<
+    decltype(std::declval<ApiNativeAsyncIoService&>().SendZeroCopy(
+        std::declval<const std::shared_ptr<ApiNativeAsyncSocket>&>(),
+        std::declval<infra::Buffer>())),
+    infra::Result<infra::io::NativeAsyncIoRequest<std::size_t>>>);
+#endif
 
 static_assert(std::same_as<
     decltype(std::declval<ApiAsyncIoService&>().ReadAt(

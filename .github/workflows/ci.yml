@@ -150,7 +150,7 @@ jobs:
 
   native-io-uring:
     needs: cancel-superseded
-    name: Native io_uring completion integration
+    name: Native io_uring registered resources, multishot and SEND_ZC
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -163,5 +163,5 @@ jobs:
         run: cmake -S . -B build-native -DCMAKE_CXX_COMPILER=g++ -DCMAKE_BUILD_TYPE=Release -DINFRA_BUILD_TESTS=ON -DINFRA_BUILD_EXAMPLES=OFF
       - name: Build native async test
         run: cmake --build build-native --target infra_native_async_io_tests --parallel 2
-      - name: Require actual io_uring backend
+      - name: Require registered resources, multishot and SEND_ZC integration tests
         run: sudo ./build-native/infra_native_async_io_tests --require-native
