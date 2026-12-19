@@ -114,7 +114,7 @@ The P9 baseline `c9a81561c171d49c0e1c4afd1445449c46a53318` had successful final-
 - `infra-fuzz`: all six fuzz targets
 - `infra-release`: Linux x86_64 and Windows x64 release packages
 
-P10 adds a public-header comment clarification, compile-time API assertions, and this review record. These changes must be validated on their own resulting commit SHA; P9 workflow results are not evidence for a later SHA.
+P10 adds a public-header comment clarification, compile-time API assertions, and this review record. The final P10 acceptance must be based on the exact final commit SHA; P9 workflow results are not evidence for a later SHA.
 
 ## 9. Remaining external production gates
 
