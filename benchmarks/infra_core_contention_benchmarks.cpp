@@ -417,7 +417,7 @@ int main(int argc, char** argv) {
                         throw std::runtime_error("SkipList mixed setup insert failed");
                 }
             },
-            [&](std::size_t thread_id, std::size_t i) {
+            [&](std::size_t thread_id, std::size_t i) -> std::uint64_t {
                 if (thread_id == 3)
                     return mixed_list->Insert(mixed_write_keys[i], i + 1) ? 1u : 0u;
                 const auto index =
