@@ -62,9 +62,9 @@ jobs:
             os: macos-15
             compiler: g++
             arch: ""
-          - name: macOS Intel GCC
+          - name: macOS Intel Clang
             os: macos-15-intel
-            compiler: g++
+            compiler: clang++
             arch: ""
           - name: Windows MSVC x64
             os: windows-latest
@@ -80,7 +80,7 @@ jobs:
       - name: Clean build directory
         run: cmake -E rm -rf build
       - name: Install GCC C++23 toolchain (macOS)
-        if: runner.os == 'macOS'
+        if: runner.os == 'macOS' && matrix.compiler == 'g++'
         run: |
           HOMEBREW_NO_AUTO_UPDATE=1 brew install --force-bottle gcc
           python3 - <<'PY'
