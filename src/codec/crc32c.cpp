@@ -4,7 +4,9 @@
 #include <cstddef>
 #include <cstring>
 
-#if (defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)) && \
+#if defined(__aarch64__) || defined(_M_ARM64)
+#define INFRA_CRC32C_HAS_SSE42 0
+#elif (defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)) && \
     (defined(__GNUC__) || defined(__clang__) || defined(_MSC_VER))
 #define INFRA_CRC32C_HAS_SSE42 1
 #include <nmmintrin.h>
