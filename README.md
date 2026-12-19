@@ -88,7 +88,7 @@ target_link_libraries(app PRIVATE infra::infra)
 
 设计与资源生命周期说明见 [P9 advanced native I/O design](docs/41-p9-advanced-io-uring-iocp-batching.md)。Linux 编译要求 liburing 2.5 或更新版本。
 
-- Linux io_uring 可选注册页对齐 buffers 与 sparse fixed-file slots；匹配大小的文件请求使用 READ_FIXED/WRITE_FIXED 和 IOSQE_FIXED_FILE，池耗尽或请求较大时退回普通 owning-buffer I/O。
+- Linux io_uring 可选注册页对齐 buffers 与 sparse fixed-file slots；匹配大小的文件请求使用 READ_FIXED/WRITE_FIXED 和 IOSQE_FIXED_FILE，池耗尽或请求较大时退回普通 owning-buffer I/O。没有用户取消请求的内核 ECANCELED 写完成会对同一文件范围做最多两次有界重试。
 - SQPOLL 为显式 opt-in；需要内核/权限支持，不支持时创建失败并返回 not_supported，不静默切换为普通提交。
 - Multishot receive 使用 Linux socket + provided-buffer ring，Next() 单消费者按需取出消息并归还 buffer；取消/关闭等待原始 multishot CQE 后再释放 ring。
 - Linux SEND_ZC 只用于 stream socket。payload 直到数据 CQE 与可能出现的 IORING_CQE_F_NOTIF 通知 CQE 均处理后才释放；该操作是内核 zero-copy send 请求，不保证每个内核/网络栈都能实际避免复制。

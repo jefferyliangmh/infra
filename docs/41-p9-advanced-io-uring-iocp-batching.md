@@ -59,6 +59,8 @@ The Linux-only `SendZeroCopy(socket, Buffer)` API requires a stream socket. It s
 
 The result reports the number of bytes accepted by the send operation. A caller must handle a short result. Linux may use an internal copy for payloads or network paths that are not eligible for zero-copy; the API exposes the kernel operation and its lifetime contract, not a guarantee that every send bypasses copying.
 
+For regular-file writes, a kernel `-ECANCELED` completion that was not requested through the public Cancel() callback is treated as a transient kernel completion anomaly: the backend retries the exact same file range at most twice while service admission remains open. Append retries only its not-yet-completed tail. Explicitly cancelled operations are never retried. After the retry bound, the original error is reported to the caller. Reusing the same offset and data makes a retry idempotent even if the kernel had performed partial progress before reporting cancellation.
+
 ## Windows IOCP batching
 
 Windows completion workers use `GetQueuedCompletionStatusEx` with `completion_batch_size` in [1, 1,024]. Each worker owns a preallocated `OVERLAPPED_ENTRY` array, so completion batches do not allocate an array on the dequeue hot path.

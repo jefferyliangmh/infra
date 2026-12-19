@@ -265,6 +265,7 @@ private:
         std::size_t length{0};
         std::size_t completed{0};
         bool append_full_write{false};
+        unsigned kernel_cancel_retries{0};
         int registered_buffer_index{-1};
         std::atomic<bool> cancel_requested{false};
         bool send_zc_data_seen{false};
@@ -1450,6 +1451,69 @@ private:
                     return;
                 }
             } else {
+                if (result == -ECANCELED &&
+                    operation->kind == OperationKind::write &&
+                    !operation->cancel_requested.load(std::memory_order_acquire) &&
+                    !stopping_ && operation->kernel_cancel_retries < 2) {
+                    // A kernel-side ECANCELED without an application cancellation
+                    // is not a completed write. Retry the exact same file range;
+                    // for Append this is only the not-yet-completed tail. pwrite
+                    // to the same offset is idempotent if the kernel made partial
+                    // progress before reporting cancellation.
+                    io_uring_sqe* retry_sqe = ::io_uring_get_sqe(&ring_);
+                    while (retry_sqe == nullptr) {
+                        int flushed = 0;
+                        do {
+                            flushed = ::io_uring_submit(&ring_);
+                            if (flushed == 0) std::this_thread::yield();
+                        } while (flushed == 0 || flushed == -EINTR);
+                        if (flushed < 0) break;
+                        retry_sqe = ::io_uring_get_sqe(&ring_);
+                    }
+
+                    if (retry_sqe != nullptr) {
+                        const std::size_t already_written =
+                            operation->append_full_write ? operation->completed : 0;
+                        const std::size_t retry_length =
+                            operation->length - already_written;
+                        const std::uint64_t retry_offset =
+                            operation->offset + already_written;
+                        const int descriptor =
+                            operation->file->FixedSlot() >= 0
+                                ? operation->file->FixedSlot()
+                                : operation->file->Descriptor();
+                        if (operation->registered_buffer_index >= 0) {
+                            ::io_uring_prep_write_fixed(
+                                retry_sqe, descriptor,
+                                static_cast<std::byte*>(RegisteredBuffer(
+                                    operation->registered_buffer_index)) +
+                                    already_written,
+                                static_cast<unsigned>(retry_length),
+                                retry_offset,
+                                operation->registered_buffer_index);
+                        } else {
+                            ::io_uring_prep_write(
+                                retry_sqe, descriptor,
+                                operation->buffer.View().data() + already_written,
+                                static_cast<unsigned>(retry_length),
+                                retry_offset);
+                        }
+                        if (operation->file->FixedSlot() >= 0)
+                            retry_sqe->flags |= IOSQE_FIXED_FILE;
+                        retry_sqe->user_data = operation->id;
+
+                        int submitted = 0;
+                        do {
+                            submitted = ::io_uring_submit(&ring_);
+                            if (submitted == 0) std::this_thread::yield();
+                        } while (submitted == 0 || submitted == -EINTR);
+                        if (submitted > 0) {
+                            ++operation->kernel_cancel_retries;
+                            return;
+                        }
+                    }
+                }
+
                 if (result < 0) {
                     const int error = -result;
                     if (operation->kind == OperationKind::write &&
