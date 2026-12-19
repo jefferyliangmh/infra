@@ -2,7 +2,7 @@
 
 ## 1. 目标与基线
 
-本计划针对 `jefferyliangmh/infra` 的生产试点和 1.0 发布准备，覆盖 C++23、Linux x86_64/ARM64 与 Windows x86_64/ARM64。macOS 不属于支持范围。源仓库 `lsm-tree` 始终只读，不在本计划中修改。
+本计划针对 `jefferyliangmh/infra` 的生产试点和 1.0 发布准备，覆盖 C++23、Linux x86_64（GCC/Clang）与 Windows x86_64（MSVC）。ARM 与 macOS 不属于支持范围。源仓库 `lsm-tree` 始终只读，不在本计划中修改。
 
 本批固定分支 `integration/p6-cross-platform-production`，审计基线为 P9 当前提交。实施必须遵守 [事务规则](07-transaction-rules.md)：固定 source/base SHA → 审计 → 设计 → 实现 → clean build → tests → CI → 复核；所有 P0 代码和文档在一个逻辑提交中完成，再执行统一验证。不得以旧提交 CI 结果证明新提交。
 
@@ -66,15 +66,15 @@
 **期望仓库设置**（针对 `main` 和正式 release 分支）：
 
 1. 禁止直接 push；必须通过 Pull Request。
-2. 要求 PR 合并前通过 `infra-ci`：Linux GCC x64、Linux Clang x64、Linux GCC ARM64、Windows MSVC x64、Windows MSVC ARM64、ASan/UBSan、TSan、Clang-Tidy、required Linux io_uring job。
-3. 要求 PR 合并前通过 `API Compatibility Gate` 的五个平台矩阵及 installed consumer 检查。
+2. 要求 PR 合并前通过 `infra-ci`：Linux GCC x64、Linux Clang x64、Windows MSVC x64、ASan/UBSan、TSan、Clang-Tidy、required Linux io_uring job。
+3. 要求 PR 合并前通过 `API Compatibility Gate` 的三个 x64 矩阵及 installed consumer 检查。
 4. 要求解决 review conversations；禁止 force-push 和删除受保护分支。
 5. 有独立维护者时要求至少一名非 PR 作者批准；若只有单一维护者，则先不设置会令仓库无法合并的自我审批条件，建立第二名维护者后再启用。
 6. 为减少 CI 重复，不强制要求分支在合并前与 base 完全同步；采用 merge queue 时另行评估其额外 CI 成本。紧急绕过需限制到管理员并记录原因。
 
 注意：Fuzz、Soak、Benchmarks 和 Release package 工作流在 integration 分支 push 时运行，不是 PR 事件必需检查；可作为发布候选 SHA 的额外门禁，但不要把不会在 PR 事件触发的检查设为 PR required status。
 
-**当前状态**：当前 GitHub 分支查询显示该分支未启用保护规则；本次可用连接支持读取分支保护状态，但不提供写入规则集/分支保护的操作。因此，这项需要仓库管理员在 GitHub Settings → Rules → Rulesets（或 Branch protection rules）手动配置并验证。代码文档已给出目标规则，但未配置前不得标记为完成，也不得据此宣称 main 已受保护。
+**当前状态**：仓库 Ruleset `禁止删除或强制推送` 已处于 Active。已保存禁止删除、禁止 force-push、必须 PR、解决 review conversations，以及 10 个独立必需检查（3 个 x64 Build、ASan/UBSan、TSan、Clang-Tidy、Linux io_uring、3 个 x64 API Compatibility）。`strict_required_status_checks_policy=false`，不强制 PR 分支始终与 base 同步。规则页面：https://github.com/jefferyliangmh/infra/rules/29976854。
 
 ## 3. P0 之后的生产验证（不属于本轮 P0 代码提交）
 

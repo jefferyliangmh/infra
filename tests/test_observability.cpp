@@ -2,6 +2,7 @@
 #include "infra/observability/metrics.hpp"
 #include "test_support.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <filesystem>
@@ -99,6 +100,14 @@ void TestLoggerConcurrentCallsAndExceptionContainment() {
     INFRA_CHECK(status.error().code == infra::Errc::internal_error);
     // A failed sink does not prevent later sinks from receiving the record.
     INFRA_CHECK(count.load() == producer_count * messages_per_producer + 1);
+
+    auto failing = std::make_shared<FailingSink>();
+    Logger io_resilient({failing, callback});
+    const auto before_io_failure = count.load(std::memory_order_relaxed);
+    const auto io_status = io_resilient.Log(LogLevel::warning, "io failure fanout");
+    INFRA_CHECK(!io_status);
+    INFRA_CHECK(io_status.error().code == infra::Errc::io_error);
+    INFRA_CHECK(count.load(std::memory_order_relaxed) == before_io_failure + 1);
 }
 
 void TestFileLogSink() {
@@ -111,6 +120,22 @@ void TestFileLogSink() {
         Logger logger({*opened}, LogLevel::info);
         INFRA_CHECK(logger.Log(LogLevel::info, "hello"));
         INFRA_CHECK(logger.Log(LogLevel::warning, "careful"));
+
+        constexpr int producer_count = 4;
+        constexpr int records_per_producer = 64;
+        std::atomic<int> failures{0};
+        std::vector<std::thread> writers;
+        for (int producer = 0; producer < producer_count; ++producer) {
+            writers.emplace_back([&logger, &failures] {
+                for (int index = 0; index < records_per_producer; ++index) {
+                    if (!logger.Log(LogLevel::info, "parallel file record")) {
+                        failures.fetch_add(1, std::memory_order_relaxed);
+                    }
+                }
+            });
+        }
+        for (auto& writer : writers) writer.join();
+        INFRA_CHECK(failures.load(std::memory_order_relaxed) == 0);
         INFRA_CHECK(logger.Flush());
     } // Release Logger's shared sink owner before reading/removing the file.
 
@@ -121,6 +146,8 @@ void TestFileLogSink() {
         (std::istreambuf_iterator<char>(input)), std::istreambuf_iterator<char>());
     INFRA_CHECK(contents.find("[infra][INFO] hello\n") != std::string::npos);
     INFRA_CHECK(contents.find("[infra][WARN] careful\n") != std::string::npos);
+    INFRA_CHECK(static_cast<int>(std::count(contents.begin(), contents.end(), '\n')) ==
+                2 + 4 * 64);
     INFRA_CHECK(!FileLogSink::Open(temporary.Path() / "missing" / "out.log"));
 }
 
@@ -145,6 +172,26 @@ void TestCounterAndGauge() {
     gauge.Set(10);
     gauge.Add(-3);
     INFRA_CHECK(gauge.Value() == 7);
+}
+
+void TestHistogramConcurrentObserve() {
+    using namespace infra::observability;
+    Histogram histogram({10, 100, 1000});
+    constexpr int producer_count = 4;
+    constexpr int samples_per_producer = 5000;
+    std::vector<std::thread> producers;
+    for (int producer = 0; producer < producer_count; ++producer) {
+        producers.emplace_back([&histogram] {
+            for (int index = 0; index < samples_per_producer; ++index) {
+                histogram.Observe(42);
+            }
+        });
+    }
+    for (auto& producer : producers) producer.join();
+    const auto snapshot = histogram.Snapshot();
+    INFRA_CHECK(snapshot.count == producer_count * samples_per_producer);
+    INFRA_CHECK(snapshot.sum == static_cast<std::uint64_t>(42) * producer_count * samples_per_producer);
+    INFRA_CHECK(snapshot.bucket_counts == std::vector<std::uint64_t>({0, 20000, 0, 0}));
 }
 
 void TestHistogramBuckets() {
@@ -179,6 +226,7 @@ int main() {
         TestFileLogSink();
         TestCounterAndGauge();
         TestHistogramBuckets();
+        TestHistogramConcurrentObserve();
         std::cout << "infra_observability_tests: PASS\n";
         return 0;
     } catch (const std::exception& exception) {

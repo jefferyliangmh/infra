@@ -18,7 +18,7 @@
 
 ## 2. 路径和错误
 
-- API 使用 `std::filesystem::path`，由调用方按目标平台的 native path 规则构造路径。
+- API 使用 `std::filesystem::path`，由调用方按目标平台的 native path 规则构造路径。NativeFileSystem 的 OpenRead/OpenWrite 只接受 regular file；特殊文件（如 FIFO）返回 `Errc::invalid_argument`。Linux OpenRead 在检查类型前以 nonblocking 方式打开，避免因 FIFO 缺少 writer 而阻塞。
 - 文件不存在由 `Errc::not_found` 表示；存在性查询返回 `Result<bool>`，权限/I/O 错误不会被吞成 false。
 - 权限拒绝、锁冲突、平台不支持、偏移越界分别使用独立错误码。
 - Error 同时保留诊断文本和系统 `std::error_code`；上层不得只看文本做错误分支。
@@ -35,7 +35,7 @@
 
 - 每个 writer 句柄内部串行化 WriteAt、Append、Flush、Sync 和 Size。
 - Append 只保证同一句柄内的追加顺序；两个独立打开的 append writer 不承诺跨句柄原子追加。
-- OpenWrite(truncate) 会截断现有文件；OpenWrite(append) 保留数据并将逻辑追加偏移初始化为打开时长度。
+- OpenWrite(truncate) 会截断现有文件；OpenWrite(append) 保留数据并将逻辑追加偏移初始化为打开时长度。未知 `WriteMode` 枚举值返回 `Errc::invalid_argument`，不会打开或修改目标文件。
 - WriteAt/Append 会循环处理短写，直到全部写完或遇到错误。错误时可能已有前缀写入；接口不承诺回滚。
 - Flush 只排空组件用户态缓冲到 OS，不承诺稳定存储；当前 NativeFileSystem 不做额外用户态缓冲，因此 Flush 是 no-op。
 - Sync 请求同步文件数据和所需元数据（POSIX fsync / Windows FlushFileBuffers）。它是持久性请求，不承诺绕过设备固件不诚实的写缓存。

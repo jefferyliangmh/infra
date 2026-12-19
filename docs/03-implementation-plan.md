@@ -6,7 +6,7 @@
 |---|---|---|
 | P0–P2 | 基础类型、内存、执行、文件系统、观测、限速、Hash/Codec/Filter/Cache/Containers | GCC/Clang/MSVC、生命周期、oracle、sanitizers |
 | P3–P4 | 编码块、公共 API、工程治理 | API manifest、fault injection、静态分析、依赖策略 |
-| P5–P6 | Tracing、生产集成、Linux/Windows x64/ARM64 | consumer、业务 workload、Fuzz/Soak/Release |
+| P5–P6 | Tracing、生产集成、Linux/Windows x64 | consumer、业务 workload、Fuzz/Soak/Release |
 | P7 | MPSC、SnapshotStore、ThreadPool AsyncIoService | 确定性交错、共享快照 pin、请求 ownership、drain |
 
 ## P8：Native Async I/O 与 Epoch/QSBR
@@ -29,9 +29,9 @@
 
 ### Build / CI matrix
 
-- Linux x86_64 GCC/Clang，Linux ARM64 GCC：安装 liburing-dev + pkg-config，并运行 native io_uring tests。
-- Windows x86_64/ARM64 MSVC：编译与执行 IOCP tests。
-- ASan/UBSan、TSan、Clang-Tidy、installed package consumers、API gate、Fuzz、Soak、benchmark、四架构 packages。
+- Linux x86_64 GCC/Clang：安装 liburing-dev + pkg-config，并运行 native io_uring tests。
+- Windows x86_64 MSVC：编译与执行 IOCP tests。
+- ASan/UBSan、TSan、Clang-Tidy、installed package consumers、API gate、Fuzz、Soak、benchmark、Linux x86_64 与 Windows x64 packages。
 - Linux required native job 不可将 io_uring 不可用误判成功。
 
 ### 明确边界

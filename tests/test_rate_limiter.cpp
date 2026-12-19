@@ -28,6 +28,15 @@ struct ManualClock final {
     inline static std::atomic<rep> ticks{0};
 };
 
+bool WaitForPendingExact(
+    const infra::execution::RateLimiter& limiter, std::size_t expected) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (limiter.PendingRequests() != expected && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::yield();
+    }
+    return limiter.PendingRequests() == expected;
+}
+
 bool WaitForPending(
     const infra::execution::RateLimiter& limiter,
     std::size_t expected) {
@@ -153,6 +162,33 @@ void TestIncreasingRateWakesAndRefillsWaiter() {
     INFRA_CHECK(limiter.PendingRequests() == 0);
 }
 
+void TestCancellationRemovesNonHeadWaiter() {
+    infra::execution::RateLimiter limiter(1);
+    std::latch started{3};
+    std::stop_source middle_stop;
+    infra::Status first_result;
+    infra::Status middle_result;
+    infra::Status last_result;
+    std::thread first([&] { started.count_down(); first_result = limiter.Acquire(100000, {}); });
+    std::thread middle([&] { started.count_down(); middle_result = limiter.Acquire(100000, middle_stop.get_token()); });
+    std::thread last([&] { started.count_down(); last_result = limiter.Acquire(100000, {}); });
+    started.wait();
+    const bool all_enqueued = WaitForPending(limiter, 3);
+    middle_stop.request_stop();
+    const bool middle_removed = WaitForPendingExact(limiter, 2);
+    limiter.SetRate(0);
+    first.join();
+    middle.join();
+    last.join();
+    INFRA_CHECK(all_enqueued);
+    INFRA_CHECK(middle_removed);
+    INFRA_CHECK(first_result.has_value());
+    INFRA_CHECK(!middle_result.has_value());
+    INFRA_CHECK(middle_result.error().code == infra::Errc::cancelled);
+    INFRA_CHECK(last_result.has_value());
+    INFRA_CHECK(limiter.PendingRequests() == 0);
+}
+
 void TestFifoAndTryAcquireDoesNotBypass() {
     // The head request needs many more tokens. A later one-byte request must not
     // use the partially replenished budget while the head request is still queued.
@@ -208,6 +244,7 @@ int main() {
         TestDynamicRateUnblocksWaiter();
         TestIncreasingRateWakesAndRefillsWaiter();
         TestCancellationRemovesWaiter();
+        TestCancellationRemovesNonHeadWaiter();
         TestFifoAndTryAcquireDoesNotBypass();
         std::cout << "infra_execution_tests: PASS\n";
         return 0;

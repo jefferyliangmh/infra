@@ -8,6 +8,9 @@ project version and tagged as `vX.Y.Z`.
 
 ### Added
 
+- P1 integration hardening for filesystem special-file rejection, concurrent logging/metrics, and queued RateLimiter cancellation.
+- Linux x86_64 and Windows x64-only build, API compatibility, and release package matrix.
+
 - Child-process termination and reopen tests for staged file replacement recovery.
 - Explicit native async Append reservation semantics and cancellation-race coverage.
 - Production readiness hardening plan and P0 release criteria.
@@ -30,6 +33,8 @@ project version and tagged as `vX.Y.Z`.
 - Clarified deprecation, source-compatibility, package-version, and ABI policies.
 
 ### Fixed
+
+- Prevent Linux OpenRead from blocking on FIFO paths before rejecting non-regular files; reject invalid WriteMode values consistently on POSIX and Windows.
 
 - SkipList allocation-failure regression coverage verifies that a failed node
   allocation does not publish a partial entry.

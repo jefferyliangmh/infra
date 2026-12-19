@@ -57,3 +57,8 @@ Snapshot 是观测快照；count、sum、桶计数分别 relaxed 读取，不承
 ## 5. 不在本批范围内
 
 异步日志队列、日志轮转、结构化字段、格式化模板、注册表、标签、exporter、histogram 百分位估算、动态 bucket 调整、指标持久化不在当前交付。
+
+## 集成回归补充
+
+- FileLogSink 多线程并发 Write 必须保持记录边界完整，实例 mutex 负责序列化单条记录写入和 flush。
+- Histogram::Observe 的并发回归在所有 producer join 后检查 count、sum 与 non-cumulative bucket counts；运行期间的 Snapshot 仍不承诺跨字段事务一致性。

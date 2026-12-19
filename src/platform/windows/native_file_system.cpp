@@ -258,6 +258,9 @@ Result<std::unique_ptr<IReadableFile>> NativeFileSystem::OpenRead(
 Result<std::unique_ptr<IWritableFile>> NativeFileSystem::OpenWrite(
     const std::filesystem::path& path, WriteMode mode) {
     if (path.empty()) return Fail(Errc::invalid_argument, "OpenWrite path is empty");
+    if (mode != WriteMode::truncate && mode != WriteMode::append) {
+        return Fail(Errc::invalid_argument, "OpenWrite mode is invalid");
+    }
     const DWORD creation = mode == WriteMode::truncate ? CREATE_ALWAYS : OPEN_ALWAYS;
     HANDLE handle = ::CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE,
         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,

@@ -6,7 +6,7 @@
 |---|---|---|
 | P0–P2 | Core、Memory、ThreadPool、FileSystem、Observability、RateLimiter、Hash/Codec/Cache/Containers | C++23、平台、生命周期、并发、oracle |
 | P3–P4 | Encoding、API manifest、工程治理 | self-contained headers、fault injection、静态分析 |
-| P5–P6 | Tracing、生产组合、业务 workload、平台发行包 | Linux/Windows x64/ARM64、ASan/UBSan、TSan、Fuzz、Soak |
+| P5–P6 | Tracing、生产组合、业务 workload、平台发行包 | Linux/Windows x64、ASan/UBSan、TSan、Fuzz、Soak |
 | P7 | Bounded MPSC、SnapshotStore、portable AsyncIoService | 确定性交错、pin lifetime、bounded queue、drain |
 | P8 | Native io_uring、Windows IOCP、Epoch/QSBR | 原始 completion lifetime、取消竞态、grace-period reclamation、跨平台测试 |
 

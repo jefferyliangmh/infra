@@ -39,3 +39,10 @@
 验证 commit：`145284b99f6f349493941fefa12930e1df5a822e`。
 GitHub Actions：<https://github.com/jefferyliangmh/infra/actions/runs/50234474015>。
 详细 job 和验证范围见 [P1 验证记录](12-p1-validation-record.md)。
+
+## 集成回归加固
+
+- Linux `OpenRead` 对 FIFO 使用 nonblocking open 后再检查 regular-file 类型，避免在 `open()` 阶段无限等待 writer。
+- POSIX/Windows `OpenWrite` 都拒绝未知 `WriteMode` 值，且在触碰目标路径之前返回 `invalid_argument`。
+- 集成测试补充 reader 长度快照、hard-link 同 inode 可见性、锁显式 Release 幂等性与 FIFO 非阻塞拒绝。
+- 本轮合并验证范围以 Linux x86_64 GCC/Clang、Windows x86_64 MSVC 为准；不纳入 ARM 平台。

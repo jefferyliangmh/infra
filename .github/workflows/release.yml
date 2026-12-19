@@ -21,17 +21,10 @@ jobs:
           - name: Linux x86_64
             os: ubuntu-latest
             package_arch: x86_64
-          - name: Linux ARM64
-            os: ubuntu-24.04-arm
-            package_arch: aarch64
           - name: Windows x64
             os: windows-latest
             package_arch: x64
             cmake_arch: x64
-          - name: Windows ARM64
-            os: windows-11-arm
-            package_arch: arm64
-            cmake_arch: ARM64
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4

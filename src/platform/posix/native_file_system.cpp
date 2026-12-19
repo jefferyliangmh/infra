@@ -230,7 +230,8 @@ Result<std::uint64_t> StatFileSize(const std::filesystem::path& path) {
 Result<std::unique_ptr<IReadableFile>> NativeFileSystem::OpenRead(
     const std::filesystem::path& path) {
     if (path.empty()) return Fail(Errc::invalid_argument, "OpenRead path is empty");
-    const int descriptor = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    // O_NONBLOCK prevents FIFO opens from hanging before fstat rejects non-regular files.
+    const int descriptor = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK);
     if (descriptor < 0) {
         const int saved = errno;
         return PosixError("open read", path, saved);
@@ -259,6 +260,9 @@ Result<std::unique_ptr<IReadableFile>> NativeFileSystem::OpenRead(
 Result<std::unique_ptr<IWritableFile>> NativeFileSystem::OpenWrite(
     const std::filesystem::path& path, WriteMode mode) {
     if (path.empty()) return Fail(Errc::invalid_argument, "OpenWrite path is empty");
+    if (mode != WriteMode::truncate && mode != WriteMode::append) {
+        return Fail(Errc::invalid_argument, "OpenWrite mode is invalid");
+    }
     int flags = O_CREAT | O_RDWR | O_CLOEXEC;
     if (mode == WriteMode::truncate) flags |= O_TRUNC;
     const int descriptor = ::open(path.c_str(), flags, 0644);
