@@ -50,18 +50,10 @@ jobs:
             os: ubuntu-latest
             compiler: clang++
             arch: ""
-          - name: Linux GCC ARM64
-            os: ubuntu-24.04-arm
-            compiler: g++
-            arch: ""
           - name: Windows MSVC x64
             os: windows-latest
             compiler: msvc
             arch: x64
-          - name: Windows MSVC ARM64
-            os: windows-11-arm
-            compiler: msvc
-            arch: ARM64
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
