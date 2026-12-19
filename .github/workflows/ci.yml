@@ -107,8 +107,12 @@ jobs:
         run: ctest --test-dir build -C Release --output-on-failure
       - name: Install package
         run: cmake --install build --config Release --prefix install-prefix
-      - name: Configure installed consumer
-        run: cmake -S tests/consumer -B consumer-build -DCMAKE_PREFIX_PATH=${{ github.workspace }}/install-prefix
+      - name: Configure installed consumer (Unix)
+        if: runner.os != 'Windows'
+        run: cmake -S tests/consumer -B consumer-build -DCMAKE_CXX_COMPILER=${{ env.INFRA_CXX_COMPILER || matrix.compiler }} -DCMAKE_PREFIX_PATH=${{ github.workspace }}/install-prefix
+      - name: Configure installed consumer (Windows)
+        if: runner.os == 'Windows'
+        run: cmake -S tests/consumer -B consumer-build -A ${{ matrix.arch }} -DCMAKE_PREFIX_PATH=${{ github.workspace }}/install-prefix
       - name: Build installed consumer
         run: cmake --build consumer-build --config Release --parallel 2
       - name: Test installed consumer
