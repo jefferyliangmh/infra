@@ -164,23 +164,39 @@ void TestIncreasingRateWakesAndRefillsWaiter() {
 
 void TestCancellationRemovesNonHeadWaiter() {
     infra::execution::RateLimiter limiter(1);
-    std::latch started{3};
     std::stop_source middle_stop;
     infra::Status first_result;
     infra::Status middle_result;
     infra::Status last_result;
-    std::thread first([&] { started.count_down(); first_result = limiter.Acquire(100000, {}); });
-    std::thread middle([&] { started.count_down(); middle_result = limiter.Acquire(100000, middle_stop.get_token()); });
-    std::thread last([&] { started.count_down(); last_result = limiter.Acquire(100000, {}); });
-    started.wait();
-    const bool all_enqueued = WaitForPending(limiter, 3);
+
+    // Enqueue in a controlled order so the stopped waiter is guaranteed to be
+    // between two live requests (FIFO order is enqueue order, not thread start).
+    std::thread first([&] {
+        first_result = limiter.Acquire(100000, {});
+    });
+    const bool first_enqueued = WaitForPendingExact(limiter, 1);
+
+    std::thread middle([&] {
+        middle_result = limiter.Acquire(100000, middle_stop.get_token());
+    });
+    const bool middle_enqueued = WaitForPendingExact(limiter, 2);
+
+    std::thread last([&] {
+        last_result = limiter.Acquire(100000, {});
+    });
+    const bool last_enqueued = WaitForPendingExact(limiter, 3);
+
     middle_stop.request_stop();
     const bool middle_removed = WaitForPendingExact(limiter, 2);
     limiter.SetRate(0);
+
     first.join();
     middle.join();
     last.join();
-    INFRA_CHECK(all_enqueued);
+
+    INFRA_CHECK(first_enqueued);
+    INFRA_CHECK(middle_enqueued);
+    INFRA_CHECK(last_enqueued);
     INFRA_CHECK(middle_removed);
     INFRA_CHECK(first_result.has_value());
     INFRA_CHECK(!middle_result.has_value());
