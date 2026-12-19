@@ -26,8 +26,9 @@ class NativeAsyncReadStreamState;
 }
 
 struct NativeAsyncIoOptions final {
-    // Maximum accepted kernel operations. A submission beyond this bound
-    // returns Errc::queue_full instead of allocating an unbounded queue.
+    // Maximum accepted kernel operations (capacity, not an eagerly filled
+    // submission depth). 256 balances high-throughput bursts with bounded
+    // admission; applications should still pipeline to their measured workload.
     std::size_t queue_depth{256};
     // IOCP completion worker count. Linux io_uring uses one CQ dispatcher.
     std::size_t completion_threads{2};
@@ -44,6 +45,7 @@ struct NativeAsyncIoOptions final {
     bool sqpoll{false};
     std::uint32_t sqpoll_idle_ms{2000};
     // Windows: maximum IOCP packets removed by one GetQueuedCompletionStatusEx.
+    // 32 is the balanced default; larger batches remain explicitly configurable.
     std::size_t completion_batch_size{32};
 };
 
