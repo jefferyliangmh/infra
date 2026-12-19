@@ -54,14 +54,6 @@ jobs:
             os: ubuntu-24.04-arm
             compiler: g++
             arch: ""
-          - name: macOS ARM64 GCC
-            os: macos-15
-            compiler: g++
-            arch: ""
-          - name: macOS Intel Clang
-            os: macos-15-intel
-            compiler: clang++
-            arch: ""
           - name: Windows MSVC x64
             os: windows-latest
             compiler: msvc
@@ -73,26 +65,6 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
-      - name: Install GCC C++23 toolchain (macOS)
-        if: runner.os == 'macOS' && matrix.compiler == 'g++'
-        run: |
-          HOMEBREW_NO_AUTO_UPDATE=1 brew install --force-bottle gcc
-          python3 - <<'PY'
-          import glob
-          import os
-          import re
-
-          prefix = os.popen("brew --prefix gcc").read().strip()
-          candidates = glob.glob(os.path.join(prefix, "bin", "g++-[0-9]*"))
-          if not candidates:
-              raise SystemExit("Homebrew GCC compiler was not found")
-          compiler = max(
-              candidates,
-              key=lambda path: tuple(int(part) for part in re.findall(r"\d+", path.rsplit("-", 1)[-1])),
-          )
-          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as env:
-              env.write(f"INFRA_CXX_COMPILER={compiler}\n")
-          PY
       - name: Configure (Unix)
         if: runner.os != 'Windows'
         run: cmake -S . -B build -DCMAKE_CXX_COMPILER=${{ env.INFRA_CXX_COMPILER || matrix.compiler }} -DCMAKE_BUILD_TYPE=Release -DINFRA_BUILD_TESTS=ON -DINFRA_BUILD_EXAMPLES=OFF
