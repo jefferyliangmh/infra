@@ -231,6 +231,7 @@ Sample RunReadSample(Service& service,
     buffers.reserve(depth);
 
     double elapsed_ns = 0.0;
+    double cpu_elapsed_ns = 0.0;
     std::uint64_t checksum = 0;
     for (std::size_t base = 0; base < g_operations; base += depth) {
         const auto count = (std::min)(depth, g_operations - base);
