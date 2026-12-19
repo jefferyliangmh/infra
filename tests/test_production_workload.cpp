@@ -54,7 +54,7 @@ public:
 std::string Key(std::size_t id){auto n=std::to_string(id);return "customer/"+std::string(5-n.size(),'0')+n;}
 std::vector<std::byte> Encode(std::size_t id){
     encoding::ByteWriter w;w.WriteU16LE(1);w.WriteU64LE(id);w.WriteU64LE(90000+id*31);w.WriteVarint32(static_cast<std::uint32_t>(id%7));
-    const auto region="region-"+std::to_string(id%8);w.WriteLengthPrefixedBytes(Bytes(region));return std::move(w).Release();
+    const auto region="region-"+std::to_string(id%8);w.WriteLengthPrefixedBytes(Bytes(region));const std::string note(64,'A');w.WriteLengthPrefixedBytes(Bytes(note));return std::move(w).Release();
 }
 std::vector<std::byte> ReadAll(io::IReadableFile& f){
     std::vector<std::byte> out(static_cast<std::size_t>(f.Size()));std::size_t off=0;
@@ -103,8 +103,8 @@ void TestProductionComposition(){
     for(int t=0;t<4;++t)threads.emplace_back([&,t]{
         for(int n=0;n<256;++n){auto id=static_cast<std::size_t>((n*71+t*17)%count);auto k=Key(id);std::vector<std::byte> found;std::span<const std::byte> value;
             if(!bloom.MightContain(Bytes(k))||index.Find(k)!=id||!block_reader.Find(Bytes(k),&found,&value)||!cache.Lookup(k)){failures.fetch_add(1);continue;}
-            encoding::ByteReader vr(value);std::uint16_t ver=0;std::uint64_t rid=0,balance=0;std::uint32_t status=0;std::span<const std::byte> region;
-            if(!vr.ReadU16LE(&ver)||!vr.ReadU64LE(&rid)||!vr.ReadU64LE(&balance)||!vr.ReadVarint32(&status)||!vr.ReadLengthPrefixedBytes(32,&region)||!vr.Empty()||ver!=1||rid!=id||balance!=90000+id*31||status!=id%7)failures.fetch_add(1);
+            encoding::ByteReader vr(value);std::uint16_t ver=0;std::uint64_t rid=0,balance=0;std::uint32_t status=0;std::span<const std::byte> region,note;
+            if(!vr.ReadU16LE(&ver)||!vr.ReadU64LE(&rid)||!vr.ReadU64LE(&balance)||!vr.ReadVarint32(&status)||!vr.ReadLengthPrefixedBytes(32,&region)||!vr.ReadLengthPrefixedBytes(128,&note)||!vr.Empty()||ver!=1||rid!=id||balance!=90000+id*31||status!=id%7||note.size()!=64||std::string_view(reinterpret_cast<const char*>(note.data()),note.size())!=std::string(64,'A'))failures.fetch_add(1);
             else{reads.Increment();latency.Observe(n+1);}
         }
     });
