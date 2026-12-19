@@ -2,8 +2,11 @@ name: infra-release
 
 on:
   push:
+    branches:
+      - 'integration/**'
     tags:
       - 'v*'
+  workflow_dispatch:
 
 permissions:
   contents: write
@@ -17,19 +20,29 @@ jobs:
         include:
           - name: Linux x86_64
             os: ubuntu-latest
+            package_arch: x86_64
+          - name: Linux ARM64
+            os: ubuntu-24.04-arm
+            package_arch: aarch64
           - name: Windows x64
             os: windows-latest
+            package_arch: x64
+            cmake_arch: x64
+          - name: Windows ARM64
+            os: windows-11-arm
+            package_arch: arm64
+            cmake_arch: ARM64
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - name: Verify tag matches project version (Unix)
-        if: runner.os != 'Windows'
+        if: runner.os != 'Windows' && startsWith(github.ref, 'refs/tags/')
         shell: bash
         run: |
           version=$(sed -n 's/^project(infra VERSION \([^ ]*\).*/\1/p' CMakeLists.txt)
           test "$GITHUB_REF_NAME" = "v$version"
       - name: Verify tag matches project version (Windows)
-        if: runner.os == 'Windows'
+        if: runner.os == 'Windows' && startsWith(github.ref, 'refs/tags/')
         shell: pwsh
         run: |
           $match = Select-String -Path CMakeLists.txt -Pattern '^project\(infra VERSION ([^ ]+)'
@@ -39,7 +52,7 @@ jobs:
         run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DINFRA_BUILD_TESTS=ON -DINFRA_BUILD_EXAMPLES=ON
       - name: Configure Release build (Windows)
         if: runner.os == 'Windows'
-        run: cmake -S . -B build -A x64 -DINFRA_BUILD_TESTS=ON -DINFRA_BUILD_EXAMPLES=ON
+        run: cmake -S . -B build -A ${{ matrix.cmake_arch }} -DINFRA_BUILD_TESTS=ON -DINFRA_BUILD_EXAMPLES=ON
       - name: Build
         run: cmake --build build --config Release --parallel 2
       - name: Test
@@ -58,26 +71,31 @@ jobs:
         run: |
           mkdir -p dist
           epoch=$(git log -1 --format=%ct)
-          tar --sort=name --mtime="@$epoch" --owner=0 --group=0 --numeric-owner -czf "dist/infra-$GITHUB_REF_NAME-linux-x86_64.tar.gz" -C install-prefix .
-          sha256sum dist/*.tar.gz > dist/SHA256SUMS-linux.txt
+          package_version="${GITHUB_REF_NAME//\//-}"
+          archive="infra-$package_version-linux-${{ matrix.package_arch }}.tar.gz"
+          tar --sort=name --mtime="@$epoch" --owner=0 --group=0 --numeric-owner -czf "dist/$archive" -C install-prefix .
+          (cd dist && sha256sum "$archive" > "SHA256SUMS-linux-${{ matrix.package_arch }}.txt")
       - name: Create Windows package
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force dist | Out-Null
-          Compress-Archive -Path install-prefix/* -DestinationPath "dist/infra-$env:GITHUB_REF_NAME-windows-x64.zip"
-          $hash = (Get-FileHash "dist/infra-$env:GITHUB_REF_NAME-windows-x64.zip" -Algorithm SHA256).Hash.ToLower()
-          "$hash  infra-$env:GITHUB_REF_NAME-windows-x64.zip" | Set-Content dist/SHA256SUMS-windows.txt
+          $packageVersion = $env:GITHUB_REF_NAME -replace '[^A-Za-z0-9._-]', '-'
+          $archive = "infra-$packageVersion-windows-${{ matrix.package_arch }}.zip"
+          Compress-Archive -Path install-prefix/* -DestinationPath "dist/$archive"
+          $hash = (Get-FileHash "dist/$archive" -Algorithm SHA256).Hash.ToLower()
+          "$hash  $archive" | Set-Content "dist/SHA256SUMS-windows-${{ matrix.package_arch }}.txt"
       - name: Upload package artifact
         uses: actions/upload-artifact@v4
         with:
-          name: package-${{ matrix.name }}
+          name: package-${{ matrix.package_arch }}
           path: dist/*
           if-no-files-found: error
 
   publish:
     name: Publish GitHub Release
     needs: package
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4

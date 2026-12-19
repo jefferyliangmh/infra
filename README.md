@@ -60,3 +60,4 @@ target_link_libraries(app PRIVATE infra::infra)
 - 仅支持 Linux 与 Windows；CMake 会拒绝其他操作系统。主构建和安装 Consumer/API Gate 覆盖 Linux x64/ARM64 与 Windows x64/ARM64；macOS 不在支持范围内。
 - 新增客户账户混合读/缺失查询/更新基准，覆盖 1,024、16,384、65,536 条记录，三种读写比例和 1/4 线程；支持原始样本 CSV。
 - 基准只用于工作负载诊断，不设跨机器绝对性能门槛。
+- Release workflow 为 Linux x86_64/ARM64 和 Windows x64/ARM64 分别构建原生发行包，并提供独立 SHA-256 校验文件。

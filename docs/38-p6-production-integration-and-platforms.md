@@ -32,3 +32,5 @@ The workload is deterministic and designed to compare component composition and 
 ## Validation boundaries
 
 Main CI and API compatibility gates exercise Linux x86_64 with GCC and Clang, Linux ARM64 with GCC, Windows x86_64 with MSVC, and Windows ARM64 with MSVC. ASan/UBSan and TSan continue on Linux x86_64. Fuzz and soak jobs continue on their established Linux runners. Performance runs are smoke-tested in CI; timings are diagnostics, not pass/fail performance thresholds.
+
+The release workflow builds native install bundles for Linux x86_64, Linux ARM64 (aarch64), Windows x64, and Windows ARM64. Pushes to integration branches and manual workflow dispatches exercise the complete configure/build/test/install/consumer/package path without publishing a release. Only a version tag push publishes a GitHub Release. Each platform/architecture bundle has a uniquely named SHA-256 manifest.
