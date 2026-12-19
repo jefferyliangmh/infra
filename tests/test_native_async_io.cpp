@@ -37,6 +37,18 @@ infra::Buffer MakeBuffer(std::initializer_list<unsigned> values) {
     return buffer;
 }
 
+void TestDefaultOptions() {
+    const infra::io::NativeAsyncIoOptions options{};
+    INFRA_CHECK(options.queue_depth == 256);
+    INFRA_CHECK(options.completion_threads == 2);
+    INFRA_CHECK(options.registered_buffer_count == 0);
+    INFRA_CHECK(options.registered_buffer_size == 0);
+    INFRA_CHECK(options.registered_file_count == 0);
+    INFRA_CHECK(!options.sqpoll);
+    INFRA_CHECK(options.sqpoll_idle_ms == 2000);
+    INFRA_CHECK(options.completion_batch_size == 32);
+}
+
 void TestInvalidOptions() {
     auto too_small = infra::io::NativeAsyncIoService::Create({1, 1});
     INFRA_CHECK(!too_small &&
@@ -689,6 +701,7 @@ int main(int argc, char** argv) {
         return 2;
     }
     try {
+        TestDefaultOptions();
         TestInvalidOptions();
         if (!TestNativeBackend(require_native)) return 77;
         std::cout << "infra_native_async_io_tests: PASS\n";
