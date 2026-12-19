@@ -10,6 +10,7 @@
 #include "infra/observability/metrics.hpp"
 #include "infra/observability/tracing.hpp"
 #include "test_support.hpp"
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <filesystem>
@@ -115,8 +116,10 @@ void TestProductionComposition(){
     for(std::uint32_t p=0;p<4;++p)writers.emplace_back([&,p]{for(std::uint32_t n=0;n<32;++n){encoding::ByteWriter rec;rec.WriteU32LE(p);rec.WriteU32LE(n);rec.WriteU64LE(p*1000+n);if(!log->Append(rec.View()))append_errors.fetch_add(1);}});
     for(auto& t:writers)t.join();INFRA_CHECK(append_errors.load()==0);INFRA_CHECK(log->Size()==4*32*16);INFRA_CHECK(log->Sync());log.reset();
     auto replay=fs.OpenRead(dir.Path()/"updates.log");INFRA_CHECK(replay);auto log_bytes=ReadAll(**replay);encoding::ByteReader lr(log_bytes);std::size_t records=0;
-    while(!lr.Empty()){std::uint32_t p=0,n=0;std::uint64_t v=0;INFRA_CHECK(lr.ReadU32LE(&p)&&lr.ReadU32LE(&n)&&lr.ReadU64LE(&v));INFRA_CHECK(p<4&&n<32&&v==p*1000u+n);++records;}
+    std::array<std::array<bool,32>,4> seen{};
+    while(!lr.Empty()){std::uint32_t p=0,n=0;std::uint64_t v=0;INFRA_CHECK(lr.ReadU32LE(&p)&&lr.ReadU32LE(&n)&&lr.ReadU64LE(&v));INFRA_CHECK(p<4&&n<32&&v==p*1000u+n);INFRA_CHECK(!seen[p][n]);seen[p][n]=true;++records;}
     INFRA_CHECK(records==128);
+    for(const auto& producer:seen)for(const bool present:producer)INFRA_CHECK(present);
 }
 }
 int main(){try{TestProductionComposition();std::cout<<"infra_production_workload_tests: PASS\n";return 0;}catch(const std::exception& e){std::cerr<<"infra_production_workload_tests: FAIL: "<<e.what()<<'\n';return 1;}}
