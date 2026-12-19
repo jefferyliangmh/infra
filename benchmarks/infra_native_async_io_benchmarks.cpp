@@ -342,6 +342,70 @@ void WaitForIdle(Service& service) {
         throw std::runtime_error("native socket benchmark did not drain its request");
 }
 
+void RunRegularReceiveBenchmark() {
+    const auto total_bytes = (std::min)(
+        (std::max)(g_operations, std::size_t{64}) * std::size_t{8192},
+        std::size_t{8u * 1024u * 1024u});
+    const auto payload = MakeSocketPayload(total_bytes);
+    std::vector<double> samples;
+    samples.reserve(g_rounds);
+    std::uint64_t checksum = 0;
+
+    for (std::size_t round = 0; round < g_rounds; ++round) {
+        int sockets[2]{-1, -1};
+        if (::socketpair(AF_UNIX, SOCK_STREAM, 0, sockets) != 0)
+            throw std::runtime_error("socketpair failed for regular receive benchmark");
+
+        std::vector<std::byte> received(total_bytes);
+        std::size_t received_bytes = 0;
+        std::atomic<bool> sender_failed{false};
+        std::atomic<int> receive_error{0};
+        std::barrier gate(2);
+        std::jthread sender([&] {
+            gate.arrive_and_wait();
+            if (!SendAll(sockets[1], payload.data(), payload.size()))
+                sender_failed.store(true, std::memory_order_relaxed);
+            (void)::shutdown(sockets[1], SHUT_WR);
+        });
+
+        const auto begin = Clock::now();
+        gate.arrive_and_wait();
+        while (received_bytes < total_bytes) {
+            const auto count = ::recv(
+                sockets[0], received.data() + received_bytes,
+                total_bytes - received_bytes, 0);
+            if (count < 0 && errno == EINTR) continue;
+            if (count < 0) {
+                receive_error.store(errno, std::memory_order_relaxed);
+                break;
+            }
+            if (count == 0) break;
+            received_bytes += static_cast<std::size_t>(count);
+        }
+        const auto end = Clock::now();
+
+        if (received_bytes < total_bytes)
+            (void)::shutdown(sockets[1], SHUT_RDWR);
+        sender.join();
+        (void)::close(sockets[0]);
+        (void)::close(sockets[1]);
+
+        if (receive_error.load(std::memory_order_relaxed) != 0 ||
+            sender_failed.load(std::memory_order_relaxed) ||
+            received_bytes != total_bytes)
+            throw std::runtime_error("regular receive benchmark transferred an incomplete payload");
+
+        checksum += CheckSocketPayload(
+            std::span<const std::byte>(received),
+            std::span<const std::byte>(payload));
+        const auto elapsed =
+            std::chrono::duration<double, std::nano>(end - begin).count();
+        samples.push_back(elapsed);
+    }
+
+    PrintSummary("socket_receive", "recv", total_bytes, 1, samples, checksum);
+}
+
 void RunMultishotBenchmark(Service& service) {
     const auto total_bytes = (std::min)(
         (std::max)(g_operations, std::size_t{64}) * std::size_t{8192},
@@ -522,12 +586,17 @@ bool RunTcpSendBenchmark(std::string_view mode, Service* service,
         (std::max)(g_operations, std::size_t{64}) * std::size_t{8192},
         std::size_t{8u * 1024u * 1024u});
     const auto payload = MakeSocketPayload(total_bytes);
-    constexpr std::size_t chunk_size = 64u * 1024u;
     std::vector<double> samples;
     samples.reserve(g_rounds);
     std::uint64_t checksum = 0;
 
     for (std::size_t round = 0; round < g_rounds; ++round) {
+        infra::Buffer zero_copy_payload;
+        if (zero_copy) {
+            zero_copy_payload.Resize(total_bytes);
+            std::copy(payload.begin(), payload.end(),
+                      zero_copy_payload.MutableView().begin());
+        }
         auto sockets = MakeTcpPair();
         std::shared_ptr<infra::io::NativeAsyncSocket> adopted;
         if (zero_copy) {
@@ -544,18 +613,6 @@ bool RunTcpSendBenchmark(std::string_view mode, Service* service,
                     result.error().ToString());
             }
             adopted = std::move(*result);
-        }
-
-        std::vector<infra::Buffer> chunks;
-        if (zero_copy) {
-            chunks.reserve((total_bytes + chunk_size - 1) / chunk_size);
-            for (std::size_t offset = 0; offset < total_bytes; offset += chunk_size) {
-                const auto count = (std::min)(chunk_size, total_bytes - offset);
-                infra::Buffer buffer(count);
-                std::copy_n(payload.begin() + static_cast<std::ptrdiff_t>(offset),
-                            count, buffer.MutableView().begin());
-                chunks.emplace_back(std::move(buffer));
-            }
         }
 
         std::vector<std::byte> received(total_bytes);
@@ -589,40 +646,37 @@ bool RunTcpSendBenchmark(std::string_view mode, Service* service,
                 if (!SendAll(sockets.sender, payload.data(), payload.size()))
                     throw std::runtime_error("TCP benchmark regular send failed");
             } else {
-                for (std::size_t chunk_index = 0;
-                     chunk_index < chunks.size(); ++chunk_index) {
-                    auto& chunk = chunks[chunk_index];
-                    const auto chunk_bytes = chunk.Size();
-                    auto submitted = service->SendZeroCopy(adopted, std::move(chunk));
-                    if (!submitted) {
-                        if (IsOptionalFeatureError(submitted.error())) {
-                            skipped = true;
-                            skip_reason = submitted.error().ToString();
-                            break;
-                        }
+                auto submitted = service->SendZeroCopy(
+                    adopted, std::move(zero_copy_payload));
+                if (!submitted) {
+                    if (IsOptionalFeatureError(submitted.error())) {
+                        skipped = true;
+                        skip_reason = submitted.error().ToString();
+                    } else {
                         throw std::runtime_error(
                             "SEND_ZC benchmark submission failed: " +
                             submitted.error().ToString());
                     }
+                } else {
                     auto sent = submitted->Get();
                     if (!sent) {
                         if (IsOptionalFeatureError(sent.error())) {
                             skipped = true;
                             skip_reason = sent.error().ToString();
-                            break;
+                        } else {
+                            throw std::runtime_error(
+                                "SEND_ZC benchmark completion failed: " +
+                                sent.error().ToString());
                         }
-                        throw std::runtime_error(
-                            "SEND_ZC benchmark completion failed: " +
-                            sent.error().ToString());
-                    }
-                    if (*sent == 0 || *sent > chunk_bytes)
-                        throw std::runtime_error("SEND_ZC benchmark returned invalid byte count");
-                    if (*sent < chunk_bytes) {
-                        const auto source_offset = chunk_index * chunk_size;
-                        if (!SendAll(sockets.sender,
-                                     payload.data() + source_offset + *sent,
-                                     chunk_bytes - *sent))
-                            throw std::runtime_error("SEND_ZC short-send tail fallback failed");
+                    } else {
+                        if (*sent > total_bytes)
+                            throw std::runtime_error(
+                                "SEND_ZC benchmark returned an invalid byte count");
+                        if (*sent < total_bytes &&
+                            !SendAll(sockets.sender, payload.data() + *sent,
+                                     total_bytes - *sent))
+                            throw std::runtime_error(
+                                "SEND_ZC short-send tail fallback failed");
                     }
                 }
             }
@@ -657,6 +711,7 @@ bool RunTcpSendBenchmark(std::string_view mode, Service* service,
 }
 
 void RunLinuxSocketBenchmarks() {
+    RunRegularReceiveBenchmark();
     (void)RunTcpSendBenchmark("send", nullptr, false);
 
     Options options{};

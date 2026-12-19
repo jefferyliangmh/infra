@@ -106,10 +106,11 @@ features above without adding production API or runtime dependencies:
 - Linux regular-file ReadAt/WriteAt compares ordinary submissions, registered
   buffers, fixed files, the combined mode, and SQPOLL with fixed files. Payloads
   are 4 KiB and 64 KiB; requests are pipelined at a bounded queue depth.
-- Linux socket benchmarks compare normal TCP send with SEND_ZC and measure
-  multishot receive over a local socket pair. Payload verification is outside
-  the timed interval, while ownership, completion, buffer recycling and stream
-  shutdown remain inside the measured operation.
+- Linux socket benchmarks compare ordinary TCP `send` with one SEND_ZC request
+  over the same full payload, and ordinary `recv` with multishot receive over a
+  local socket pair. Payload verification is outside the timed interval, while
+  ownership, completion, buffer recycling and stream shutdown remain inside the
+  measured operation.
 - Windows runs the same regular-file workload for IOCP batch sizes 1, 8, 32,
   128 and 256, using the preallocated completion arrays in the backend.
 

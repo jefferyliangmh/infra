@@ -73,6 +73,7 @@ jobs:
           assert any(row["mode"] == "registered_buffers_fixed_files" for row in rows) or any("SKIP registered_buffers_fixed_files" in line for line in lines)
           assert any(row["mode"] == "sqpoll_fixed_files" for row in rows) or any("SKIP sqpoll_fixed_files" in line for line in lines)
           assert any(row["mode"] == "send" and row["workload"] == "socket_send" for row in rows)
+          assert any(row["mode"] == "recv" and row["workload"] == "socket_receive" for row in rows)
           assert any(row["mode"] == "multishot" and row["workload"] == "socket_receive" for row in rows) or any("SKIP multishot_receive" in line for line in lines) or any("SKIP multishot_receive and send_zc" in line for line in lines)
           assert any(row["mode"] == "send_zc" and row["workload"] == "socket_send" for row in rows) or any("SKIP send_zc" in line for line in lines) or any("SKIP multishot_receive and send_zc" in line for line in lines)
           assert all(float(row["median_ns_op"]) > 0 and float(row["p95_ns_op"]) > 0 for row in rows)

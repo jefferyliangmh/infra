@@ -14,8 +14,8 @@ of those features.
 - Regular-file ReadAt/WriteAt with 4 KiB and 64 KiB payloads:
   ordinary io_uring, registered buffers, sparse fixed files, both registration
   modes together, and SQPOLL with fixed files.
-- Stream-socket receive using multishot/provided-buffer ring.
-- TCP loopback send using normal send and SEND_ZC.
+- Stream-socket receive compares ordinary `recv` with multishot/provided-buffer-ring delivery using the same socketpair payload and concurrent sender.
+- TCP loopback send compares ordinary `send` with a single SEND_ZC request for the same complete payload; short SEND_ZC completions send only the remaining tail through the ordinary send path.
 
 ### Windows x64
 
@@ -29,8 +29,9 @@ of those features.
 The runner uses a bounded pipeline (queue depth 64 for file I/O). Dataset setup,
 temporary file creation, and write-payload generation are outside the timed
 interval. The timed interval includes request submission and terminal completion
-waits. Read payload comparison happens after timing. Socket benchmarks use a
-concurrent loopback receiver; send/receive payloads are compared byte-for-byte
+waits. Read payload comparison happens after timing. Socket benchmarks use a concurrent sender or receiver as appropriate; normal
+receive and multishot receive use the same socketpair workload, and normal send
+and SEND_ZC use identical payload sizes. Payloads are compared byte-for-byte
 after the timed interval.
 
 Output columns include workload/mode, payload size, operations, rounds,
@@ -54,8 +55,9 @@ Compare variants only within the same runner, compiler, kernel, filesystem,
 payload, queue depth and concurrency configuration. Registered buffers include
 the owning Buffer-to-pinned-slot copy for writes and the pinned-slot-to-owning
 Buffer copy for reads; the benchmark measures the public API's complete cost.
-SEND_ZC transfers use owning Buffer payloads and wait for the data/notification
-CQE lifecycle before the request completes. IOCP batch-size comparisons include
+SEND_ZC transfers use one owning Buffer for the full payload and wait for the
+data/notification CQE lifecycle before the request completes. Any short-send
+tail is completed by normal send after the zero-copy request becomes terminal. IOCP batch-size comparisons include
 submission and the terminal completion dispatch path.
 
 Do not infer that a faster result on one hosted runner guarantees a production
