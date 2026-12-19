@@ -308,9 +308,10 @@ public:
             auto future = operation->sync_completion.get_future();
             const Status submitted = SubmitSync(operation);
             if (!submitted) return std::unexpected(submitted.error());
-            auto cancel = MakeCancel(operation);
-            return NativeAsyncIoRequest<void>(
-                std::move(future), std::move(cancel));
+            // Sync is a non-cancellable durability operation. The original
+            // IOCP work packet dispatches FlushFileBuffers and owns the state
+            // until the completion worker reports the result.
+            return NativeAsyncIoRequest<void>(std::move(future));
         } catch (const std::bad_alloc&) {
             return Fail(Errc::out_of_memory, "IOCP sync request allocation failed");
         } catch (const std::exception& exception) {

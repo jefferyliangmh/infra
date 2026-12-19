@@ -15,7 +15,7 @@ Public header: infra/io/native_async_io_service.hpp; exported target: infra::nat
 - Cancel 是 best effort。io_uring cancel SQE 的 CQE 不是原始 I/O 的终态；只有原始 operation CQE 才归还 buffer。CancelIoEx 同样只发出取消请求，仍必须等待 GetQueuedCompletionStatus 返回原 operation 的 OVERLAPPED。
 - 提交队列有上限；满时返回 Errc::queue_full。Shutdown 拒绝新提交并 drain 全部已接受请求，再停止 completion dispatcher/workers。
 - WriteAt 返回该内核操作实际写入的字节数，短写由调用方按 offset + count 继续。Append 则在单个请求内部继续提交剩余段，直到整个 Buffer 写完或返回错误。同一 NativeAsyncFile 的 Append 只在分配文件尾偏移与提交 SQE/IOCP request 的期间串行化；实际写完成可以乱序，但目标范围互不重叠。不同 ReadAt/WriteAt/Sync 请求不保证顺序；写后 Sync 必须先等待相关写请求完成。
-- Flush 为直接内核 I/O 场景下的 no-op completion；Sync 通过 io_uring fsync CQE 或 IOCP completion worker 上的 FlushFileBuffers 提供耐久性请求。
+- Flush 为直接内核 I/O 场景下的 no-op completion；Sync 通过 io_uring fsync CQE 或 IOCP completion worker 上的 FlushFileBuffers 提供耐久性请求。Sync 一旦提交即不可取消；Cancel() 不会中断 durability 操作，必须等待原始完成结果。
 
 ## Build / dependencies
 

@@ -82,3 +82,8 @@ The dedicated Linux native-I/O workflow runs `infra_native_async_io_tests --requ
 ## Deferred work
 
 P9 does not add direct I/O, SQPOLL CPU affinity, multishot send, fixed-buffer selection heuristics, a general socket abstraction on Windows, or adaptive IOCP batch-size tuning. Those require workload profiling and separate API review.
+
+
+## Sync cancellation contract
+
+Sync is a non-cancellable durability operation on both platforms. Cancel() on a Sync request is a no-op; the Linux fsync CQE or Windows queued FlushFileBuffers work packet remains authoritative and is drained to completion.
