@@ -744,8 +744,13 @@ public:
             stopping_ = true;
             const Status cancelled = CancelAllMultishotLocked();
             if (!cancelled) return cancelled;
-            const Status awakened = WakeDispatcherLocked();
-            if (!awakened) return awakened;
+            // CreateNativeAsyncIoBackend destroys a partially initialized
+            // backend after Initialize() fails. In that case there is no
+            // dispatcher to wake and the ring may already have been torn down.
+            if (ring_initialized_ && dispatcher_.joinable()) {
+                const Status awakened = WakeDispatcherLocked();
+                if (!awakened) return awakened;
+            }
         }
         pending_changed_.notify_all();
 
