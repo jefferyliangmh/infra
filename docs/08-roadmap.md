@@ -6,10 +6,12 @@
 | P1a 已实现 | FileAccess、FileOperations、DirectoryAccess、FileLock | 接口隔离、POSIX/Windows 后端、故障传播、consumer |
 | P1b 已实现 | Logger sinks、Counter、Gauge、Histogram | 多 sink 组合、并发回调、错误隔离、relaxed 观测、consumer |
 | P1c 已实现 | FIFO Token Bucket RateLimiter | 可控时钟、stop-token 取消、改速唤醒、背压与公平性契约 |
-| P2a 已实现 | CRC32C（软件查表 + SSE4.2 runtime dispatch） | 独立逐位 oracle、流式 Extend、边界/并发、三平台 consumer |
-| P2b 当前 | XXH64、ByteCodec | 算法参考 oracle、固定字节序、边界/溢出和非法输入 |
-| P2c 后续 | Sharded Cache | handle pin 生命周期、eviction 模型、竞争测试和基准 |
-| P3 | MPSC、Snapshot/RCU、Async I/O | 模型测试、内存序审查、buffer 生命周期与关闭矩阵 |
-| P4 | 跨项目组合与迁移 | 独立 consumer、示例项目、安装和版本策略 |
+| P2a 已实现 | CRC32C、XXH64、ByteCodec | 参考 oracle、固定字节序、边界/溢出和非法输入 |
+| P2b 已实现 | Bloom Filter、Sharded LRU Cache、SkipList | 不可变并发查询、pin 生命周期、eviction、竞争测试和基准 |
+| P2c 已实现 | Compression Registry、PrefixBlock | codec 注册/失败隔离、解压输出限制、有界块解析 |
+| P3 已实现 | 跨模块集成、Benchmark、Fuzz、Soak、API Compatibility Gate | 组合验证、原始样本、内存/并发错误检测 |
+| P4 已实现 | 构建治理、Fault Injection、Static Analysis、Release Automation | presets、依赖策略、clang-tidy、tag release gate |
+| P5 已实现 | Trace Context/ScopedSpan、兼容性策略、组合工作负载基准 | 追踪契约、包版本检查、Bloom+SkipList workload |
+| P6 已实现 | 下游服务集成、durable file publication、operational lifecycle | 独立安装 consumer、并发编码、压缩/校验、原子发布、恢复读取、错误/取消与资源关闭 |
 
-RateLimiter 使用 FIFO 排队和 condition_variable 的 stop-aware timed wait，避免短周期 sleep polling。FIFO 会带来队首大请求阻塞小请求的取舍，契约与测试已明确。P2a CRC32C 已独立通过；P2b 先规范 XXH64 的跨端字节序与 seed 语义，再实现有边界的 ByteReader/ByteWriter；P2c 再评估缓存的句柄 pin/eviction 模型。MPSC/RCU/Async I/O 必须完成模型、确定性交错、错误路径和资源回收测试后才进入实现。跨项目以 database、network service、serial/Modbus 示例验证，infra 不依赖消费它的项目。
+后续阶段必须基于真实消费需求增加能力。MPSC、RCU、Async I/O、网络/串口/Modbus adapter 不因为路线图出现就自动加入核心库；它们需要独立的所有权模型、错误契约、平台可行性和下游场景验证。

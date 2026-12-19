@@ -41,8 +41,14 @@ foreach(_entry IN LISTS _infra_component_headers)
         CXX_STANDARD 23 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
 endforeach()
 
+add_executable(infra_consumer_service_integration ../../examples/service_integration.cpp)
+target_link_libraries(infra_consumer_service_integration PRIVATE infra::infra)
+target_compile_features(infra_consumer_service_integration PRIVATE cxx_std_23)
+set_target_properties(infra_consumer_service_integration PROPERTIES CXX_STANDARD 23 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
+
 enable_testing()
 add_test(NAME infra_consumer_smoke COMMAND infra_consumer)
+add_test(NAME infra_consumer_service_integration COMMAND infra_consumer_service_integration)
 foreach(_component IN LISTS _infra_exported_components)
     add_test(NAME infra_consumer_${_component}
         COMMAND infra_consumer_${_component})

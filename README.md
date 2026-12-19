@@ -10,15 +10,15 @@
 | `infra::memory` | Arena | P0 验证通过 |
 | `infra::concurrency` | 有界 ThreadPool | P0 验证通过 |
 | `infra::io` | 文件句柄、路径级文件操作、目录操作、进程锁 | P1a 验证通过 |
-| `infra::observability` | Logger sinks、Counter、Gauge、Histogram、W3C trace context、RAII spans | P1b/P5 验证中 |
+| `infra::observability` | Logger sinks、Counter、Gauge、Histogram、W3C trace context、RAII spans | P1b/P5 验证通过 |
 | `infra::execution` | FIFO Token Bucket RateLimiter | P1c 验证通过 |
 | `infra::codec` | CRC32C（软件表驱动 + SSE4.2 自动分派） | P2a 验证通过 |
-| `infra::hash` | XXH64 单条与批量哈希 | P2b 全矩阵验证通过 |
-| `infra::filter` | 内存态 Bloom Filter 构建与并发查询 | P2c 全矩阵验证通过 |
-| `infra::cache` | 泛型分片 LRU 缓存 | P2d 验证通过 |
-| `infra::containers` | PMR 支持的泛型有序 SkipList | P2e 验证通过 |
-| `infra::compression` | 可插拔压缩 Codec Registry 与输出大小策略 | P2f 验证通过 |
-| `infra::encoding` | 有界字节读写、LE 定宽整数、varint、长度前缀与重启式前缀压缩块 | P2i 验证通过 |
+| `infra::hash` | XXH64 单条与批量哈希 | P2a 验证通过 |
+| `infra::filter` | 内存态 Bloom Filter 构建与并发查询 | P2b 验证通过 |
+| `infra::cache` | 泛型分片 LRU 缓存 | P2b 验证通过 |
+| `infra::containers` | PMR 支持的泛型有序 SkipList | P2b 验证通过 |
+| `infra::compression` | 可插拔压缩 Codec Registry 与输出大小策略 | P2c 验证通过 |
+| `infra::encoding` | 有界字节读写、LE 定宽整数、varint、长度前缀与前缀压缩块 | P2c 验证通过 |
 
 ## 技术要求
 
@@ -35,7 +35,7 @@ cmake --build build --parallel
 ctest --test-dir build --output-on-failure
 ```
 
-可单独运行模块测试：`infra_core_tests`、`infra_memory_tests`、`infra_concurrency_tests`、`infra_io_tests`、`infra_observability_tests`、`infra_trace_context_tests`、`infra_tracing_tests`、`infra_execution_tests`、`infra_codec_tests`、`infra_hash_tests`、`infra_filter_tests`、`infra_cache_tests`、`infra_containers_tests`、`infra_compression_tests`、`infra_encoding_tests`。
+新增集成目标：`infra_service_integration`。完整模块测试目标仍可单独执行。
 
 ## 下游集成
 
@@ -44,10 +44,11 @@ find_package(infra 0.1 CONFIG REQUIRED)
 target_link_libraries(app PRIVATE infra::infra)
 ```
 
-## P5：生产可观测性、兼容性与真实工作负载
+`examples/service_integration.cpp` 是完整的下游服务组合示例，覆盖并发任务、速率控制、追踪/日志/指标、编码、压缩、校验、原子文件发布、恢复读取及索引重建。P6 installed consumer 会从安装包构建并运行同一示例。
 
-- Metrics/Logging 保留低开销原子计量、固定桶直方图、sink 线程安全和借用生命周期约束。
-- TraceContext 实现 W3C traceparent v00；Tracer/ScopedSpan 提供显式 span 上下文、RAII 生命周期、同步 sink fan-out、错误隔离和并发调用契约。
-- ID 生成由调用方提供，不引入全局 RNG 或第三方 telemetry SDK。
-- 安装 consumer 验证 CMake SameMajorVersion 兼容规则，确保 0.x 包拒绝 1.0 请求。
-- Bloom Filter + SkipList 组合读路径基准覆盖多数据规模和命中率，支持原始样本 CSV；不宣称跨机器绝对性能可比。
+## P5/P6：生产与跨项目集成
+
+- TraceContext 和 ScopedSpan 提供显式 span 上下文、RAII 生命周期和同步 sink fan-out。
+- CMake SameMajorVersion 包版本规则由安装 consumer 验证。
+- Bloom Filter + SkipList 组合基准覆盖多规模和命中率。
+- P6 service integration 演示应用侧协议封装、durable file publication 和组件生命周期；应用协议与服务策略不进入 infra 核心库。
