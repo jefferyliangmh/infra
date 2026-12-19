@@ -89,12 +89,44 @@ This batch must be validated on its final commit SHA with:
 CI evidence from earlier P1/P2 commits is historical only. A successful result
 must point to the exact final commit SHA.
 
+## P1 follow-up: core correctness and lifecycle/concurrency
+
+This tranche closes the highest-risk boundaries from the second-pass review:
+
+1. SkipList comparator failures are injected in predecessor search, equivalence,
+   erase, and find paths. Compare is documented as a strict-weak-order comparator
+   whose const call operator must be safe for concurrent readers. A dedicated
+   resource mutex serializes this list's PMR allocate/deallocate calls because
+   Erase/Clear release the list mutex before node destruction.
+2. ByteWriter reserves complete fixed-width, varint, byte, and length-prefixed
+   fields before logical mutation. Self-referential View() spans are staged
+   before vector reallocation, so append operations are alias-safe.
+3. Bloom double hashing substitutes a nonzero odd delta for the degenerate
+   zero-high-word case, preventing every probe from targeting the same bit.
+4. Cache tests inject Hash/KeyEqual failures before commit and stress same-key
+   replacement, lookup, erase, and Clear races.
+5. Compression Registry tests concurrently dispatch through a shared codec and
+   race duplicate/independent codec registration.
+
+### P1 validation boundary
+
+- Comparator exceptions preserve SkipList contents and ordering; MaxHeight=1
+  and concurrent PMR allocate/deallocate are covered.
+- ByteWriter self-append and length-prefixed self-append round-trip correctly.
+- Bloom probe increments are nonzero for degenerate high-word inputs.
+- Cache Hash/KeyEqual failures leave existing contents and charge unchanged;
+  same-key concurrency with Clear preserves capacity and charge invariants.
+- Registry registration remains single-winner for duplicate IDs while multiple
+  threads concurrently compress/decompress through a shared codec.
+- Full Linux GCC/Clang and Windows MSVC x64 CI, sanitizers, fuzz, soak, API gate,
+  consumers, benchmarks, and release packaging run against the final commit SHA.
+
 ## Remaining boundaries
 
 - A non-conforming compression codec may allocate above the requested limit
   before returning; the registry can only reject the returned oversized value.
-- Stateful Hash/KeyEqual injection is not supported by the current cache
-  constructor.
+- Stateful Hash/KeyEqual injection remains unsupported by the cache constructor;
+  the policy and map use default-constructed, stateless functors.
 - Bloom builder retains one 64-bit hash per key until Finish.
 - PrefixBlockReader validates the full block during construction and may
   allocate restart-key storage.

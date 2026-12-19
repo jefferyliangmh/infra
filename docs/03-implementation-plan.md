@@ -45,13 +45,14 @@ EpochDomain 是 mutex-backed retire/collect 的 epoch/QSBR 风格回收域；rea
 
 ## P2 核心组件集成重构（2026-12-19）
 
-P2a–P2i 的算法/组件提取已完成；本轮进入第二阶段的集成与异常安全复核，
-不是重新提取 LSM 源码。首批重构聚焦：
+P2a–P2i 的算法/组件提取已完成；本轮是第二阶段集成与异常安全复核，不是
+重新提取 LSM 源码。第一轮 Cache、PrefixBlockBuilder、Bloom AddBatch 和
+Compression Registry 输出后置检查已完成。第二轮 P1 重构继续覆盖：
 
-1. ShardedLRUCache 插入/替换失败不得在提交成功前驱逐已有条目；Clear 在
-   分配退休句柄列表失败时不得出现半清理状态。
-2. PrefixBlockBuilder::Add 的多缓冲区追加必须具备一致的异常安全边界。
-3. BloomFilterBuilder::AddBatch 的容量加法必须先检查溢出并预留完整批次。
-4. Compression Registry 继续验证自定义 codec 返回值上限，并明确不能代替
-   codec 内部限额分配。
-5. 对每项修正增加定向异常路径/行为测试，并由同一最终 SHA 的完整 CI 验收。
+1. SkipList 比较器异常原子性、Compare 并发契约和 PMR allocate/deallocate
+   并发访问。
+2. ByteWriter 完整字段 reserve/提交及对自身 View() 输入的别名安全。
+3. Bloom 双重哈希零增量退化处理。
+4. Cache Hash/KeyEqual 异常路径以及同 Key 的并发替换、删除和 Clear。
+5. Compression Registry 并发注册、重复 ID 竞争和共享 Codec 并发调用。
+6. 每项变更增加定向回归测试，并在同一最终 SHA 上执行完整 CI。

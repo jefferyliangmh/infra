@@ -2,6 +2,7 @@
 #include "infra/encoding/prefix_block.hpp"
 #include "test_support.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -208,6 +209,34 @@ void TestPrefixCompressedBlocks() {
     INFRA_CHECK(!invalid_reader.IsValid());
 }
 
+void TestWriterSelfAppendIsSafe() {
+    ByteWriter writer;
+    const std::array<std::byte, 4> initial{
+        std::byte{0x11}, std::byte{0x22}, std::byte{0x33}, std::byte{0x44}
+    };
+    writer.WriteBytes(initial);
+    const std::vector<std::byte> original(writer.Data().begin(), writer.Data().end());
+    writer.WriteBytes(writer.View().subspan(1, 2));
+    INFRA_CHECK(writer.Size() == original.size() + 2);
+    INFRA_CHECK(writer.Data()[4] == original[1]);
+    INFRA_CHECK(writer.Data()[5] == original[2]);
+
+    ByteWriter fields;
+    INFRA_CHECK(fields.WriteLengthPrefixedBytes(initial));
+    const auto encoded_first = fields.Data();
+    INFRA_CHECK(fields.WriteLengthPrefixedBytes(fields.View()));
+    ByteReader reader(fields.View());
+    std::span<const std::byte> first;
+    std::span<const std::byte> second;
+    INFRA_CHECK(reader.ReadLengthPrefixedBytes(4, &first));
+    INFRA_CHECK(first.size() == initial.size());
+    INFRA_CHECK(reader.ReadLengthPrefixedBytes(32, &second));
+    INFRA_CHECK(second.size() == encoded_first.size());
+    INFRA_CHECK(std::equal(second.begin(), second.end(),
+                           encoded_first.begin(), encoded_first.end()));
+    INFRA_CHECK(reader.Empty());
+}
+
 void TestByteSlicesAndRelease() {
     ByteWriter writer;
     const std::array<std::byte, 3> input{std::byte{1},std::byte{2},std::byte{3}};
@@ -236,6 +265,7 @@ int main() {
         TestFailureDoesNotAdvanceOrModifyOutput();
         TestLengthPrefixedFields();
         TestPrefixCompressedBlocks();
+        TestWriterSelfAppendIsSafe();
         TestByteSlicesAndRelease();
         std::cout << "infra_encoding_tests: PASS\n";
         return 0;

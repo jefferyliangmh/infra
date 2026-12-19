@@ -28,9 +28,7 @@
 
 ## P2 核心组件重构（当前工作）
 
-P2a–P2i 的提取交付已存在；继续进行稳定化重构，优先保证：
-- Cache 插入/清理的事务边界与 Value 析构锁外执行。
-- PrefixBlockBuilder 多容器追加的异常安全。
-- Bloom 批量哈希添加的尺寸溢出与完整预留。
-- Compression Registry 对违规 codec 输出的返回值检测。
-- 以 GCC/Clang/MSVC C++23、ASan/UBSan、TSan、Fuzz 和安装 consumer 验证最终提交。
+P2a–P2i 的提取交付已存在。第一轮稳定化已完成 Cache 插入/清理事务性、
+PrefixBlockBuilder 多容器追加、Bloom 批量容量检查和 Compression Registry
+超限返回值检查。第二轮 P1 优先完成 SkipList/PMR、ByteWriter、Bloom 双重
+哈希边界、Cache 同键并发及 Registry 并发注册/调用，再进行整批验证。

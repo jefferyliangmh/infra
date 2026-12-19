@@ -15,7 +15,8 @@ namespace infra::cache {
 
 // Thread-safe, byte-charged LRU cache. Each shard has a hard capacity partition;
 // unused capacity is not borrowed by other shards. Hash and KeyEqual must be
-// stable, default-constructible function objects.
+// stable, default-constructible function objects safe for concurrent calls.
+// They must preserve the hash/equality contract and must not re-enter this cache.
 template <class Key, class Value, class Hash = std::hash<Key>,
           class KeyEqual = std::equal_to<Key>>
 class ShardedLRUCache final {

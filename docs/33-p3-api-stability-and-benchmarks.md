@@ -30,22 +30,22 @@ ASan/UBSan and TSan options are applied at directory scope so both library imple
 - infra::ByteView, ByteReader, and PrefixBlockReader are borrowed views. Their backing storage must remain alive and stable for the duration of use; PrefixBlockReader::Find returns a borrowed value span.
 - ByteWriter and PrefixBlockBuilder own their accumulated byte storage. A view returned by ByteWriter::View() is invalidated by mutating or releasing the writer.
 - ShardedLRUCache owns cache entries but returns shared_ptr<const Value> handles; a handle remains valid after erase, replacement, or eviction.
-- SkipList owns nodes through its supplied PMR resource. The resource must outlive the list. Snapshot() returns copies and does not expose internal node pointers or iterators.
+- SkipList owns nodes through its supplied PMR resource. The resource must outlive the list. The list serializes its own allocate/deallocate calls so an unsynchronized resource is usable through that list; resource callbacks must not re-enter the same list, and external concurrent users of the same resource must synchronize independently. Snapshot() returns copies and does not expose internal node pointers or iterators.
 - compression::Registry retains registered codecs through shared_ptr<const Codec>. The codec object must honor its own thread-safety contract when the same instance is called concurrently.
 
 ### Concurrency
 
 - CRC32C and XXH64 are stateless and safe for concurrent calls.
 - A finished Bloom filter is immutable and safe for concurrent readers; its builder is single-writer.
-- SkipList serializes mutations and permits concurrent readers using shared_mutex; it is not lock-free or wait-free. Destruction requires exclusive ownership and must not race with any operation.
-- Cache synchronization is per shard. Capacity is divided among shards and unused capacity is not borrowed by other shards.
+- SkipList serializes mutations and permits concurrent readers using shared_mutex; it is not lock-free or wait-free. Compare must be a strict-weak-order comparator whose const call operator is safe for concurrent readers; it runs under the list lock and must not re-enter the same list. Compare exceptions propagate before structural mutation. Key/Value operations and PMR resource callbacks invoked while a list lock is held must not re-enter the same list. Destruction requires exclusive ownership and must not race with any operation.
+- Cache synchronization is per shard. Capacity is divided among shards and unused capacity is not borrowed by other shards. Hash/KeyEqual must be stable, default-constructible, safe for concurrent calls, and must not re-enter the cache; exceptions before the insert commit leave existing entries unchanged.
 - Registry lookup/registration uses a shared mutex. Codec implementations are called after the registry lock is released; custom codecs must independently be safe for concurrent calls if shared by concurrent operations.
 - Byte readers/writers and prefix-block builders/readers do not provide internal synchronization.
 
 ### Exceptions and error reporting
 
 - std::expected reports domain errors from the compression registry; allocation failures and exceptions thrown by custom codec implementations may still propagate.
-- Boolean-returning byte and prefix-block operations report malformed input, bounds, or ordering failures. They are not noexcept where vector growth or output copying can allocate.
+- Boolean-returning byte and prefix-block operations report malformed input, bounds, or ordering failures. They are not noexcept where vector growth or output copying can allocate. ByteWriter reserves each complete field before mutation and supports appending spans borrowed from its own View(); allocation failure leaves logical contents unchanged.
 - Container operations may propagate exceptions from user-provided key/value/comparator/hash operations and memory allocation.
 - Lock acquisition may throw std::system_error. The P3 review removed incorrect noexcept declarations from SkipList::Clear, Size, and Empty, which acquire a shared_mutex, and from RateLimiter::Rate, which acquires its mutex. The SkipList destructor performs cleanup without acquiring a lock; concurrent destruction remains outside the object contract.
 

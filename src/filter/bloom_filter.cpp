@@ -1,6 +1,7 @@
 #include "infra/filter/bloom_filter.hpp"
 
 #include "infra/hash/xxh64.hpp"
+#include "bloom_filter_internal.hpp"
 
 #include <algorithm>
 #include <bit>
@@ -31,11 +32,6 @@ namespace {
     return ((bits + 63) / 64) * 64;
 }
 
-[[nodiscard]] std::uint64_t ProbeDelta(std::uint64_t hash) noexcept {
-    const auto high = static_cast<std::uint32_t>(hash >> 32);
-    return static_cast<std::uint32_t>((high >> 17) | (high << 15));
-}
-
 } // namespace
 
 BloomFilter::BloomFilter(std::vector<std::uint64_t> words,
@@ -52,7 +48,7 @@ bool BloomFilter::MightContain(ByteView key) const noexcept {
 
     const std::uint64_t hash = infra::hash::XXH64::Compute(key, seed_);
     const std::uint64_t first = static_cast<std::uint32_t>(hash);
-    const std::uint64_t delta = ProbeDelta(hash);
+    const std::uint64_t delta = detail::BloomProbeDelta(hash);
     std::uint64_t position = first;
 
     for (std::size_t i = 0; i < probe_count_; ++i) {
@@ -97,7 +93,7 @@ BloomFilter BloomFilterBuilder::Finish() && {
 
     for (const std::uint64_t hash : hashes_) {
         std::uint64_t position = static_cast<std::uint32_t>(hash);
-        const std::uint64_t delta = ProbeDelta(hash);
+        const std::uint64_t delta = detail::BloomProbeDelta(hash);
         for (std::size_t i = 0; i < probe_count_; ++i) {
             const std::size_t bit = static_cast<std::size_t>(position % bit_count);
             words[bit / 64] |= std::uint64_t{1} << (bit % 64);

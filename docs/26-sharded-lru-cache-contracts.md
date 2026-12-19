@@ -26,8 +26,9 @@
 - `ShardCount()`：分片数。
 
 ## 约束
-- Hash 必须可默认构造且对 key 稳定；Hash/KeyEqual 应为无状态、可并发调用的函数对象。
-- Key 的复制、析构以及 Hash/KeyEqual 调用发生在 shard 锁内；这些操作不得重入同一个缓存。Value 析构则延迟到锁外执行。
+- Hash 必须可默认构造且对 key 稳定；Hash/KeyEqual 应为无状态、可并发调用的函数对象，并保持相等键同哈希的约束。
+- 分片选择时 Hash 在获取 shard 锁之前调用；哈希表查找/插入中的 Hash/KeyEqual、部分 Key 复制及 Key 析构可能在 shard 锁内执行。上述用户函数和 Key 操作不得重入同一个缓存。
+- Hash/KeyEqual 异常会传播；在插入提交前抛出的异常不得改变已有条目、charge 或 LRU 顺序。Value 析构延迟到锁外执行.
 - Key 必须可复制；Value 不要求可复制。
 - 缓存对象不可复制或移动；析构时不得与其他线程并发访问。
 

@@ -36,6 +36,9 @@ project version and tagged as `vX.Y.Z`.
 
 ### Fixed
 
+- Serialize SkipList PMR allocation/deallocation across concurrent insert/erase/clear operations; add comparator exception-injection coverage for search and equivalence paths.
+- Make ByteWriter field appends transactional and support self-referential byte spans; prevent a zero Bloom double-hash delta from repeating the same probe.
+- Verify cache Hash/KeyEqual exception atomicity and concurrent same-key replacement/erase/Clear; exercise concurrent compression registration and shared-codec dispatch.
 - Preserve existing cache entries when a staged insertion fails; make Clear reserve retirement storage before mutating shards.
 - Prevent PrefixBlockBuilder from partially appending an entry when a buffer reservation fails; guard Bloom AddBatch capacity arithmetic.
 

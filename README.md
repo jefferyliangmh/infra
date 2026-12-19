@@ -15,11 +15,11 @@
 | `infra::execution` | FIFO Token Bucket RateLimiter | P1c 验证通过 |
 | `infra::codec` | CRC32C（软件表驱动 + SSE4.2 自动分派） | P2a 验证通过 |
 | `infra::hash` | XXH64 单条与批量哈希 | P2b 全矩阵验证通过 |
-| `infra::filter` | 内存态 Bloom Filter 构建与并发查询 | P2c 已交付；批量输入边界加固中 |
-| `infra::cache` | 泛型分片 LRU 缓存 | P2d 已交付；插入/清理异常安全重构中 |
-| `infra::containers` | PMR 支持的泛型有序 SkipList | P2e 验证通过 |
-| `infra::compression` | 可插拔压缩 Codec Registry 与输出大小策略 | P2f 验证通过 |
-| `infra::encoding` | 有界字节读写、LE 定宽整数、varint、长度前缀与重启式前缀压缩块 | P2i 已交付；PrefixBlock Builder 异常安全加固中 |
+| `infra::filter` | 内存态 Bloom Filter 构建与并发查询 | P2c 已交付；批量容量和零探测增量边界已加固 |
+| `infra::cache` | 泛型分片 LRU 缓存 | P2d 已交付；插入/清理事务性、哈希异常和同键并发已验证 |
+| `infra::containers` | PMR 支持的泛型有序 SkipList | P2e 已交付；比较器异常和 PMR 并发分配/释放已加固 |
+| `infra::compression` | 可插拔压缩 Codec Registry 与输出大小策略 | P2f 已交付；并发注册与共享 Codec 调用已验证 |
+| `infra::encoding` | 有界字节读写、LE 定宽整数、varint、长度前缀与重启式前缀压缩块 | P2i 已交付；ByteWriter 完整字段提交和自引用追加已加固 |
 
 ## 技术要求
 

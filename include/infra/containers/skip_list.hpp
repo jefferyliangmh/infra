@@ -14,9 +14,17 @@
 
 namespace infra::containers {
 
-// A generic ordered skip list. All public operations are thread-safe: readers
-// share a lock and mutations are serialized. The memory_resource must outlive
-// the list. This deliberately makes no lock-free or wait-free guarantee.
+// A generic ordered skip list. Readers share a lock and mutations are serialized.
+// Compare must provide a strict weak ordering; its const call operator must be
+// safe for concurrent calls because Find/Snapshot may run under shared locks.
+// Compare runs while a list lock is held and must not re-enter this list;
+// exceptions propagate before structural mutation is committed. Key/Value
+// operations invoked while a list lock is held must also not re-enter the list.
+// The memory_resource must outlive the list; this list serializes its own
+// allocate/deallocate calls to support unsynchronized resources. Resource
+// callbacks must not re-enter this list, and other users of the same resource
+// must provide their own synchronization. This deliberately makes no lock-free
+// or wait-free guarantee.
 template <class Key, class Value, class Compare = std::less<Key>,
           std::size_t MaxHeight = 16>
 class SkipList final {
@@ -59,12 +67,12 @@ public:
         if (candidate && Equivalent(candidate->key, key)) return false;
 
         const auto height = RandomHeight();
-        Node* node = allocator_.allocate(1);
+        Node* node = AllocateNode();
         try {
             std::allocator_traits<Allocator>::construct(
                 allocator_, node, height, std::move(key), std::move(value));
         } catch (...) {
-            allocator_.deallocate(node, 1);
+            DeallocateNode(node);
             throw;
         }
 
@@ -153,6 +161,16 @@ private:
         return resource;
     }
 
+    Node* AllocateNode() {
+        std::lock_guard resource_lock(resource_mutex_);
+        return allocator_.allocate(1);
+    }
+
+    void DeallocateNode(Node* node) noexcept {
+        std::lock_guard resource_lock(resource_mutex_);
+        allocator_.deallocate(node, 1);
+    }
+
     [[nodiscard]] bool Equivalent(const Key& lhs, const Key& rhs) const {
         return !compare_(lhs, rhs) && !compare_(rhs, lhs);
     }
@@ -195,10 +213,13 @@ private:
 
     void DestroyNode(Node* node) noexcept {
         std::allocator_traits<Allocator>::destroy(allocator_, node);
-        allocator_.deallocate(node, 1);
+        DeallocateNode(node);
     }
 
     mutable std::shared_mutex mutex_;
+    // Erase/Clear destroy nodes after releasing mutex_; allocation may proceed
+    // concurrently, so serialize the underlying resource independently.
+    mutable std::mutex resource_mutex_;
     Allocator allocator_;
     Compare compare_;
     std::array<Node*, MaxHeight> head_{};
