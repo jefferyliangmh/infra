@@ -33,3 +33,16 @@ P2a–P2i 的提取交付已存在。第一轮稳定化和第二轮 P1 核心正
 P2-5 XXH64/CRC32C 独立参考结果和跨平台一致性、P2-6 SkipList/Cache/Bloom
 模型对照 Fuzz；全部六个 Fuzz 目标已纳入 CI。最终验收以本批最终 SHA 的
 平台构建、sanitizer、API、Fuzz、Soak、Benchmark 和 Release 工作流为准。
+
+## P2-7 performance and P2-8 acceptance
+
+P2-7 introduces the dedicated `infra_core_contention_benchmarks` executable:
+Cache hot-key/hot-shard/uniform lookup, replacement and insertion; SkipList
+parallel read, unique insertion and 3-reader/1-writer; Bloom Add versus AddBatch
+full-build throughput. It records median/P95/throughput/checksum and optional raw
+samples, verifies postconditions, and is included in the CI benchmark workflow.
+
+P2-8 is the final documentation/scope audit and full-CI acceptance on one final
+SHA. The supported matrix remains Linux x86_64 (GCC/Clang) and Windows x64
+(MSVC), C++23 is required, `lsm-tree` is read-only, and PR #24 stays Draft and
+unmerged.

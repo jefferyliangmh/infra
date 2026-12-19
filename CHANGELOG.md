@@ -37,6 +37,7 @@ project version and tagged as `vX.Y.Z`.
 ### Added
 
 - Add model-based libFuzzer targets for SkipList, ShardedLRUCache, and Bloom Filter; extend the Fuzz workflow to cover all six targets.
+- Add repeatable Cache contention/write, SkipList concurrent read/write, and Bloom Add/AddBatch build-throughput benchmarks with percentile statistics and raw sample export.
 - Add official XXH64 reference vectors over block-boundary, unaligned, seeded, and large inputs; add structured PrefixBlock corruption tests and validation-cost benchmark.
 
 ### Fixed

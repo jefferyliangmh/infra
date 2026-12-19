@@ -304,6 +304,13 @@ if(INFRA_BUILD_BENCHMARKS)
     target_compile_features(infra_concurrency_benchmarks PRIVATE cxx_std_23)
     set_target_properties(infra_concurrency_benchmarks PROPERTIES
         CXX_STANDARD 23 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
+
+    add_executable(infra_core_contention_benchmarks
+        benchmarks/infra_core_contention_benchmarks.cpp)
+    target_link_libraries(infra_core_contention_benchmarks PRIVATE infra::infra)
+    target_compile_features(infra_core_contention_benchmarks PRIVATE cxx_std_23)
+    set_target_properties(infra_core_contention_benchmarks PROPERTIES
+        CXX_STANDARD 23 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
 endif()
 
 option(INFRA_BUILD_FUZZERS "Build Clang libFuzzer targets" OFF)

@@ -23,7 +23,7 @@ jobs:
       - name: Configure release benchmark build
         run: cmake -S . -B build-bench -DCMAKE_CXX_COMPILER=g++ -DCMAKE_BUILD_TYPE=Release -DINFRA_BUILD_TESTS=OFF -DINFRA_BUILD_EXAMPLES=OFF -DINFRA_BUILD_BENCHMARKS=ON
       - name: Build benchmark executables
-        run: cmake --build build-bench --target infra_benchmarks infra_workload_benchmarks infra_business_workload_benchmarks infra_concurrency_benchmarks --parallel 2
+        run: cmake --build build-bench --target infra_benchmarks infra_workload_benchmarks infra_business_workload_benchmarks infra_concurrency_benchmarks infra_core_contention_benchmarks --parallel 2
       - name: Run microbenchmarks
         run: ./build-bench/infra_benchmarks
       - name: Smoke test configurable microbenchmark statistics
@@ -53,6 +53,47 @@ jobs:
         run: ./build-bench/infra_business_workload_benchmarks
       - name: Run concurrency benchmarks
         run: ./build-bench/infra_concurrency_benchmarks
+      - name: Run core-component contention benchmarks
+        run: ./build-bench/infra_core_contention_benchmarks
+      - name: Smoke test core-component contention matrix and raw samples
+        run: |
+          ./build-bench/infra_core_contention_benchmarks --rounds 2 --operations 20 --raw-samples build-bench/core-contention-samples.csv > build-bench/core-contention-run.csv
+          python3 - <<'PY'
+          import csv
+
+          with open("build-bench/core-contention-run.csv", newline="") as stream:
+              lines = stream.readlines()
+          rows = list(csv.DictReader(lines[2:]))
+          assert len(rows) == 25, len(rows)
+          expected = {
+              "cache_lookup_hot_key", "cache_lookup_hot_shard",
+              "cache_lookup_uniform", "cache_replace_hot_key",
+              "cache_insert_unique", "skiplist_read_parallel",
+              "skiplist_insert_parallel", "skiplist_mixed_3r1w",
+              "bloom_builder_add", "bloom_builder_add_batch",
+          }
+          assert {row["workload"] for row in rows} == expected
+          assert all(float(row["median_ns_op"]) > 0 for row in rows)
+          assert all(float(row["p95_ns_op"]) > 0 for row in rows)
+          assert all(float(row["median_ops_second"]) > 0 for row in rows)
+          thread_matrix = {
+              name: {row["threads"] for row in rows if row["workload"] == name}
+              for name in (
+                  "cache_lookup_hot_key", "cache_lookup_hot_shard",
+                  "cache_lookup_uniform", "cache_replace_hot_key",
+                  "skiplist_read_parallel",
+              )
+          }
+          assert all(values == {"1", "2", "4", "8"} for values in thread_matrix.values())
+          assert all(row["threads"] == "4" for row in rows if row["workload"] in {
+              "cache_insert_unique", "skiplist_insert_parallel", "skiplist_mixed_3r1w"
+          })
+          assert all(row["threads"] == "1" for row in rows if row["workload"].startswith("bloom_"))
+          with open("build-bench/core-contention-samples.csv", newline="") as stream:
+              raw = list(csv.DictReader(stream))
+          assert len(raw) == 50, len(raw)
+          assert all(float(row["ns_op"]) > 0 for row in raw)
+          PY
       - name: Smoke test MPSC and snapshot benchmarks
         run: |
           ./build-bench/infra_concurrency_benchmarks --operations 10000 > build-bench/concurrency-run.csv

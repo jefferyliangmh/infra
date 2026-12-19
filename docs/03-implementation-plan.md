@@ -60,3 +60,18 @@ Compression Registry 输出后置检查已完成。第二轮 P1 重构继续覆�
 P1 工作已完成。后续 P2-4/P2-5/P2-6 继续覆盖 PrefixBlock 输入验证及验证成本、
 XXH64/CRC32C 跨平台参考结果，以及 SkipList/Cache/Bloom 模型对照 Fuzz；
 三个 Fuzz 新目标必须纳入 CI 矩阵，不允许只在本地手动运行。
+
+## P2-7 / P2-8 — performance evidence and phase exit
+
+P2-7 adds repeatable Cache contention/write, SkipList concurrent read/write, and
+Bloom builder throughput benchmarks. The CI benchmark workflow builds and runs
+the new target and validates all workload rows plus raw sample output. Timing
+includes barrier overhead for parallel cases; setup is outside the measured
+interval, and no absolute cross-machine performance gate is used.
+
+P2-8 is the final exit review: audit public contracts and supported-platform
+claims, ensure README/changelog/roadmap/build targets agree, then execute the
+full required CI matrix against the final SHA. P2 is accepted only when all
+required jobs pass on Linux x86_64 GCC/Clang and Windows x64 MSVC, the repository
+remains C++23-only, the source `lsm-tree` remains untouched, and PR #24 remains
+open/draft/unmerged.

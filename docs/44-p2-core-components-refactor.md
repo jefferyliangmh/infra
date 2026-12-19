@@ -168,6 +168,51 @@ Three additional bounded libFuzzer targets are included:
 CI's fuzz matrix now builds and smoke-tests all six targets. Each target remains
 bounded by the existing per-target time and input-size limits.
 
+## P2-7: repeatable contention and write-path benchmarks
+
+A dedicated `infra_core_contention_benchmarks` executable measures component
+contention and write throughput independently from the existing lookup-focused
+microbenchmarks:
+
+- ShardedLRUCache: one hot key, 256 keys mapped to one shard, uniformly
+  distributed shard lookups, concurrent same-key replacement, and concurrent
+  unique-key insertion without eviction. Lookup/replacement thread counts are
+  1/2/4/8; unique insertion uses four writers.
+- SkipList: concurrent read hits at 1/2/4/8 threads, concurrent unique-key
+  insertion with four writers, and a 3-reader/1-writer mixed workload.
+- Bloom Filter: complete builder execution and Finish() are measured for
+  single-key Add and AddBatch using the same deterministic input set.
+
+Dataset construction, initial population, and unique-key generation are outside
+the timed region. Parallel timings include start/completion barrier overhead,
+which is explicitly reported in benchmark metadata. Every workload reports
+median, nearest-rank P95, throughput, checksum, and optional per-round raw CSV.
+The runner verifies cache size/charge, SkipList node counts, and Bloom no-false-
+negative postconditions outside the timed interval. The CI smoke test validates
+the complete 25-row matrix and 50 raw samples; it intentionally sets no absolute
+or cross-machine performance threshold.
+
+## P2-8: exit review and acceptance
+
+After P2-7 is validated on its final commit SHA, perform a documentation and
+scope audit across the component contracts, public headers, CMake targets,
+benchmark workflow, README, changelog, and implementation roadmap. Re-run the
+complete required CI matrix on that exact SHA; confirm that Linux x86_64
+(GCC/Clang) and Windows x64 (MSVC) are the only supported targets, C++23 is
+required, and `lsm-tree` remains unchanged. P2 closes only when all required
+jobs pass and the branch/PR state is verified without merging the draft PR.
+
+`+` benchmark targets and workload smoke tests are additive; no production
+component API or runtime behavior is changed by P2-7.
+
+`+` performance results are diagnostic evidence, not portable absolute gates.
+
+`+` raw per-round samples remain opt-in for normal runs and are collected by CI
+smoke validation.
+
+`-` no hardware-specific tuning, lock-free claim, or scheduler assumption is
+introduced by the benchmark harness.
+
 ## Remaining boundaries
 
 - A non-conforming compression codec may allocate above the requested limit

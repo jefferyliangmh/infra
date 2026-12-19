@@ -120,3 +120,13 @@ XXH64 sanity vectors and expanded CRC32C oracle checks across input alignments.
 P2-6 adds model-based SkipList, ShardedLRUCache, and Bloom Filter fuzz targets;
 all six fuzzers run in the bounded CI matrix. See
 [ P2 core-component refactor ](docs/44-p2-core-components-refactor.md).
+
+## Core-component contention benchmarks
+
+Configure with `-DINFRA_BUILD_BENCHMARKS=ON`, then build and run
+`infra_core_contention_benchmarks` to measure Cache hot-key/hot-shard lookup,
+replacement and unique insertion; SkipList concurrent lookup, insertion and
+mixed read/write; and Bloom Filter Add versus AddBatch full-build throughput.
+Use `--rounds N --operations N --raw-samples FILE` for repeatable runs and raw
+per-round CSV. Parallel timings include barrier overhead; CI validates workload
+coverage and invariants without imposing machine-specific performance limits.
