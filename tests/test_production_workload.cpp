@@ -70,7 +70,7 @@ void TestProductionComposition(){
     TempDir dir;io::NativeFileSystem fs;
     encoding::PrefixBlockBuilder builder(12);filter::BloomFilterBuilder bloom_builder(10,0x651u);
     containers::SkipList<std::string,std::uint64_t> index;
-    for(std::size_t i=0;i<count;++i){auto k=Key(i),v=Encode(i);INFRA_CHECK(builder.Add(Bytes(k),v));bloom_builder.Add(Bytes(k));INFRA_CHECK(index.Insert(k,i));}
+    for(std::size_t i=0;i<count;++i){auto k=Key(i);auto v=Encode(i);INFRA_CHECK(builder.Add(Bytes(k),v));bloom_builder.Add(Bytes(k));INFRA_CHECK(index.Insert(k,i));}
     auto block=builder.Finish();auto bloom=std::move(bloom_builder).Finish();
     compression::Registry registry;INFRA_CHECK(registry.Register(std::make_shared<Rle>()));
     auto compressed=registry.Compress("p6-rle",block);INFRA_CHECK(compressed&&compressed->compressed());

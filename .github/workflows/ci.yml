@@ -31,11 +31,11 @@ jobs:
             compiler: g++
             arch: ""
           - name: macOS ARM64 Clang
-            os: macos-15
+            os: macos-26
             compiler: clang++
             arch: ""
           - name: macOS Intel Clang
-            os: macos-15-intel
+            os: macos-26-intel
             compiler: clang++
             arch: ""
           - name: Windows MSVC x64

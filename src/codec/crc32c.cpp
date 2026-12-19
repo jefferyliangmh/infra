@@ -110,7 +110,7 @@ CRC32C::Value CRC32C::ComputeSoftwareImpl(
     return ExtendSoftware(previous_crc, input);
 }
 
-#if defined(__GNUC__) || defined(__clang__)
+#if INFRA_CRC32C_HAS_SSE42 && (defined(__GNUC__) || defined(__clang__))
 __attribute__((target("sse4.2")))
 #endif
 CRC32C::Value CRC32C::ComputeHardware(
