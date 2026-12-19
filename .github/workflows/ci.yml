@@ -33,10 +33,10 @@ jobs:
           if [ "$EVENT_NAME" != "pull_request" ]; then
             exit 0
           fi
-          run_ids="$(gh run list --branch "$PR_BRANCH" --workflow "$WORKFLOW_NAME" --limit 100 --json databaseId,status --jq '.[] | select(.status != "completed") | .databaseId')"
+          run_ids="$(gh run list --repo "$GITHUB_REPOSITORY" --branch "$PR_BRANCH" --workflow "$WORKFLOW_NAME" --limit 100 --json databaseId,status --jq '.[] | select(.status != "completed") | .databaseId')"
           for run_id in $run_ids; do
             if [ "$run_id" != "$CURRENT_RUN_ID" ]; then
-              gh run cancel "$run_id" || true
+              gh run cancel "$run_id" --repo "$GITHUB_REPOSITORY" || true
             fi
           done
   build:
