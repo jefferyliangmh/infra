@@ -13,10 +13,32 @@ concurrency:
   cancel-in-progress: true
 
 permissions:
+  actions: write
   contents: read
 
 jobs:
+  cancel-superseded:
+    name: Cancel superseded PR runs
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Cancel older runs for this PR branch
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_BRANCH: ${{ github.head_ref }}
+          WORKFLOW_NAME: ${{ github.workflow }}
+          CURRENT_RUN_ID: ${{ github.run_id }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          if [ "$EVENT_NAME" != "pull_request" ]; then
+            exit 0
+          fi
+          run_ids="$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs?per_page=100" --jq '.workflow_runs[] | select(.event == "pull_request" and .head_branch == env.PR_BRANCH and .name == env.WORKFLOW_NAME and .id != (env.CURRENT_RUN_ID | tonumber) and .status != "completed") | .id')"
+          for run_id in $run_ids; do
+            gh api --method POST "repos/$GITHUB_REPOSITORY/actions/runs/$run_id/cancel" || true
+          done
   build:
+    needs: cancel-superseded
     name: 'Build (${{ matrix.name }})'
     strategy:
       fail-fast: false
@@ -98,6 +120,7 @@ jobs:
         run: ${{ env.INFRA_CXX_COMPILER || matrix.compiler }} --version
 
   sanitizers:
+    needs: cancel-superseded
     name: 'Sanitizers (${{ matrix.sanitizer }})'
     strategy:
       fail-fast: false
@@ -120,6 +143,7 @@ jobs:
         run: ctest --test-dir build-sanitizer --output-on-failure
 
   static-analysis:
+    needs: cancel-superseded
     name: 'Static analysis (Clang-Tidy)'
     runs-on: ubuntu-latest
     timeout-minutes: 20
