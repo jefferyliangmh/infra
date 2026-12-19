@@ -1473,7 +1473,8 @@ private:
                                         // buffer ID is recycled only by Stream::Next.
                                         return;
                                     }
-                                } else {\n                                    // 必须先发布 inactive/rearm_pending 状态，再把最后一条消息入队唤醒消费者。
+                                } else {
+                                    // 必须先发布 inactive/rearm_pending 状态，再把最后一条消息入队唤醒消费者。
                                     // 否则消费者可能立即取出并归还 buffer，但生产者仍认为 stream active，
                                     // 这次归还就不会触发 re-arm，导致流永久停在无活动 SQE 的状态。
                                     operation->stream->MarkInactive(true);
