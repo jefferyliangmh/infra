@@ -51,3 +51,12 @@ target_link_libraries(app PRIVATE infra::infra)
 - ID 生成由调用方提供，不引入全局 RNG 或第三方 telemetry SDK。
 - 安装 consumer 验证 CMake SameMajorVersion 兼容规则，确保 0.x 包拒绝 1.0 请求。
 - Bloom Filter + SkipList 组合读路径基准覆盖多数据规模和命中率，支持原始样本 CSV；不宣称跨机器绝对性能可比。
+
+
+## P6：生产集成、跨平台与业务负载
+
+- 新增端到端客户记录验证：PrefixBlock/ByteCodec、压缩、CRC32C/XXH64、NativeFileSystem 持久化与原子替换、Bloom Filter、SkipList、ShardedLRUCache、Metrics 和 Tracing 组合。
+- 验证多线程随机读和多生产者并发追加、Sync、重新打开及记录回放。
+- 主构建和安装 Consumer/API Gate 覆盖 Linux x64/ARM64、macOS ARM64/Intel、Windows x64/ARM64。
+- 新增客户账户混合读/缺失查询/更新基准，覆盖 1,024、16,384、65,536 条记录，三种读写比例和 1/4 线程；支持原始样本 CSV。
+- 基准只用于工作负载诊断，不设跨机器绝对性能门槛。

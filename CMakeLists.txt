@@ -205,6 +205,7 @@ if(INFRA_BUILD_TESTS)
     infra_add_component_test(infra_compression_tests infra::compression tests/test_compression_registry.cpp)
     infra_add_component_test(infra_encoding_tests infra::encoding tests/test_byte_codec.cpp)
     infra_add_component_test(infra_integration_tests infra::infra tests/test_integration.cpp)
+    infra_add_component_test(infra_production_workload_tests infra::infra tests/test_production_workload.cpp)
 
     add_subdirectory(tests/api)
 endif()
@@ -245,6 +246,12 @@ if(INFRA_BUILD_BENCHMARKS)
     target_link_libraries(infra_workload_benchmarks PRIVATE infra::infra)
     target_compile_features(infra_workload_benchmarks PRIVATE cxx_std_23)
     set_target_properties(infra_workload_benchmarks PROPERTIES
+        CXX_STANDARD 23 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
+
+    add_executable(infra_business_workload_benchmarks benchmarks/infra_business_workload_benchmarks.cpp)
+    target_link_libraries(infra_business_workload_benchmarks PRIVATE infra::infra)
+    target_compile_features(infra_business_workload_benchmarks PRIVATE cxx_std_23)
+    set_target_properties(infra_business_workload_benchmarks PROPERTIES
         CXX_STANDARD 23 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
 endif()
 

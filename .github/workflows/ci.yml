@@ -18,15 +18,34 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - name: Linux GCC
+          - name: Linux GCC x64
             os: ubuntu-latest
             compiler: g++
-          - name: Linux Clang
+            arch: ""
+          - name: Linux Clang x64
             os: ubuntu-latest
             compiler: clang++
-          - name: Windows MSVC
+            arch: ""
+          - name: Linux GCC ARM64
+            os: ubuntu-24.04-arm
+            compiler: g++
+            arch: ""
+          - name: macOS ARM64 Clang
+            os: macos-15
+            compiler: clang++
+            arch: ""
+          - name: macOS Intel Clang
+            os: macos-15-intel
+            compiler: clang++
+            arch: ""
+          - name: Windows MSVC x64
             os: windows-latest
             compiler: msvc
+            arch: x64
+          - name: Windows MSVC ARM64
+            os: windows-11-arm
+            compiler: msvc
+            arch: ARM64
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -37,7 +56,7 @@ jobs:
         run: cmake -S . -B build -DCMAKE_CXX_COMPILER=${{ matrix.compiler }} -DCMAKE_BUILD_TYPE=Release -DINFRA_BUILD_TESTS=ON -DINFRA_BUILD_EXAMPLES=ON
       - name: Configure (Windows)
         if: runner.os == 'Windows'
-        run: cmake -S . -B build -A x64 -DINFRA_BUILD_TESTS=ON -DINFRA_BUILD_EXAMPLES=ON
+        run: cmake -S . -B build -A ${{ matrix.arch }} -DINFRA_BUILD_TESTS=ON -DINFRA_BUILD_EXAMPLES=ON
       - name: Build
         run: cmake --build build --config Release --parallel 2
       - name: Test
