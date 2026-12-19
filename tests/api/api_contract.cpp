@@ -90,6 +90,19 @@ static_assert(!std::copy_constructible<ApiNativeAsyncIoService> &&
               !std::move_constructible<ApiNativeAsyncIoService>);
 static_assert(!std::copy_constructible<ApiNativeAsyncIoRequest> &&
               std::move_constructible<ApiNativeAsyncIoRequest>);
+static_assert(!std::copy_constructible<ApiNativeAsyncFile> &&
+              !std::move_constructible<ApiNativeAsyncFile>);
+static_assert(std::same_as<
+    decltype(std::declval<ApiNativeAsyncIoRequest&>().Cancel()), void>);
+static_assert(std::same_as<
+    decltype(std::declval<ApiNativeAsyncIoRequest&>().Get()),
+    infra::Result<infra::Buffer>>);
+static_assert(std::same_as<
+    decltype(std::declval<ApiNativeAsyncIoService&>().Shutdown()),
+    infra::Status>);
+static_assert(std::same_as<
+    decltype(std::declval<const ApiNativeAsyncIoService&>().InFlight()),
+    std::size_t>);
 static_assert(std::same_as<decltype(&ApiNativeAsyncFile::Size),
                            std::uint64_t (ApiNativeAsyncFile::*)() const noexcept>);
 static_assert(std::same_as<

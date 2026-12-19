@@ -49,6 +49,11 @@ struct NativeAsyncIoOptions final {
     std::size_t completion_batch_size{32};
 };
 
+// Move-only completion handle. Destroying or overwriting this handle does not
+// cancel accepted kernel I/O: the backend retains the operation, file/socket
+// state, and buffers until the original terminal completion (and any required
+// SEND_ZC notification) is consumed. Cancel() is only a best-effort request;
+// callers that need the result or deterministic completion must Wait()/Get().
 template <class T>
 class NativeAsyncIoRequest final {
 public:
@@ -236,6 +241,8 @@ public:
         const std::shared_ptr<NativeAsyncSocket>& socket, Buffer data);
 #endif
 
+    // Rejects new submissions and drains all accepted operations and terminal
+    // kernel notifications before stopping the completion dispatcher/workers.
     [[nodiscard]] Status Shutdown();
     [[nodiscard]] std::size_t InFlight() const noexcept;
     [[nodiscard]] std::size_t Capacity() const noexcept;

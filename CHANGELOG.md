@@ -8,6 +8,7 @@ project version and tagged as `vX.Y.Z`.
 
 ### Added
 
+- Add the P10 final production-readiness review, including native async request ownership semantics and expanded compile-time API contract assertions.
 - Add a native async-I/O performance matrix for Linux registered resources/SQPOLL/multishot/SEND_ZC and Windows IOCP completion batching, with percentile and raw-sample reporting.
 
 - P2 core-component hardening for transactional cache updates, exception-safe prefix-block building, checked Bloom batches, and codec output-limit postconditions.

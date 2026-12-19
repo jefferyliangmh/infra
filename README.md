@@ -141,3 +141,11 @@ SEND_ZC against ordinary TCP send. Windows compares IOCP completion batch sizes
 Reports include median/P95 latency, operations/sec, MiB/sec and payload
 checksums. CI validates correctness and report coverage without hardware-
 specific performance thresholds.
+
+
+## P10：最终生产化审查
+
+P10 对公共 API/ABI 边界、native I/O 请求与文件资源生命周期、取消和
+Shutdown drain、Linux/Windows 平台边界及文档一致性进行最终审查。审查记录、
+已完成的代码级验收和仍需部署环境验证的事项见
+[ P10 final production-readiness review ](docs/46-p10-final-production-readiness-review.md)。
