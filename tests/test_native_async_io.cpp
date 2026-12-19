@@ -461,9 +461,9 @@ bool TestNativeBackend(bool require_native) {
     auto cancellable_sync = service->Sync(writer);
     INFRA_CHECK(cancellable_sync);
     cancellable_sync->Cancel();
+    // Sync is a submitted durability operation and cannot be interrupted.
     auto cancelled_or_synced = cancellable_sync->Get();
-    if (!cancelled_or_synced)
-        INFRA_CHECK(cancelled_or_synced.error().code == infra::Errc::cancelled);
+    INFRA_CHECK(cancelled_or_synced);
 
     auto opened_reader = service->OpenRead(path);
     INFRA_CHECK(opened_reader);

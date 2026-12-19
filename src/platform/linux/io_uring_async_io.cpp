@@ -545,11 +545,11 @@ public:
             operation->kind = OperationKind::sync;
             operation->file = std::move(native);
             auto future = operation->sync_completion.get_future();
-            auto cancel = MakeCancel(operation);
             const auto submitted = Submit(operation);
             if (!submitted) return std::unexpected(submitted.error());
-            return NativeAsyncIoRequest<void>(
-                std::move(future), std::move(cancel));
+            // A submitted fsync is not cancellable; its original CQE reports
+            // the durability result and releases the operation state.
+            return NativeAsyncIoRequest<void>(std::move(future));
         } catch (const std::bad_alloc&) {
             return Fail(Errc::out_of_memory, "io_uring sync request allocation failed");
         } catch (const std::exception& exception) {
@@ -1452,9 +1452,23 @@ private:
             } else {
                 if (result < 0) {
                     const int error = -result;
-                    failure = Error{
-                        MapErrno(error), "io_uring operation",
-                        std::error_code(error, std::generic_category())};
+                    if (operation->kind == OperationKind::write &&
+                        operation->append_full_write) {
+                        failure = Error{
+                            MapErrno(error),
+                            "io_uring append id=" + std::to_string(id) +
+                                " offset=" + std::to_string(operation->offset) +
+                                " length=" + std::to_string(operation->length) +
+                                " completed=" + std::to_string(operation->completed) +
+                                " cancel_requested=" +
+                                (operation->cancel_requested.load(
+                                     std::memory_order_acquire) ? "true" : "false"),
+                            std::error_code(error, std::generic_category())};
+                    } else {
+                        failure = Error{
+                            MapErrno(error), "io_uring operation",
+                            std::error_code(error, std::generic_category())};
+                    }
                     terminal = true;
                 } else if (operation->kind == OperationKind::write &&
                            operation->append_full_write) {
