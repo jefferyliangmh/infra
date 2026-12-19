@@ -1,6 +1,7 @@
 #include "infra/cache/sharded_lru_cache.hpp"
 #include "infra/concurrency/thread_pool.hpp"
 #include "infra/concurrency/mpsc_queue.hpp"
+#include "infra/concurrency/epoch_domain.hpp"
 #include "infra/concurrency/snapshot_store.hpp"
 #include "infra/containers/skip_list.hpp"
 #include "infra/execution/rate_limiter.hpp"
@@ -13,6 +14,7 @@
 #include <cstdint>
 #include <exception>
 #include <iostream>
+#include <latch>
 #include <memory>
 #include <stdexcept>
 #include <stop_token>
@@ -227,6 +229,85 @@ void SoakCache(std::chrono::seconds duration) {
 }
 
 
+
+void SoakEpoch(std::chrono::seconds duration) {
+    struct Node final {
+        explicit Node(std::uint64_t current) noexcept : value(current) {}
+        std::uint64_t value;
+    };
+
+    infra::concurrency::EpochDomain domain;
+    std::atomic<Node*> current{new Node(1)};
+    std::atomic<bool> stop{false};
+    std::atomic<bool> failed{false};
+    std::atomic<std::uint64_t> reads{0};
+    std::atomic<std::uint64_t> reclaimed{0};
+    std::vector<std::thread> readers;
+    readers.reserve(4);
+    std::latch readers_started{4};
+
+    for (std::size_t i = 0; i < 4; ++i) {
+        readers.emplace_back([&] {
+            auto registered = domain.RegisterParticipant();
+            if (!registered) {
+                failed.store(true, std::memory_order_relaxed);
+                readers_started.count_down();
+                return;
+            }
+            auto participant = std::move(*registered);
+            bool announced_start = false;
+            while (!stop.load(std::memory_order_acquire)) {
+                auto entered = participant.Enter();
+                if (!entered) {
+                    failed.store(true, std::memory_order_relaxed);
+                    break;
+                }
+                auto guard = std::move(*entered);
+                Node* node = current.load(std::memory_order_acquire);
+                if (node == nullptr || node->value == 0)
+                    failed.store(true, std::memory_order_relaxed);
+                reads.fetch_add(1, std::memory_order_relaxed);
+                if (!announced_start) {
+                    announced_start = true;
+                    readers_started.count_down();
+                }
+            }
+            if (!announced_start) readers_started.count_down();
+        });
+    }
+    readers_started.wait();
+
+    const auto deadline = Clock::now() + duration;
+    std::uint64_t value = 1;
+    while (Clock::now() < deadline) {
+        Node* replacement = new Node(++value);
+        Node* previous = current.exchange(replacement, std::memory_order_acq_rel);
+        const auto retired = domain.Retire([previous, &reclaimed]() noexcept {
+            delete previous;
+            reclaimed.fetch_add(1, std::memory_order_relaxed);
+        });
+        Check(retired.has_value(), "EpochDomain retirement failed during soak");
+        (void)domain.Collect();
+    }
+
+    stop.store(true, std::memory_order_release);
+    for (auto& reader : readers) reader.join();
+    Node* last = current.exchange(nullptr, std::memory_order_acq_rel);
+    Check(domain.Retire([last, &reclaimed]() noexcept {
+        delete last;
+        reclaimed.fetch_add(1, std::memory_order_relaxed);
+    }).has_value(), "EpochDomain final retirement failed");
+    Check(domain.Synchronize().has_value(),
+          "EpochDomain failed to pass its quiescent-state barrier");
+    Check(!failed.load(std::memory_order_relaxed),
+          "EpochDomain concurrent read/retire invariant failed");
+    Check(domain.PendingRetirements() == 0,
+          "EpochDomain retained retired objects after synchronize");
+    std::cout << "epoch_qsbr,reads=" << reads.load()
+              << ",reclaimed=" << reclaimed.load()
+              << ",pending=" << domain.PendingRetirements() << '\n';
+}
+
 void SoakMpsc(std::chrono::seconds duration) {
     constexpr std::size_t producer_count = 4;
     infra::concurrency::BoundedMpscQueue<std::uint64_t> queue(1024);
@@ -403,6 +484,7 @@ int main(int argc, char** argv) {
         SoakSkipList(config.duration);
         SoakMpsc(config.duration);
         SoakSnapshots(config.duration);
+        SoakEpoch(config.duration);
         std::cout << "infra_soak_tests: PASS\n";
         return 0;
     } catch (const std::exception& exception) {

@@ -4,26 +4,23 @@
 
 | 阶段 | 组件 | 核心验收 |
 |---|---|---|
-| P0 | Error/Result、ByteView/Buffer、Arena、ThreadPool | 生命周期、并发、C++23、consumer、sanitizers |
-| P1 | Linux/Windows FileSystem、Logging、Metrics、RateLimiter | ISP 窄接口、错误传播、平台能力、consumer |
-| P2 | CRC32C、XXH64、Bloom Filter、Sharded LRU、SkipList、Compression Registry、ByteCodec | oracle、边界、并发和故障路径 |
-| P3 | 编码块和公共 API 组织 | self-contained headers、API manifest、模块集成 |
-| P4 | 工程治理与 release policy | fault injection、clang-tidy、依赖/版本策略 |
-| P5 | TraceContext/Tracing、API 兼容和读路径基准 | trace 契约、consumer 版本测试、原始样本 |
-| P6 | 生产组合、业务负载、平台矩阵 | Linux/Windows x64/ARM64、ASan/UBSan、TSan、Fuzz、Soak、Release packages |
+| P0–P2 | Core、Memory、ThreadPool、FileSystem、Observability、RateLimiter、Hash/Codec/Cache/Containers | C++23、平台、生命周期、并发、oracle |
+| P3–P4 | Encoding、API manifest、工程治理 | self-contained headers、fault injection、静态分析 |
+| P5–P6 | Tracing、生产组合、业务 workload、平台发行包 | Linux/Windows x64/ARM64、ASan/UBSan、TSan、Fuzz、Soak |
+| P7 | Bounded MPSC、SnapshotStore、portable AsyncIoService | 确定性交错、pin lifetime、bounded queue、drain |
+| P8 | Native io_uring、Windows IOCP、Epoch/QSBR | 原始 completion lifetime、取消竞态、grace-period reclamation、跨平台测试 |
 
-## P7 — 当前实施
+## P8 实施内容
 
-**MPSC、Snapshot/RCU、Async I/O**
+- Native async API 独立 target infra::native_async_io，不改变 P7 blocking-I/O offload API。
+- Linux liburing/io_uring：ReadAt/WriteAt/Append/fsync、bounded pending registry、CQE dispatcher、cancel CQE 与原始 I/O CQE 区分。
+- Windows IOCP：overlapped handles、completion port、completion workers、CancelIoEx、终态 completion lifetime。
+- EpochDomain：per-thread participant、nested read-side guards、epoch advance、retire/collect、grace-period synchronize、timeout。
+- 评估依赖/限制：Linux 安装 liburing-dev；Windows 不引入第三方 runtime；native buffer/fd state 直到原始完成 packet 安全回收；epoch reader 必须最终 quiescent。
 
-- MPSC：固定容量、多 producer、单 consumer 的 sequence ring；队列满显式返回错误；确定性测试覆盖 producer reservation 与 publication 之间的交错。
-- Snapshot/RCU：不可变版本、atomic shared_ptr read pin、writer-serialized version publish、旧版本最后引用回收。
-- Async I/O：基于 ThreadPool 的有界任务 offload，异步读返回拥有型 Buffer，写/追加持有拥有型输入，future completion、排队取消与 drain shutdown。
-- P7 完整验收包含 Linux x86_64 GCC/Clang、Linux ARM64 GCC、Windows x86_64/ARM64 MSVC，以及 sanitizer、consumer、soak 和性能 smoke。
+## P9+ 候选
 
-## P8+ 候选
-
-- Native async backends：Linux io_uring 与 Windows IOCP，需先设计 completion/cancel/close/buffer lifetime 竞态矩阵；不能将当前线程池 offload 描述成内核异步。
-- Advanced RCU：仅在 profile 证明 shared_ptr overhead 需要优化时，研究 epoch/QSBR/hazard pointer，并验证线程注册、退出、reclamation latency。
-- MPSC 其他拓扑：无界队列、多消费者和 wait-free producer 均需独立 API/算法/benchmark 论证。
-- 消费方适配：database、network service、serial/Modbus sample project；领域知识仅停留在上层，不进入 infra。
+- io_uring registered buffers/files、SQPOLL、multishot、zero-copy；需真实负载证明收益并验证资源固定/取消清理。
+- IOCP 批量 completion dequeue 与异步 flush optimization；需微基准和文件系统行为证据。
+- Epoch participant 注册池、分段 epoch 和 QSBR heartbeat；需在 participant 规模及读写比例 profile 后优化。
+- database/network/serial(Modbus) 消费方适配依然在上层，不将领域模型引入 infra。

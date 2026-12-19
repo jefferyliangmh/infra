@@ -1,5 +1,6 @@
 #include "infra/concurrency/mpsc_queue.hpp"
 #include "infra/concurrency/snapshot_store.hpp"
+#include "infra/concurrency/epoch_domain.hpp"
 
 #include <atomic>
 #include <charconv>
@@ -107,6 +108,44 @@ void BenchmarkSnapshots(std::size_t operations) {
     std::cout << "snapshot_read,1," << operations << ',' << elapsed << ','
               << throughput << ',' << checksum << ",shared_ptr\n";
 }
+
+void BenchmarkEpoch(std::size_t operations) {
+    infra::concurrency::EpochDomain domain;
+    auto registered = domain.RegisterParticipant();
+    if (!registered) throw std::runtime_error("epoch registration failed");
+    auto participant = std::move(*registered);
+
+    auto begin = Clock::now();
+    for (std::size_t i = 0; i < operations; ++i) {
+        auto guard = participant.Enter();
+        if (!guard) throw std::runtime_error("epoch enter failed");
+    }
+    auto elapsed = std::chrono::duration_cast<std::chrono::nanoseconds>(
+        Clock::now() - begin).count();
+    double throughput = elapsed == 0 ? 0.0 :
+        static_cast<double>(operations) * 1.0e9 / static_cast<double>(elapsed);
+    std::cout << "epoch_guard,1," << operations << ',' << elapsed << ','
+              << throughput << ",0,seq_cst\n";
+
+    std::atomic<std::uint64_t> reclaimed{0};
+    begin = Clock::now();
+    for (std::size_t i = 0; i < operations; ++i) {
+        auto retired = domain.Retire([&reclaimed]() noexcept {
+            reclaimed.fetch_add(1, std::memory_order_relaxed);
+        });
+        if (!retired) throw std::runtime_error("epoch retirement failed");
+    }
+    elapsed = std::chrono::duration_cast<std::chrono::nanoseconds>(
+        Clock::now() - begin).count();
+    throughput = elapsed == 0 ? 0.0 :
+        static_cast<double>(operations) * 1.0e9 / static_cast<double>(elapsed);
+    if (reclaimed.load(std::memory_order_relaxed) != operations ||
+        domain.PendingRetirements() != 0)
+        throw std::runtime_error("epoch reclamation benchmark invariant failed");
+    std::cout << "epoch_retire_collect,1," << operations << ',' << elapsed << ','
+              << throughput << ',' << reclaimed.load() << ",shared_domain\n";
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -135,6 +174,7 @@ int main(int argc, char** argv) {
     try {
         BenchmarkMpsc(operations);
         BenchmarkSnapshots(operations);
+        BenchmarkEpoch(operations);
         return 0;
     } catch (const std::exception& exception) {
         std::cerr << "infra_concurrency_benchmarks: " << exception.what() << '\n';

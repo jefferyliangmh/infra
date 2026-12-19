@@ -16,6 +16,10 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
+      - name: Install Linux io_uring dependency
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y liburing-dev pkg-config
       - name: Configure release benchmark build
         run: cmake -S . -B build-bench -DCMAKE_CXX_COMPILER=g++ -DCMAKE_BUILD_TYPE=Release -DINFRA_BUILD_TESTS=OFF -DINFRA_BUILD_EXAMPLES=OFF -DINFRA_BUILD_BENCHMARKS=ON
       - name: Build benchmark executables
@@ -59,7 +63,8 @@ jobs:
               lines = stream.readlines()
           rows = list(csv.DictReader(lines[1:]))
           assert [row["workload"] for row in rows] == [
-              "mpsc", "snapshot_publish", "snapshot_read"
+              "mpsc", "snapshot_publish", "snapshot_read",
+              "epoch_guard", "epoch_retire_collect"
           ], rows
           assert all(int(row["operations"]) > 0 for row in rows)
           assert all(float(row["throughput_ops_second"]) > 0 for row in rows)

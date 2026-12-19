@@ -8,8 +8,9 @@
 |---|---|---|
 | `infra::core` | Error / Result、ByteView、Buffer | 首批验证通过 |
 | `infra::memory` | Arena | P0 验证通过 |
-| `infra::concurrency` | 有界 ThreadPool、BoundedMpscQueue、SnapshotStore | P0 已验收；P7 新增 |
-| `infra::io` | 文件句柄、路径级文件操作、目录操作、进程锁、AsyncIoService | P1a 已验收；P7 新增 |
+| `infra::concurrency` | 有界 ThreadPool、BoundedMpscQueue、SnapshotStore、EpochDomain/QSBR | P0/P7 已验收；P8 新增 |
+| `infra::io` | 文件句柄、路径级文件操作、目录操作、进程锁、portable AsyncIoService | P1a/P7 已验收 |
+| `infra::native_async_io` | Linux io_uring / Windows IOCP native completion backend | P8 新增 |
 | `infra::observability` | Logger sinks、Counter、Gauge、Histogram、W3C trace context、RAII spans | P1b/P5 验证中 |
 | `infra::execution` | FIFO Token Bucket RateLimiter | P1c 验证通过 |
 | `infra::codec` | CRC32C（软件表驱动 + SSE4.2 自动分派） | P2a 验证通过 |
@@ -23,6 +24,7 @@
 ## 技术要求
 
 - 唯一标准：C++23；CMake 3.25+。
+- Linux 原生异步后端构建依赖 liburing-dev 与 pkg-config；Windows IOCP 使用系统 API。
 - 不承诺跨编译器 ABI；当前预 1.0 源码兼容边界见 API compatibility policy。
 - 不引入 LSM DB / WAL / MANIFEST / SSTable 领域依赖。
 
@@ -35,7 +37,7 @@ cmake --build build --parallel
 ctest --test-dir build --output-on-failure
 ```
 
-可单独运行模块测试：`infra_core_tests`、`infra_memory_tests`、`infra_concurrency_tests`、`infra_io_tests`、`infra_observability_tests`、`infra_trace_context_tests`、`infra_tracing_tests`、`infra_execution_tests`、`infra_codec_tests`、`infra_hash_tests`、`infra_filter_tests`、`infra_cache_tests`、`infra_containers_tests`、`infra_compression_tests`、`infra_encoding_tests`。
+可单独运行模块测试：`infra_core_tests`、`infra_memory_tests`、`infra_concurrency_tests`、`infra_mpsc_tests`、`infra_snapshot_tests`、`infra_epoch_domain_tests`、`infra_io_tests`、`infra_async_io_tests`、`infra_native_async_io_tests`、`infra_observability_tests`、`infra_trace_context_tests`、`infra_tracing_tests`、`infra_execution_tests`、`infra_codec_tests`、`infra_hash_tests`、`infra_filter_tests`、`infra_cache_tests`、`infra_containers_tests`、`infra_compression_tests`、`infra_encoding_tests`。
 
 ## 下游集成
 
@@ -68,5 +70,15 @@ target_link_libraries(app PRIVATE infra::infra)
 - **BoundedMpscQueue**：有界、多生产者、单消费者序号环形队列；容量必须为 2 的幂；满时返回 queue_full；消费者不会越过尚未发布的队首 reservation。
 - **SnapshotStore**：发布不可变版本，读取方通过 Snapshot 固定版本；写者串行化并分配单调版本；旧版本由 shared_ptr 引用计数延迟回收。
 - **AsyncIoService**：异步 ReadAt、WriteAt、Append、Flush、Sync，采用有界线程池 offload。读结果与写入数据均由请求持有；取消只在任务开始前生效；Shutdown 排空已接受请求。
-- Async I/O 是 Linux/Windows 公共线程池异步 facade，不是 io_uring 或 IOCP 内核完成端口。原生异步后端属于后续独立阶段。
+- P7 Async I/O 是 Linux/Windows 公共线程池异步 facade，不是 io_uring 或 IOCP 内核完成端口；P8 原生后端由独立的 infra::native_async_io target 提供。
 - MPSC、Snapshot、Async I/O 各有独立测试目标；Async I/O 同时验证真实 NativeFileSystem 写/追加/Flush/Sync/重开/异步读；Soak 覆盖 MPSC 与 snapshot 压力，完整 CTest 纳入 TSan。并发基准记录吞吐，不设置跨机器绝对性能门槛。
+
+
+## P8：原生 Async I/O 与 Epoch/QSBR
+
+- 新增独立的 infra::native_async_io target。Linux 通过 liburing/io_uring 提交 SQE 并消费 CQE；Windows 使用 FILE_FLAG_OVERLAPPED 文件句柄、IOCP completion workers 和 CancelIoEx。
+- NativeAsyncFile 与创建它的 NativeAsyncIoService 绑定。请求持有 file state 与 owning Buffer；只有原始内核 I/O 的终态 CQE / IOCP completion 到达后才释放缓冲区。
+- 队列深度有界，Shutdown drain；取消是 best effort，不将 cancel CQE / CancelIoEx 请求发出误当成 I/O 已经终结。
+- 新增 EpochDomain / EpochParticipant / EpochGuard：线程注册、嵌套读侧临界区、Retire/Collect、Synchronize 和超时同步。该实现不承诺 lock-free reclamation；长时间不 quiescent 的 reader 会延迟回收。
+- Linux 构建依赖 liburing-dev 与 pkg-config；Windows 使用系统 IOCP API。测试包含 native I/O、epoch race、Soak 和对应 benchmark。
+- P7 的 ThreadPool AsyncIoService 继续保留，适用于跨平台 blocking-I/O offload；native backend 独立 opt-in。

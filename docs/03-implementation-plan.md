@@ -1,49 +1,43 @@
 # 实施计划与依赖顺序
 
-## 已完成阶段（P0–P6）
+## 已完成阶段（P0–P7）
 
 | 阶段 | 交付内容 | 主要验收 |
 |---|---|---|
-| P0 | Error/Result、ByteView/Buffer、Arena、ThreadPool | C++23、并发与生命周期测试、consumer、sanitizers |
-| P1 | Linux/Windows FileSystem、Logging、Metrics、RateLimiter | ISP 窄接口、平台后端、错误传播、consumer |
-| P2 | CRC32C、XXH64、Bloom Filter、LRU Cache、SkipList、Compression Registry、ByteCodec | oracle、边界/并发/错误路径、基准诊断 |
-| P3 | 编码块与模块集成 | API manifest、self-contained headers、跨模块测试 |
-| P4 | 工程治理 | fault injection、静态分析、依赖策略、发布约定 |
-| P5 | TraceContext/Tracing、兼容性与业务工作负载 | 并发 sink、consumer 版本策略、原始样本 |
-| P6 | 生产集成、Linux/Windows x64/ARM64 | full tests、fuzz、soak、benchmarks、四架构发行包 |
+| P0–P2 | 基础类型、内存、执行、文件系统、观测、限速、Hash/Codec/Filter/Cache/Containers | GCC/Clang/MSVC、生命周期、oracle、sanitizers |
+| P3–P4 | 编码块、公共 API、工程治理 | API manifest、fault injection、静态分析、依赖策略 |
+| P5–P6 | Tracing、生产集成、Linux/Windows x64/ARM64 | consumer、业务 workload、Fuzz/Soak/Release |
+| P7 | MPSC、SnapshotStore、ThreadPool AsyncIoService | 确定性交错、共享快照 pin、请求 ownership、drain |
 
-历史阶段的具体实现与验证记录保留在各自文档中。P0–P6 的 CI 通过不表示 ABI 已稳定；项目当前仍为 0.x。
+## P8：Native Async I/O 与 Epoch/QSBR
 
-## P7：MPSC、Snapshot/RCU、Async I/O
+### Native Async I/O
 
-### 依赖顺序
+1. 以单独 infra::native_async_io target 和 NativeAsyncIoService API 增加原生后端，不改变 P7 portable AsyncIoService。
+2. Linux 使用 liburing/io_uring；Windows 使用 overlapped file handles + IOCP。
+3. 每个请求持有 buffer/file-state/OVERLAPPED，直到原始 I/O completion；取消确认不能替代终态 completion。
+4. 队列深度有界、提交错误可见、shutdown drain、跨 service handle 误用拒绝。
+5. 完整测试覆盖真实 backend；Linux host 若禁止 io_uring，普通矩阵显式 SKIP，但专门 required job 必须证明 runner 真正支持 io_uring。
 
-1. **MPSC queue**：实现有界 MPSC/SPSC-consumer ring，明确容量、发布顺序、队列满行为、类型约束和销毁前 producer quiescence。
-2. **Snapshot/RCU**：使用不可变版本和 atomic shared ownership 实现安全的 snapshot pin/reclaim；写者序列化，避免未经证明的 raw-pointer reclamation。
-3. **Async I/O**：基于既有 IReadableFile/IWritableFile 和 ThreadPool，提供拥有型请求、future completion、queued cancellation、bounded backpressure 和 draining shutdown。
-4. 将组件接入导出 targets、public header manifest、installed consumer、CMake API contracts、benchmark、soak 和平台 CI。
-5. 完整测试后记录最终 SHA 与失败/环境边界；未经授权不合并默认分支。
+### Epoch/QSBR
 
-### 验收矩阵
+1. 每条 reader thread 显式注册 participant，按 thread-affinity 使用。
+2. Enter/Guard 嵌套，最外层退出报告 quiescent。
+3. Retire 将对象放入待回收队列并推进 epoch；Collect 只在所有旧 epoch 读者 quiescent 后回调。
+4. Synchronize 建立 grace-period 屏障；超时和本线程自等待检测。
+5. callback 要求 noexcept，且在内部 mutex 外执行；reader 注册/退出、跨线程误用和长时间 reader 造成的回收延迟均测试。
 
-- GCC/Clang/MSVC C++23 编译，Linux x86_64/ARM64，Windows x86_64/ARM64。
-- MPSC 确定性 unpublished-head interleaving、FIFO reservation order、多 producer 无丢失/重复、capacity/full/reuse。
-- Snapshot pinned old-version lifetime、并发 reader monotonic versions、多 writer unique version、last-reader reclamation。
-- Async I/O read/write/append/flush/sync、handle/buffer lifetime、queue-full、queued cancellation、in-flight non-preemptibility、error propagation、drain shutdown。
-- clean full build、CTest、ASan/UBSan、TSan、Clang-Tidy、installed package consumer/API compatibility、Fuzz/Soak/benchmark smoke。
-- 发行包只在版本 tag push 时发布；集成分支仅验证 package artifacts。
+### Build / CI matrix
 
-### 实现边界
+- Linux x86_64 GCC/Clang，Linux ARM64 GCC：安装 liburing-dev + pkg-config，并运行 native io_uring tests。
+- Windows x86_64/ARM64 MSVC：编译与执行 IOCP tests。
+- ASan/UBSan、TSan、Clang-Tidy、installed package consumers、API gate、Fuzz、Soak、benchmark、四架构 packages。
+- Linux required native job 不可将 io_uring 不可用误判成功。
 
-MPSC 是 bounded queue，不提供阻塞等待 API；容量必须为 2 的幂且不小于 2。单消费者约束由调用方保证，析构前必须停止并 join 所有参与线程。
+### 明确边界
 
-SnapshotStore 是基于 atomic shared_ptr 的 RCU-style snapshot/reclamation。C++ 实现不保证 atomic shared_ptr lock-free；本阶段不提供 hazard pointers、QSBR、epoch-based reclamation 或实时 grace-period 保证。
+当前 io_uring/IOCP 实现覆盖常用 regular-file read/write/append/fsync、取消请求、完成分派和 drain；未实现 fixed buffers/files、SQPOLL、multishot、zero-copy、direct I/O 与 IOCP batching。上述扩展需要另行 profile/benchmark 论证。
 
-AsyncIoService 是可移植 blocking-I/O offload，不声称使用 io_uring/IOCP。取消检查发生在 worker dispatch 前；检查通过后请求进入执行态，不能取消底层同步系统调用。接受的请求在 Shutdown(drain) 中完成，队列达到上限时提交返回 queue_full。
+EpochDomain 是 mutex-backed retire/collect 的 epoch/QSBR 风格回收域；reader fast path 使用 per-participant atomic epoch announce，但全套 API 不声称 lock-free。Participant thread-affinity、RAII guard 和显式 quiescent 是调用契约。
 
-## 后续候选（P8+）
-
-- 原生内核异步 I/O：Linux io_uring 和 Windows IOCP 独立设计与适配；需要运行时能力探测、完成端口/队列关闭、取消竞态和 buffer pin 生命周期完整模型。
-- 更高级 RCU：仅在 profile 证明 shared_ptr 原子计数成为瓶颈后，比较 epoch/QSBR/hazard pointers，并要求确定性延迟回收与线程退出模型。
-- 无界 MPSC 或 wait-free producer：当前没有业务需求或性能证据，不预先承诺。
-- database/network/serial(Modbus) 跨项目适配作为消费方示例，保持 infra 不反向依赖领域项目。
+项目仍为 0.x，不承诺稳定 ABI。PR 保持 Draft，不自动合并默认分支。

@@ -3,8 +3,10 @@
 #include <infra/compression/registry.hpp>
 #include <infra/concurrency/thread_pool.hpp>
 #include <infra/concurrency/mpsc_queue.hpp>
+#include <infra/concurrency/epoch_domain.hpp>
 #include <infra/concurrency/snapshot_store.hpp>
 #include <infra/io/async_io_service.hpp>
+#include <infra/io/native_async_io_service.hpp>
 #include <infra/containers/skip_list.hpp>
 #include <infra/core/buffer.hpp>
 #include <infra/core/byte_view.hpp>
@@ -54,6 +56,12 @@ using ApiMpscQueue = infra::concurrency::BoundedMpscQueue<std::uint64_t>;
 using ApiSnapshotStore = infra::concurrency::SnapshotStore<std::uint64_t>;
 using ApiAsyncIoService = infra::io::AsyncIoService;
 using ApiAsyncReadRequest = infra::io::AsyncIoRequest<infra::Buffer>;
+using ApiEpochDomain = infra::concurrency::EpochDomain;
+using ApiEpochParticipant = infra::concurrency::EpochParticipant;
+using ApiEpochGuard = infra::concurrency::EpochGuard;
+using ApiNativeAsyncIoService = infra::io::NativeAsyncIoService;
+using ApiNativeAsyncIoRequest = infra::io::NativeAsyncIoRequest<infra::Buffer>;
+using ApiNativeAsyncFile = infra::io::NativeAsyncFile;
 static_assert(!std::copy_constructible<ApiMpscQueue> && !std::move_constructible<ApiMpscQueue>);
 static_assert(std::same_as<decltype(std::declval<ApiMpscQueue&>().TryPop()),
                            std::optional<std::uint64_t>>);
@@ -68,6 +76,18 @@ static_assert(!std::copy_constructible<ApiAsyncIoService> && !std::move_construc
 static_assert(!std::copy_constructible<ApiAsyncReadRequest> && std::move_constructible<ApiAsyncReadRequest>);
 static_assert(std::same_as<decltype(&ApiAsyncIoService::Shutdown),
                            infra::Status (ApiAsyncIoService::*)()>);
+
+static_assert(!std::copy_constructible<ApiEpochDomain> && !std::move_constructible<ApiEpochDomain>);
+static_assert(!std::copy_constructible<ApiEpochParticipant> && std::move_constructible<ApiEpochParticipant>);
+static_assert(!std::copy_constructible<ApiEpochGuard> && std::move_constructible<ApiEpochGuard>);
+static_assert(std::same_as<decltype(std::declval<ApiEpochDomain&>().RegisterParticipant()),
+                           infra::Result<ApiEpochParticipant>>);
+static_assert(!std::copy_constructible<ApiNativeAsyncIoService> &&
+              !std::move_constructible<ApiNativeAsyncIoService>);
+static_assert(!std::copy_constructible<ApiNativeAsyncIoRequest> &&
+              std::move_constructible<ApiNativeAsyncIoRequest>);
+static_assert(std::same_as<decltype(&ApiNativeAsyncFile::Size),
+                           std::uint64_t (ApiNativeAsyncFile::*)() const noexcept>);
 
 static_assert(std::same_as<
     decltype(std::declval<ApiAsyncIoService&>().ReadAt(

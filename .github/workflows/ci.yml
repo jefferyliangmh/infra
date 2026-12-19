@@ -69,6 +69,11 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+      - name: Install Linux io_uring dependency
+        if: runner.os != 'Windows'
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y liburing-dev pkg-config
       - name: Clean build directory
         run: cmake -E rm -rf build
       - name: Configure (Unix)
@@ -107,6 +112,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Install Linux io_uring dependency
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y liburing-dev pkg-config
       - name: Clean sanitizer build
         run: cmake -E rm -rf build-sanitizer
       - name: Configure ASan/UBSan
@@ -130,10 +139,29 @@ jobs:
       - name: Install analysis tools
         run: |
           sudo apt-get update
-          sudo apt-get install --no-install-recommends -y clang-tidy ninja-build
+          sudo apt-get install --no-install-recommends -y clang-tidy ninja-build liburing-dev pkg-config
       - name: Configure curated static analysis
         run: cmake --preset analysis
       - name: Build with Clang-Tidy
         run: cmake --build --preset analysis --parallel 2
       - name: Run tests
         run: ctest --preset analysis
+
+
+  native-io-uring:
+    needs: cancel-superseded
+    name: Native io_uring completion integration
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install native I/O dependency
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y liburing-dev pkg-config
+      - name: Configure native async test
+        run: cmake -S . -B build-native -DCMAKE_CXX_COMPILER=g++ -DCMAKE_BUILD_TYPE=Release -DINFRA_BUILD_TESTS=ON -DINFRA_BUILD_EXAMPLES=OFF
+      - name: Build native async test
+        run: cmake --build build-native --target infra_native_async_io_tests --parallel 2
+      - name: Require actual io_uring backend
+        run: sudo ./build-native/infra_native_async_io_tests --require-native

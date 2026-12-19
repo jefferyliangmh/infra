@@ -3,6 +3,7 @@
 infra/cache/sharded_lru_cache.hpp
 infra/codec/crc32c.hpp
 infra/compression/registry.hpp
+infra/concurrency/epoch_domain.hpp
 infra/concurrency/mpsc_queue.hpp
 infra/concurrency/snapshot_store.hpp
 infra/concurrency/thread_pool.hpp
@@ -21,6 +22,7 @@ infra/io/file.hpp
 infra/io/file_access.hpp
 infra/io/file_lock.hpp
 infra/io/file_operations.hpp
+infra/io/native_async_io_service.hpp
 infra/io/native_file_system.hpp
 infra/memory/arena.hpp
 infra/observability/logger.hpp

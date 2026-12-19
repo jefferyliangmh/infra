@@ -39,7 +39,7 @@ Public header: infra/io/async_io_service.hpp；exported target: infra::async_io.
 - 队列满返回 Errc::queue_full；服务关闭后新提交返回 Errc::closed。
 - Cancel 发出 stop request；worker 在 dispatch 前检查一次。检查通过即视为提交执行，随后不能中断底层同步系统调用。取消请求在 worker 检查前后竞争时，以该次检查结果为准。取消的任务仍占用队列位置，直到 worker 将它取出并完成取消结果。丢弃 AsyncIoRequest 不会取消已接受的任务；service Shutdown/析构仍会 drain。
 - Shutdown 采用 drain，所有已接受任务完成后返回。析构也由 ThreadPool drain。
-- 当前实现是 blocking-I/O offload；不使用 Linux io_uring、Windows IOCP 或专用 kernel completion queue。原生异步后端属于后续独立阶段。
+- P7 当前实现是 blocking-I/O offload；不使用 Linux io_uring、Windows IOCP 或专用 kernel completion queue。P8 在独立的 infra::native_async_io target 中提供原生内核完成后端，见 docs/40-p8-native-async-io-epoch-qsbr.md。
 
 ## 4. 测试与性能
 
@@ -52,3 +52,10 @@ Public header: infra/io/async_io_service.hpp；exported target: infra::async_io.
 ## 5. 验收边界
 
 CI 编译与测试覆盖 Linux GCC x64、Linux Clang x64、Linux GCC ARM64、Windows MSVC x64、Windows MSVC ARM64；ASan/UBSan、TSan 和 Soak 保持 Linux GCC runner。独立 installed consumer/API manifest 验证 public headers 与导出 target。项目仍为 0.x，不承诺稳定 ABI。
+
+
+## 6. P8 演进边界
+
+P7 的 BoundedMpscQueue、SnapshotStore 与 portable AsyncIoService API 保持不变。P8 新增 Linux io_uring、Windows IOCP 和 EpochDomain/QSBR，不把 kernel-specific handle 或 completion packet 暴露到 P7 公共抽象。原生异步 service 有独立的 target 和文件句柄类型，详见 [P8 design and validation](40-p8-native-async-io-epoch-qsbr.md)。
+
+EpochDomain 为显式注册 participant 的 epoch-based reclamation 域：读侧使用嵌套 RAII guard，写侧在 unlink 后 Retire，Collect 等待所有旧 epoch 读者 quiescent。它与 SnapshotStore 的 atomic shared_ptr lifetime pin 并存，不替换 P7 snapshot API。

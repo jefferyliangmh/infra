@@ -35,6 +35,11 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+      - name: Install Linux io_uring dependency
+        if: runner.os != 'Windows'
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y liburing-dev pkg-config
       - name: Verify tag matches project version (Unix)
         if: runner.os != 'Windows' && startsWith(github.ref, 'refs/tags/')
         shell: bash
@@ -59,8 +64,12 @@ jobs:
         run: ctest --test-dir build -C Release --output-on-failure
       - name: Install package
         run: cmake --install build --config Release --prefix install-prefix
-      - name: Configure installed consumer
+      - name: Configure installed consumer (Unix)
+        if: runner.os != 'Windows'
         run: cmake -S tests/consumer -B consumer-build -DCMAKE_PREFIX_PATH=${{ github.workspace }}/install-prefix
+      - name: Configure installed consumer (Windows)
+        if: runner.os == 'Windows'
+        run: cmake -S tests/consumer -B consumer-build -A ${{ matrix.cmake_arch }} -DCMAKE_PREFIX_PATH=${{ github.workspace }}/install-prefix
       - name: Build installed consumer
         run: cmake --build consumer-build --config Release --parallel 2
       - name: Test installed consumer

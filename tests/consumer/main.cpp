@@ -1,7 +1,9 @@
 #include <infra/concurrency/thread_pool.hpp>
 #include <infra/concurrency/mpsc_queue.hpp>
+#include <infra/concurrency/epoch_domain.hpp>
 #include <infra/concurrency/snapshot_store.hpp>
 #include <infra/io/async_io_service.hpp>
+#include <infra/io/native_async_io_service.hpp>
 #include <infra/codec/crc32c.hpp>
 #include <infra/hash/xxh64.hpp>
 #include <infra/filter/bloom_filter.hpp>
@@ -48,6 +50,22 @@ int main() {
 
     infra::io::AsyncIoService async_io({1, 8});
     if (!async_io.Shutdown()) return 24;
+
+    infra::concurrency::EpochDomain epochs;
+    auto participant = epochs.RegisterParticipant();
+    if (!participant) return 25;
+    {
+        auto guard = participant->Enter();
+        if (!guard) return 26;
+    }
+    if (!epochs.Synchronize()) return 27;
+
+    auto native_async = infra::io::NativeAsyncIoService::Create({16, 1});
+    if (native_async) {
+        if (!(*native_async)->Shutdown()) return 28;
+    } else if (native_async.error().code != infra::Errc::not_supported) {
+        return 29;
+    }
 
     const auto checksum = infra::codec::CRC32C::Compute(infra::AsBytes("123456789"));
     if (checksum != 0xE3069283u) return 15;
