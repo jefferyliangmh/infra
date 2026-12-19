@@ -77,3 +77,55 @@ measured wall time; values can exceed 100% when multiple process threads
 execute concurrently. This metric includes userspace process threads, but
 does not account for the kernel SQPOLL worker thread, so it must not be used
 alone to claim SQPOLL has no extra CPU cost.
+
+
+## P9 measured default profile
+
+The repeated hosted-runner pass completed on Linux x86_64 (GCC 15.2) and
+Windows x64 (MSVC 19.52). Both native-I/O matrices used 512 operations per
+round and 21 rounds. Linux covered queue depths 32/64/128/256, 4 KiB and
+64 KiB file payloads, registered-buffer/fixed-file combinations, SQPOLL,
+multishot receive and SEND_ZC. Windows covered the same file payloads and
+queue depths with IOCP batch sizes 1/8/32/128/256. Every required row had
+positive timing/throughput and the payload/checksum validations passed.
+
+### Default selection
+
+The public defaults remain deliberately balanced:
+
+| Option | Default | Decision |
+|---|---:|---|
+| queue_depth | 256 | Bounded admission capacity, not an instruction to keep 256 requests in flight. |
+| completion_threads | 2 | Retains the existing Windows worker balance; Linux uses one CQ dispatcher. |
+| completion_batch_size | 32 | Balanced IOCP setting across both payload sizes and queue depths. |
+| registered_buffer_count | 0 | Opt-in: buffer registration/copy costs regressed several ordinary workloads. |
+| registered_file_count | 0 | Opt-in: benefits varied with payload and queue depth; fixed-file table has resource/lifetime costs. |
+| sqpoll | false | Opt-in: improves latency/throughput in this runner but increases process CPU substantially; process metric excludes the kernel SQPOLL thread. |
+
+The ordinary Linux io_uring baseline varied by queue depth rather than having
+one universal winner. At Q32 it led the 4 KiB write and 64 KiB read medians
+(4.03 us and 28.95 us); Q256 led the 64 KiB write median (14.11 us), while
+Q128/Q256 were close for 4 KiB reads (3.52/3.55 us). This supports keeping
+256 as the admission ceiling while allowing callers to choose actual pipeline
+depth from their own workload measurements.
+
+SQPOLL at Q256 reached 1.86 us for 4 KiB writes and 9.55 us for 64 KiB writes,
+but reported process CPU around 335% for that mode; this does not include the
+kernel polling thread. It is therefore not a responsible universal default.
+Registered buffers were slower than ordinary I/O for most Q256 file cases,
+including 4 KiB read/write and 64 KiB read/write. Fixed files showed useful
+large-payload gains in some cases, but not a uniform small-payload win.
+
+On Windows, batch 128/256 occasionally led an individual 4 KiB result, but
+batch 32 was more consistent across read/write and 64 KiB cases. Batch 256
+was not a consistent large-payload winner. The default remains 32; deployments
+with a known workload can select a larger value after target-machine profiling.
+
+Socket extensions remain explicit opt-ins. In the repeated Linux run, ordinary
+4 MiB receive/send medians were approximately 803/802 us, versus 1,034 us for
+multishot receive and 1,155 us for SEND_ZC. Their feature/lifetime semantics
+remain available, but this run does not support enabling them by default.
+
+These measurements are evidence for a balanced baseline, not universal
+performance guarantees. CI validates correctness and matrix completeness;
+it does not impose hardware-independent latency thresholds.
