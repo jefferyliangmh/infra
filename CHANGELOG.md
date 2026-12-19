@@ -8,6 +8,15 @@ project version and tagged as `vX.Y.Z`.
 
 ### Added
 
+- P2 core-component hardening for transactional cache updates, exception-safe prefix-block building, checked Bloom batches, and codec output-limit postconditions.
+
+- P1 integration hardening for filesystem special-file rejection, concurrent logging/metrics, and queued RateLimiter cancellation.
+- Linux x86_64 and Windows x64-only build, API compatibility, and release package matrix.
+
+- Child-process termination and reopen tests for staged file replacement recovery.
+- Explicit native async Append reservation semantics and cancellation-race coverage.
+- Production readiness hardening plan and P0 release criteria.
+
 - CMake configure, build, and test presets for GCC, Clang, sanitizers,
   benchmarks, and static analysis.
 - Curated Clang-Tidy checks and a pull-request static-analysis job.
@@ -25,7 +34,21 @@ project version and tagged as `vX.Y.Z`.
 - Documented the runtime dependency inventory and the pre-1.0 release boundary.
 - Clarified deprecation, source-compatibility, package-version, and ABI policies.
 
+### Added
+
+- Add model-based libFuzzer targets for SkipList, ShardedLRUCache, and Bloom Filter; extend the Fuzz workflow to cover all six targets.
+- Add repeatable Cache contention/write, SkipList concurrent read/write, and Bloom Add/AddBatch build-throughput benchmarks with percentile statistics and raw sample export.
+- Add official XXH64 reference vectors over block-boundary, unaligned, seeded, and large inputs; add structured PrefixBlock corruption tests and validation-cost benchmark.
+
 ### Fixed
+
+- Serialize SkipList PMR allocation/deallocation across concurrent insert/erase/clear operations; add comparator exception-injection coverage for search and equivalence paths.
+- Make ByteWriter field appends transactional and support self-referential byte spans; prevent a zero Bloom double-hash delta from repeating the same probe.
+- Verify cache Hash/KeyEqual exception atomicity and concurrent same-key replacement/erase/Clear; exercise concurrent compression registration and shared-codec dispatch.
+- Preserve existing cache entries when a staged insertion fails; make Clear reserve retirement storage before mutating shards.
+- Prevent PrefixBlockBuilder from partially appending an entry when a buffer reservation fails; guard Bloom AddBatch capacity arithmetic.
+
+- Prevent Linux OpenRead from blocking on FIFO paths before rejecting non-regular files; reject invalid WriteMode values consistently on POSIX and Windows.
 
 - SkipList allocation-failure regression coverage verifies that a failed node
   allocation does not publish a partial entry.

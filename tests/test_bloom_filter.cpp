@@ -1,4 +1,5 @@
 #include "infra/filter/bloom_filter.hpp"
+#include "../src/filter/bloom_filter_internal.hpp"
 #include "infra/hash/xxh64.hpp"
 #include "infra/core/byte_view.hpp"
 #include "test_support.hpp"
@@ -81,6 +82,21 @@ void TestFalsePositiveRateIsBounded() {
     INFRA_CHECK(false_positives < kQueries / 20); // deterministic <5% guard
 }
 
+void TestProbeDeltaNeverStalls() {
+    INFRA_CHECK(infra::filter::detail::BloomProbeDelta(0) == 0x9e3779b9u);
+    INFRA_CHECK(infra::filter::detail::BloomProbeDelta(0x00000000ffffffffULL) ==
+                0x9e3779b9u);
+    INFRA_CHECK(infra::filter::detail::BloomProbeDelta(0x0000000100000000ULL) != 0);
+
+    infra::filter::BloomFilterBuilder builder(10, 7);
+    builder.AddHash(0);
+    builder.AddHash(1);
+    builder.AddHash(0xffffffffULL);
+    const auto filter = std::move(builder).Finish();
+    INFRA_CHECK(!filter.Empty());
+    INFRA_CHECK(filter.BitCount() >= 64);
+}
+
 void TestConcurrentQueries() {
     infra::filter::BloomFilterBuilder builder(10, 456);
     std::vector<std::string> keys;
@@ -113,6 +129,7 @@ int main() {
         TestNoFalseNegatives();
         TestBatchAndRawHash();
         TestFalsePositiveRateIsBounded();
+        TestProbeDeltaNeverStalls();
         TestConcurrentQueries();
         std::cout << "infra_filter_tests: PASS\n";
         return 0;

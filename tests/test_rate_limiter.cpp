@@ -28,6 +28,15 @@ struct ManualClock final {
     inline static std::atomic<rep> ticks{0};
 };
 
+bool WaitForPendingExact(
+    const infra::execution::RateLimiter& limiter, std::size_t expected) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (limiter.PendingRequests() != expected && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::yield();
+    }
+    return limiter.PendingRequests() == expected;
+}
+
 bool WaitForPending(
     const infra::execution::RateLimiter& limiter,
     std::size_t expected) {
@@ -153,6 +162,49 @@ void TestIncreasingRateWakesAndRefillsWaiter() {
     INFRA_CHECK(limiter.PendingRequests() == 0);
 }
 
+void TestCancellationRemovesNonHeadWaiter() {
+    infra::execution::RateLimiter limiter(1);
+    std::stop_source middle_stop;
+    infra::Status first_result;
+    infra::Status middle_result;
+    infra::Status last_result;
+
+    // Enqueue in a controlled order so the stopped waiter is guaranteed to be
+    // between two live requests (FIFO order is enqueue order, not thread start).
+    std::thread first([&] {
+        first_result = limiter.Acquire(100000, {});
+    });
+    const bool first_enqueued = WaitForPendingExact(limiter, 1);
+
+    std::thread middle([&] {
+        middle_result = limiter.Acquire(100000, middle_stop.get_token());
+    });
+    const bool middle_enqueued = WaitForPendingExact(limiter, 2);
+
+    std::thread last([&] {
+        last_result = limiter.Acquire(100000, {});
+    });
+    const bool last_enqueued = WaitForPendingExact(limiter, 3);
+
+    middle_stop.request_stop();
+    const bool middle_removed = WaitForPendingExact(limiter, 2);
+    limiter.SetRate(0);
+
+    first.join();
+    middle.join();
+    last.join();
+
+    INFRA_CHECK(first_enqueued);
+    INFRA_CHECK(middle_enqueued);
+    INFRA_CHECK(last_enqueued);
+    INFRA_CHECK(middle_removed);
+    INFRA_CHECK(first_result.has_value());
+    INFRA_CHECK(!middle_result.has_value());
+    INFRA_CHECK(middle_result.error().code == infra::Errc::cancelled);
+    INFRA_CHECK(last_result.has_value());
+    INFRA_CHECK(limiter.PendingRequests() == 0);
+}
+
 void TestFifoAndTryAcquireDoesNotBypass() {
     // The head request needs many more tokens. A later one-byte request must not
     // use the partially replenished budget while the head request is still queued.
@@ -208,6 +260,7 @@ int main() {
         TestDynamicRateUnblocksWaiter();
         TestIncreasingRateWakesAndRefillsWaiter();
         TestCancellationRemovesWaiter();
+        TestCancellationRemovesNonHeadWaiter();
         TestFifoAndTryAcquireDoesNotBypass();
         std::cout << "infra_execution_tests: PASS\n";
         return 0;

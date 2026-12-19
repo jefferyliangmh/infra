@@ -91,10 +91,12 @@ A release is initiated only by pushing a tag matching `v*`. The workflow:
 
 1. Verifies that the tag exactly matches `project(infra VERSION ...)` in
    `CMakeLists.txt`.
-2. Builds Release artifacts and runs the full CTest suite on Linux and Windows.
+2. Builds native Release artifacts and runs the full CTest suite on Linux
+   x86_64 and Windows x64.
 3. Installs the package and builds/runs the downstream consumer against the
-   installed tree on each platform.
-4. Creates a platform-specific archive and SHA-256 checksum.
+   installed tree on both supported x64 targets.
+4. Creates an OS-specific tar/zip archive and a matching SHA-256 checksum
+   manifest.
 5. Creates a GitHub Release with generated release notes and attaches both
    platform packages and checksums.
 

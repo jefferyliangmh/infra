@@ -1,5 +1,8 @@
 #include "infra/cache/sharded_lru_cache.hpp"
 #include "infra/concurrency/thread_pool.hpp"
+#include "infra/concurrency/mpsc_queue.hpp"
+#include "infra/concurrency/epoch_domain.hpp"
+#include "infra/concurrency/snapshot_store.hpp"
 #include "infra/containers/skip_list.hpp"
 #include "infra/execution/rate_limiter.hpp"
 
@@ -11,6 +14,7 @@
 #include <cstdint>
 #include <exception>
 #include <iostream>
+#include <latch>
 #include <memory>
 #include <stdexcept>
 #include <stop_token>
@@ -224,6 +228,186 @@ void SoakCache(std::chrono::seconds duration) {
               << ",charge=" << cache.TotalCharge() << '\n';
 }
 
+
+
+void SoakEpoch(std::chrono::seconds duration) {
+    struct Node final {
+        explicit Node(std::uint64_t current) noexcept : value(current) {}
+        std::uint64_t value;
+    };
+
+    infra::concurrency::EpochDomain domain;
+    std::atomic<Node*> current{new Node(1)};
+    std::atomic<bool> stop{false};
+    std::atomic<bool> failed{false};
+    std::atomic<std::uint64_t> reads{0};
+    std::atomic<std::uint64_t> reclaimed{0};
+    std::vector<std::thread> readers;
+    readers.reserve(4);
+    std::latch readers_started{4};
+
+    for (std::size_t i = 0; i < 4; ++i) {
+        readers.emplace_back([&] {
+            auto registered = domain.RegisterParticipant();
+            if (!registered) {
+                failed.store(true, std::memory_order_relaxed);
+                readers_started.count_down();
+                return;
+            }
+            auto participant = std::move(*registered);
+            bool announced_start = false;
+            while (!stop.load(std::memory_order_acquire)) {
+                auto entered = participant.Enter();
+                if (!entered) {
+                    failed.store(true, std::memory_order_relaxed);
+                    break;
+                }
+                auto guard = std::move(*entered);
+                Node* node = current.load(std::memory_order_acquire);
+                if (node == nullptr || node->value == 0)
+                    failed.store(true, std::memory_order_relaxed);
+                reads.fetch_add(1, std::memory_order_relaxed);
+                if (!announced_start) {
+                    announced_start = true;
+                    readers_started.count_down();
+                }
+            }
+            if (!announced_start) readers_started.count_down();
+        });
+    }
+    readers_started.wait();
+
+    const auto deadline = Clock::now() + duration;
+    std::uint64_t value = 1;
+    while (Clock::now() < deadline) {
+        Node* replacement = new Node(++value);
+        Node* previous = current.exchange(replacement, std::memory_order_acq_rel);
+        const auto retired = domain.Retire([previous, &reclaimed]() noexcept {
+            delete previous;
+            reclaimed.fetch_add(1, std::memory_order_relaxed);
+        });
+        Check(retired.has_value(), "EpochDomain retirement failed during soak");
+        (void)domain.Collect();
+    }
+
+    stop.store(true, std::memory_order_release);
+    for (auto& reader : readers) reader.join();
+    Node* last = current.exchange(nullptr, std::memory_order_acq_rel);
+    Check(domain.Retire([last, &reclaimed]() noexcept {
+        delete last;
+        reclaimed.fetch_add(1, std::memory_order_relaxed);
+    }).has_value(), "EpochDomain final retirement failed");
+    Check(domain.Synchronize().has_value(),
+          "EpochDomain failed to pass its quiescent-state barrier");
+    Check(!failed.load(std::memory_order_relaxed),
+          "EpochDomain concurrent read/retire invariant failed");
+    Check(domain.PendingRetirements() == 0,
+          "EpochDomain retained retired objects after synchronize");
+    std::cout << "epoch_qsbr,reads=" << reads.load()
+              << ",reclaimed=" << reclaimed.load()
+              << ",pending=" << domain.PendingRetirements() << '\n';
+}
+
+void SoakMpsc(std::chrono::seconds duration) {
+    constexpr std::size_t producer_count = 4;
+    infra::concurrency::BoundedMpscQueue<std::uint64_t> queue(1024);
+    std::atomic<std::uint64_t> accepted{0};
+    std::atomic<std::uint64_t> consumed{0};
+    std::atomic<bool> producers_done{false};
+    std::atomic<bool> failed{false};
+    const auto deadline = Clock::now() + duration;
+
+    std::thread consumer([&] {
+        while (!producers_done.load(std::memory_order_acquire) ||
+               consumed.load(std::memory_order_relaxed) <
+                   accepted.load(std::memory_order_acquire)) {
+            auto value = queue.TryPop();
+            if (value) consumed.fetch_add(1, std::memory_order_relaxed);
+            else std::this_thread::yield();
+        }
+    });
+
+    std::vector<std::thread> producers;
+    producers.reserve(producer_count);
+    for (std::size_t producer = 0; producer < producer_count; ++producer) {
+        producers.emplace_back([&, producer] {
+            std::uint64_t sequence = static_cast<std::uint64_t>(producer) << 48;
+            while (Clock::now() < deadline) {
+                const auto value = sequence++;
+                auto pushed = queue.TryPush(value);
+                if (pushed) accepted.fetch_add(1, std::memory_order_release);
+                else if (pushed.error().code == infra::Errc::queue_full)
+                    std::this_thread::yield();
+                else {
+                    failed.store(true, std::memory_order_relaxed);
+                    break;
+                }
+            }
+        });
+    }
+    for (auto& producer : producers) producer.join();
+    producers_done.store(true, std::memory_order_release);
+    consumer.join();
+
+    Check(!failed.load(std::memory_order_relaxed),
+          "MPSC producer encountered an unexpected error");
+    Check(consumed.load(std::memory_order_relaxed) ==
+              accepted.load(std::memory_order_relaxed),
+          "MPSC accepted/consumed accounting mismatch");
+    Check(queue.ApproximateSize() == 0,
+          "MPSC queue retained values after producers stopped");
+    std::cout << "mpsc,accepted=" << accepted.load()
+              << ",consumed=" << consumed.load() << '\n';
+}
+
+void SoakSnapshots(std::chrono::seconds duration) {
+    infra::concurrency::SnapshotStore<std::uint64_t> store(0);
+    std::atomic<bool> stop_readers{false};
+    std::atomic<bool> failed{false};
+    std::atomic<std::uint64_t> publications{0};
+    std::atomic<std::uint64_t> reads{0};
+    std::vector<std::jthread> readers;
+    readers.reserve(4);
+
+    for (std::size_t i = 0; i < 4; ++i) {
+        readers.emplace_back([&] {
+            std::uint64_t last_version = 0;
+            while (!stop_readers.load(std::memory_order_acquire)) {
+                const auto snapshot = store.Read();
+                if (snapshot.Version() < last_version ||
+                    snapshot.Version() != snapshot.Value() + 1)
+                    failed.store(true, std::memory_order_relaxed);
+                last_version = snapshot.Version();
+                reads.fetch_add(1, std::memory_order_relaxed);
+            }
+        });
+    }
+
+    const auto deadline = Clock::now() + duration;
+    std::uint64_t value = 0;
+    while (Clock::now() < deadline) {
+        auto published = store.Publish(++value);
+        if (!published) {
+            failed.store(true, std::memory_order_relaxed);
+            break;
+        }
+        publications.fetch_add(1, std::memory_order_relaxed);
+    }
+    stop_readers.store(true, std::memory_order_release);
+    readers.clear();
+
+    const auto final = store.Read();
+    Check(!failed.load(std::memory_order_relaxed),
+          "SnapshotStore reader observed an inconsistent version");
+    Check(final.Version() == publications.load(std::memory_order_relaxed) + 1,
+          "SnapshotStore version counter mismatch");
+    Check(final.Value() == publications.load(std::memory_order_relaxed),
+          "SnapshotStore published value mismatch");
+    std::cout << "snapshot_rcu,published=" << publications.load()
+              << ",reads=" << reads.load()
+              << ",version=" << final.Version() << '\n';
+}
+
 void SoakSkipList(std::chrono::seconds duration) {
     constexpr std::uint64_t kKeys = 4096;
     infra::containers::SkipList<std::uint64_t, std::uint64_t> list;
@@ -298,6 +482,9 @@ int main(int argc, char** argv) {
         SoakRateLimiter(config.duration);
         SoakCache(config.duration);
         SoakSkipList(config.duration);
+        SoakMpsc(config.duration);
+        SoakSnapshots(config.duration);
+        SoakEpoch(config.duration);
         std::cout << "infra_soak_tests: PASS\n";
         return 0;
     } catch (const std::exception& exception) {

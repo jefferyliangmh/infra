@@ -4,7 +4,9 @@
 #include <cstddef>
 #include <cstring>
 
-#if (defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)) && \
+#if defined(__aarch64__) || defined(_M_ARM64)
+#define INFRA_CRC32C_HAS_SSE42 0
+#elif (defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)) && \
     (defined(__GNUC__) || defined(__clang__) || defined(_MSC_VER))
 #define INFRA_CRC32C_HAS_SSE42 1
 #include <nmmintrin.h>
@@ -100,7 +102,10 @@ CRC32C::ImplFn CRC32C::Resolve() noexcept {
 }
 
 Crc32cBackend CRC32C::EffectiveBackend() noexcept {
-    return Resolve() == &ComputeHardware
+    // Do not infer the selected backend from function-pointer identity:
+    // link-time identical-code folding can merge the software-only stubs
+    // on architectures where SSE4.2 is not compiled in.
+    return HardwareAvailable()
         ? Crc32cBackend::hardware_sse42
         : Crc32cBackend::software;
 }
@@ -110,7 +115,7 @@ CRC32C::Value CRC32C::ComputeSoftwareImpl(
     return ExtendSoftware(previous_crc, input);
 }
 
-#if defined(__GNUC__) || defined(__clang__)
+#if INFRA_CRC32C_HAS_SSE42 && (defined(__GNUC__) || defined(__clang__))
 __attribute__((target("sse4.2")))
 #endif
 CRC32C::Value CRC32C::ComputeHardware(

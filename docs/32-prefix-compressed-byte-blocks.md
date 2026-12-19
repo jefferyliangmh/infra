@@ -25,3 +25,11 @@ This is a generic sorted byte-key block primitive. It does not define SSTable tr
 ## Concurrency
 
 Builder and reader instances are not internally synchronized. A validated reader is immutable and may be shared for concurrent lookups if each caller uses separate output objects.
+
+
+## Builder exception safety
+
+Add reserves the entry buffer, restart-offset buffer, and previous-key buffer
+before appending any bytes or advancing ordering/restart state. A capacity or
+allocation failure therefore leaves the logical block contents and previous-key
+state unchanged. Boolean validation failures also leave the builder unchanged.

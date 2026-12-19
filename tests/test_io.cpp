@@ -15,6 +15,10 @@
 #include <thread>
 #include <vector>
 
+#if defined(__linux__)
+#include <sys/stat.h>
+#endif
+
 namespace {
 class TemporaryDirectory final {
 public:
@@ -147,6 +151,10 @@ void TestFileHandlesAndRandomAccess() {
     INFRA_CHECK(appender->Append(infra::AsBytes("!")));
     INFRA_CHECK(appender->Sync());
     INFRA_CHECK(appender->Size() == 7);
+
+    // Reader length is a snapshot from OpenRead, even after another handle appends.
+    INFRA_CHECK(reader->Size() == 6);
+    INFRA_CHECK(ReadAll(*reader) == "abXYef");
 }
 
 void TestPathOperationsAndDirectoryDurability() {
@@ -201,8 +209,13 @@ void TestPathOperationsAndDirectoryDurability() {
     INFRA_CHECK(link_exists && *link_exists);
     auto link_size = file_system.FileSize(link_path);
     INFRA_CHECK(link_size && *link_size == 7);
+    auto link_reader = file_system.OpenRead(link_path);
+    INFRA_CHECK(link_reader);
+    INFRA_CHECK(ReadAll(**link_reader) == "payload");
 
     INFRA_CHECK(file_system.TruncateFile(destination, 3));
+    auto linked_size_after_truncate = file_system.FileSize(link_path);
+    INFRA_CHECK(linked_size_after_truncate && *linked_size_after_truncate == 3);
     auto truncated_size = file_system.FileSize(destination);
     INFRA_CHECK(truncated_size && *truncated_size == 3);
 
@@ -297,6 +310,36 @@ void TestConcurrentAppendPerHandle() {
     INFRA_CHECK(std::all_of(data.begin(), data.end(), [](char value) { return value == 'x'; }));
 }
 
+void TestInvalidWriteModeIsRejectedWithoutMutation() {
+    TemporaryDirectory temporary;
+    infra::io::NativeFileSystem file_system;
+    const auto path = temporary.Path() / "mode-validation.bin";
+    auto writer_result = file_system.OpenWrite(path, infra::io::WriteMode::truncate);
+    INFRA_CHECK(writer_result);
+    auto writer = std::move(*writer_result);
+    INFRA_CHECK(writer->Append(infra::AsBytes("preserve")));
+    INFRA_CHECK(writer->Sync());
+    writer.reset();
+    const auto invalid = file_system.OpenWrite(path, static_cast<infra::io::WriteMode>(99));
+    INFRA_CHECK(!invalid);
+    INFRA_CHECK(invalid.error().code == infra::Errc::invalid_argument);
+    auto reader = file_system.OpenRead(path);
+    INFRA_CHECK(reader);
+    INFRA_CHECK(ReadAll(**reader) == "preserve");
+}
+
+#if defined(__linux__)
+void TestFifoOpenDoesNotBlockAndIsRejected() {
+    TemporaryDirectory temporary;
+    infra::io::NativeFileSystem file_system;
+    const auto fifo = temporary.Path() / "input.fifo";
+    INFRA_CHECK(::mkfifo(fifo.c_str(), 0600) == 0);
+    const auto result = file_system.OpenRead(fifo);
+    INFRA_CHECK(!result);
+    INFRA_CHECK(result.error().code == infra::Errc::invalid_argument);
+}
+#endif
+
 void TestInterprocessLockContract() {
     TemporaryDirectory temporary;
     infra::io::NativeFileSystem file_system;
@@ -311,8 +354,10 @@ void TestInterprocessLockContract() {
     INFRA_CHECK(second.error().code == infra::Errc::busy);
 
     INFRA_CHECK(first->Release());
+    INFRA_CHECK(first->Release()); // Release is idempotent.
     auto third = file_system.AcquireExclusive(lock_path);
     INFRA_CHECK(third);
+    INFRA_CHECK((*third)->Release());
     INFRA_CHECK((*third)->Release());
 }
 } // namespace
@@ -322,6 +367,10 @@ int main() {
         TestFileHandlesAndRandomAccess();
         TestPathOperationsAndDirectoryDurability();
         TestMissingFilesAndErrorPropagation();
+        TestInvalidWriteModeIsRejectedWithoutMutation();
+#if defined(__linux__)
+        TestFifoOpenDoesNotBlockAndIsRejected();
+#endif
         TestConcurrentAppendPerHandle();
         TestInterprocessLockContract();
         std::cout << "infra_io_tests: PASS\n";

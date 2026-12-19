@@ -69,10 +69,22 @@ target_compile_features(infra_concurrency INTERFACE cxx_std_23)
 
 if(WIN32)
     set(INFRA_NATIVE_IO_SOURCE src/platform/windows/native_file_system.cpp)
-elseif(UNIX)
+elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     set(INFRA_NATIVE_IO_SOURCE src/platform/posix/native_file_system.cpp)
 else()
-    message(FATAL_ERROR "infra::io currently supports Windows and POSIX platforms")
+    message(FATAL_ERROR "infra currently supports only Linux and Windows")
+endif()
+
+if(WIN32)
+    set(INFRA_NATIVE_ASYNC_IO_SOURCE src/platform/windows/iocp_async_io.cpp)
+    set(INFRA_NATIVE_ASYNC_USES_LIBURING OFF)
+elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    find_package(PkgConfig REQUIRED)
+    pkg_check_modules(LIBURING REQUIRED IMPORTED_TARGET liburing>=2.5)
+    set(INFRA_NATIVE_ASYNC_IO_SOURCE src/platform/linux/io_uring_async_io.cpp)
+    set(INFRA_NATIVE_ASYNC_USES_LIBURING ON)
+else()
+    message(FATAL_ERROR "infra currently supports only Linux and Windows")
 endif()
 
 add_library(infra_io STATIC ${INFRA_NATIVE_IO_SOURCE})
@@ -84,6 +96,30 @@ target_include_directories(infra_io PUBLIC
 target_link_libraries(infra_io PUBLIC infra::core Threads::Threads)
 target_compile_features(infra_io PUBLIC cxx_std_23)
 set_target_properties(infra_io PROPERTIES
+    CXX_STANDARD 23 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
+
+add_library(infra_async_io INTERFACE)
+add_library(infra::async_io ALIAS infra_async_io)
+set_target_properties(infra_async_io PROPERTIES EXPORT_NAME async_io)
+target_link_libraries(infra_async_io INTERFACE infra::io infra::concurrency)
+target_compile_features(infra_async_io INTERFACE cxx_std_23)
+
+add_library(infra_native_async_io STATIC
+    src/platform/native_async_io.cpp
+    ${INFRA_NATIVE_ASYNC_IO_SOURCE})
+add_library(infra::native_async_io ALIAS infra_native_async_io)
+set_target_properties(infra_native_async_io PROPERTIES EXPORT_NAME native_async_io)
+target_include_directories(infra_native_async_io PUBLIC
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+    $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>)
+target_include_directories(infra_native_async_io PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/platform)
+target_link_libraries(infra_native_async_io PUBLIC infra::core Threads::Threads)
+if(INFRA_NATIVE_ASYNC_USES_LIBURING)
+    target_link_libraries(infra_native_async_io PUBLIC PkgConfig::LIBURING)
+endif()
+target_compile_features(infra_native_async_io PUBLIC cxx_std_23)
+set_target_properties(infra_native_async_io PROPERTIES
     CXX_STANDARD 23 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
 
 add_library(infra_observability STATIC src/observability/logger.cpp)
@@ -174,7 +210,7 @@ add_library(infra_all INTERFACE)
 add_library(infra::infra ALIAS infra_all)
 set_target_properties(infra_all PROPERTIES EXPORT_NAME infra)
 target_link_libraries(infra_all INTERFACE
-    infra::core infra::memory infra::concurrency infra::io infra::observability infra::execution infra::codec infra::hash infra::filter infra::cache infra::containers infra::compression infra::encoding)
+    infra::core infra::memory infra::concurrency infra::io infra::async_io infra::native_async_io infra::observability infra::execution infra::codec infra::hash infra::filter infra::cache infra::containers infra::compression infra::encoding)
 target_compile_features(infra_all INTERFACE cxx_std_23)
 
 if(INFRA_BUILD_TESTS)
@@ -192,7 +228,16 @@ if(INFRA_BUILD_TESTS)
     infra_add_component_test(infra_core_tests infra::core tests/test_core.cpp)
     infra_add_component_test(infra_memory_tests infra::memory tests/test_arena.cpp)
     infra_add_component_test(infra_concurrency_tests infra::concurrency tests/test_thread_pool.cpp)
+    infra_add_component_test(infra_mpsc_tests infra::concurrency tests/test_mpsc.cpp)
+    infra_add_component_test(infra_snapshot_tests infra::concurrency tests/test_snapshot_store.cpp)
+    infra_add_component_test(infra_epoch_domain_tests infra::concurrency tests/test_epoch_domain.cpp)
     infra_add_component_test(infra_io_tests infra::io tests/test_io.cpp)
+    infra_add_component_test(infra_crash_recovery_tests infra::io tests/test_crash_recovery.cpp)
+    infra_add_component_test(infra_async_io_tests infra::async_io tests/test_async_io.cpp)
+    infra_add_component_test(infra_native_async_io_tests infra::native_async_io tests/test_native_async_io.cpp)
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        set_tests_properties(infra_native_async_io_tests PROPERTIES SKIP_RETURN_CODE 77)
+    endif()
     infra_add_component_test(infra_observability_tests infra::observability tests/test_observability.cpp)
     infra_add_component_test(infra_trace_context_tests infra::observability tests/test_trace_context.cpp)
     infra_add_component_test(infra_tracing_tests infra::observability tests/test_tracing.cpp)
@@ -205,6 +250,7 @@ if(INFRA_BUILD_TESTS)
     infra_add_component_test(infra_compression_tests infra::compression tests/test_compression_registry.cpp)
     infra_add_component_test(infra_encoding_tests infra::encoding tests/test_byte_codec.cpp)
     infra_add_component_test(infra_integration_tests infra::infra tests/test_integration.cpp)
+    infra_add_component_test(infra_production_workload_tests infra::infra tests/test_production_workload.cpp)
 
     add_subdirectory(tests/api)
 endif()
@@ -221,7 +267,7 @@ if(INFRA_BUILD_EXAMPLES)
 endif()
 
 install(DIRECTORY include/ DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
-install(TARGETS infra_core infra_memory infra_concurrency infra_io infra_observability infra_execution infra_codec infra_hash infra_filter infra_cache infra_containers infra_compression infra_encoding infra_all
+install(TARGETS infra_core infra_memory infra_concurrency infra_io infra_async_io infra_native_async_io infra_observability infra_execution infra_codec infra_hash infra_filter infra_cache infra_containers infra_compression infra_encoding infra_all
     EXPORT infraTargets)
 install(EXPORT infraTargets FILE infraTargets.cmake NAMESPACE infra::
     DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/infra)
@@ -245,6 +291,25 @@ if(INFRA_BUILD_BENCHMARKS)
     target_link_libraries(infra_workload_benchmarks PRIVATE infra::infra)
     target_compile_features(infra_workload_benchmarks PRIVATE cxx_std_23)
     set_target_properties(infra_workload_benchmarks PROPERTIES
+        CXX_STANDARD 23 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
+
+    add_executable(infra_business_workload_benchmarks benchmarks/infra_business_workload_benchmarks.cpp)
+    target_link_libraries(infra_business_workload_benchmarks PRIVATE infra::infra)
+    target_compile_features(infra_business_workload_benchmarks PRIVATE cxx_std_23)
+    set_target_properties(infra_business_workload_benchmarks PROPERTIES
+        CXX_STANDARD 23 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
+
+    add_executable(infra_concurrency_benchmarks benchmarks/infra_concurrency_benchmarks.cpp)
+    target_link_libraries(infra_concurrency_benchmarks PRIVATE infra::infra)
+    target_compile_features(infra_concurrency_benchmarks PRIVATE cxx_std_23)
+    set_target_properties(infra_concurrency_benchmarks PROPERTIES
+        CXX_STANDARD 23 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
+
+    add_executable(infra_core_contention_benchmarks
+        benchmarks/infra_core_contention_benchmarks.cpp)
+    target_link_libraries(infra_core_contention_benchmarks PRIVATE infra::infra)
+    target_compile_features(infra_core_contention_benchmarks PRIVATE cxx_std_23)
+    set_target_properties(infra_core_contention_benchmarks PROPERTIES
         CXX_STANDARD 23 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
 endif()
 
@@ -274,6 +339,9 @@ if(INFRA_BUILD_FUZZERS)
     infra_add_fuzzer(infra_fuzz_compression_registry
         fuzz/fuzz_compression_registry.cpp
         src/compression/registry.cpp)
+    infra_add_fuzzer(infra_fuzz_skip_list fuzz/fuzz_skip_list.cpp)
+    infra_add_fuzzer(infra_fuzz_sharded_lru_cache fuzz/fuzz_sharded_lru_cache.cpp)
+    infra_add_fuzzer(infra_fuzz_bloom_filter fuzz/fuzz_bloom_filter.cpp)
 endif()
 
 option(INFRA_BUILD_SOAK_TESTS "Build bounded concurrency soak tests" OFF)

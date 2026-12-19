@@ -18,7 +18,7 @@
 
 ## 2. 路径和错误
 
-- API 使用 `std::filesystem::path`，由调用方按目标平台的 native path 规则构造路径。
+- API 使用 `std::filesystem::path`，由调用方按目标平台的 native path 规则构造路径。NativeFileSystem 的 OpenRead/OpenWrite 只接受 regular file；特殊文件（如 FIFO）返回 `Errc::invalid_argument`。Linux OpenRead 在检查类型前以 nonblocking 方式打开，避免因 FIFO 缺少 writer 而阻塞。
 - 文件不存在由 `Errc::not_found` 表示；存在性查询返回 `Result<bool>`，权限/I/O 错误不会被吞成 false。
 - 权限拒绝、锁冲突、平台不支持、偏移越界分别使用独立错误码。
 - Error 同时保留诊断文本和系统 `std::error_code`；上层不得只看文本做错误分支。
@@ -35,7 +35,7 @@
 
 - 每个 writer 句柄内部串行化 WriteAt、Append、Flush、Sync 和 Size。
 - Append 只保证同一句柄内的追加顺序；两个独立打开的 append writer 不承诺跨句柄原子追加。
-- OpenWrite(truncate) 会截断现有文件；OpenWrite(append) 保留数据并将逻辑追加偏移初始化为打开时长度。
+- OpenWrite(truncate) 会截断现有文件；OpenWrite(append) 保留数据并将逻辑追加偏移初始化为打开时长度。未知 `WriteMode` 枚举值返回 `Errc::invalid_argument`，不会打开或修改目标文件。
 - WriteAt/Append 会循环处理短写，直到全部写完或遇到错误。错误时可能已有前缀写入；接口不承诺回滚。
 - Flush 只排空组件用户态缓冲到 OS，不承诺稳定存储；当前 NativeFileSystem 不做额外用户态缓冲，因此 Flush 是 no-op。
 - Sync 请求同步文件数据和所需元数据（POSIX fsync / Windows FlushFileBuffers）。它是持久性请求，不承诺绕过设备固件不诚实的写缓存。
@@ -79,3 +79,55 @@
 ## 9. 不在本批范围内
 
 异步 I/O、内存映射、目录递归删除、符号链接策略、文件 watcher、权限/ACL 配置、预分配、直接 I/O、跨卷复制、目录树原子发布和硬实时持久性承诺暂不提供。它们必须按真实调用需求单独设计。
+
+
+## 10. Crash consistency and durable replacement protocol
+
+For a single-file replacement that must preserve the previous complete version
+until the replacement is published, use a staging file in the destination
+directory (and therefore on the same filesystem/volume):
+
+1. Create/truncate the staging file and write the complete framed payload.
+2. Call `Sync()` on the staging file and propagate any error. Close the staging
+   writer before publishing when practical.
+3. Call `AtomicReplace(stage, destination)`. Do not implement a cross-volume
+   copy-and-delete fallback; the atomic contract is same-filesystem/volume only.
+4. Call `SyncDirectory(destination.parent_path())`. If source and destination
+   are in different directories on the same filesystem, also sync the source
+   parent directory because the rename removes the source directory entry.
+5. Treat `DirectorySyncResult::not_supported` as an explicit durability
+   downgrade, not as success. The application must either reject the commit or
+   apply a documented weaker durability policy.
+
+The expected recovery states are:
+
+- Before replacement: the destination remains the previous complete version;
+  an unreferenced staging file may remain and can be removed during recovery.
+- After replacement but before successful destination-directory sync: the new
+  version is visible to live processes, but the post-power-loss namespace
+  outcome is not guaranteed by this interface.
+- After file Sync, AtomicReplace, and successful parent-directory Sync: the
+  library has issued the platform durability requests in the required order.
+  This is the strongest guarantee exposed here, not a promise against dishonest
+  device caches, controller/firmware bugs, remote filesystem semantics,
+  hypervisor behavior, or hardware failure.
+
+Platform notes:
+
+- Linux uses `fsync(file)`, same-filesystem `rename()`, and
+  `fsync(parent-directory)`. A filesystem may reject directory fsync; the
+  backend reports `not_supported` only for explicitly recognized unsupported
+  errors and propagates other failures.
+- Windows uses `FlushFileBuffers(file)` and
+  `MoveFileExW(..., MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)`.
+  Directory `FlushFileBuffers` is attempted; a documented unsupported result
+  is returned as `not_supported`. A successful file flush and write-through
+  rename are not a universal hardware power-loss guarantee.
+- Network filesystems, container overlay filesystems, virtual disks, and
+  storage devices with volatile write caches require deployment-specific
+  validation. The library does not claim uniform crash durability across them.
+
+A child-process termination/reopen test validates application-level transaction
+ordering and resource cleanup after process exit. It is not a power-cut test:
+only VM/device power interruption or an equivalent storage fault-injection
+environment can establish post-power-loss behavior for a particular deployment.

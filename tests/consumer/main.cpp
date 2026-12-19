@@ -1,4 +1,9 @@
 #include <infra/concurrency/thread_pool.hpp>
+#include <infra/concurrency/mpsc_queue.hpp>
+#include <infra/concurrency/epoch_domain.hpp>
+#include <infra/concurrency/snapshot_store.hpp>
+#include <infra/io/async_io_service.hpp>
+#include <infra/io/native_async_io_service.hpp>
 #include <infra/codec/crc32c.hpp>
 #include <infra/hash/xxh64.hpp>
 #include <infra/filter/bloom_filter.hpp>
@@ -11,6 +16,7 @@
 #include <infra/observability/metrics.hpp>
 
 #include <atomic>
+#include <cstdint>
 #include <chrono>
 #include <filesystem>
 #include <iostream>
@@ -32,6 +38,34 @@ int main() {
     if (!pool.Submit([&value] { value.store(23, std::memory_order_relaxed); })) return 2;
     if (!pool.Shutdown()) return 3;
     if (value.load(std::memory_order_relaxed) != 23) return 4;
+
+    infra::concurrency::BoundedMpscQueue<std::uint64_t> mpsc(8);
+    if (!mpsc.TryPush(std::uint64_t{23})) return 20;
+    const auto item = mpsc.TryPop();
+    if (!item || *item != 23) return 21;
+
+    infra::concurrency::SnapshotStore<std::uint64_t> snapshots(23);
+    if (!snapshots.Publish(24)) return 22;
+    if (snapshots.Read().Value() != 24) return 23;
+
+    infra::io::AsyncIoService async_io({1, 8});
+    if (!async_io.Shutdown()) return 24;
+
+    infra::concurrency::EpochDomain epochs;
+    auto participant = epochs.RegisterParticipant();
+    if (!participant) return 25;
+    {
+        auto guard = participant->Enter();
+        if (!guard) return 26;
+    }
+    if (!epochs.Synchronize()) return 27;
+
+    auto native_async = infra::io::NativeAsyncIoService::Create({16, 1});
+    if (native_async) {
+        if (!(*native_async)->Shutdown()) return 28;
+    } else if (native_async.error().code != infra::Errc::not_supported) {
+        return 29;
+    }
 
     const auto checksum = infra::codec::CRC32C::Compute(infra::AsBytes("123456789"));
     if (checksum != 0xE3069283u) return 15;

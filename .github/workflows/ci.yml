@@ -8,53 +8,94 @@ on:
   pull_request:
   workflow_dispatch:
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 permissions:
+  actions: write
   contents: read
 
 jobs:
+  cancel-superseded:
+    name: Cancel superseded PR runs
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Cancel older runs for this PR branch
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_BRANCH: ${{ github.head_ref }}
+          WORKFLOW_NAME: ${{ github.workflow }}
+          CURRENT_RUN_ID: ${{ github.run_id }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          if [ "$EVENT_NAME" != "pull_request" ]; then
+            exit 0
+          fi
+          run_ids="$(gh run list --repo "$GITHUB_REPOSITORY" --branch "$PR_BRANCH" --workflow "$WORKFLOW_NAME" --event "$EVENT_NAME" --limit 100 --json databaseId,status --jq '.[] | select(.status != "completed") | .databaseId')"
+          for run_id in $run_ids; do
+            if [ "$run_id" != "$CURRENT_RUN_ID" ]; then
+              gh run cancel "$run_id" --repo "$GITHUB_REPOSITORY" || true
+            fi
+          done
   build:
+    needs: cancel-superseded
     name: 'Build (${{ matrix.name }})'
     strategy:
       fail-fast: false
       matrix:
         include:
-          - name: Linux GCC
+          - name: Linux GCC x64
             os: ubuntu-latest
             compiler: g++
-          - name: Linux Clang
+            arch: ""
+          - name: Linux Clang x64
             os: ubuntu-latest
             compiler: clang++
-          - name: Windows MSVC
+            arch: ""
+          - name: Windows MSVC x64
             os: windows-latest
             compiler: msvc
+            arch: x64
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+      - name: Install Linux io_uring dependency
+        if: runner.os != 'Windows'
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y liburing-dev pkg-config
       - name: Clean build directory
         run: cmake -E rm -rf build
       - name: Configure (Unix)
         if: runner.os != 'Windows'
-        run: cmake -S . -B build -DCMAKE_CXX_COMPILER=${{ matrix.compiler }} -DCMAKE_BUILD_TYPE=Release -DINFRA_BUILD_TESTS=ON -DINFRA_BUILD_EXAMPLES=ON
+        run: cmake -S . -B build -DCMAKE_CXX_COMPILER=${{ env.INFRA_CXX_COMPILER || matrix.compiler }} -DCMAKE_BUILD_TYPE=Release -DINFRA_BUILD_TESTS=ON -DINFRA_BUILD_EXAMPLES=ON
       - name: Configure (Windows)
         if: runner.os == 'Windows'
-        run: cmake -S . -B build -A x64 -DINFRA_BUILD_TESTS=ON -DINFRA_BUILD_EXAMPLES=ON
+        run: cmake -S . -B build -A ${{ matrix.arch }} -DINFRA_BUILD_TESTS=ON -DINFRA_BUILD_EXAMPLES=ON
       - name: Build
         run: cmake --build build --config Release --parallel 2
       - name: Test
         run: ctest --test-dir build -C Release --output-on-failure
       - name: Install package
         run: cmake --install build --config Release --prefix install-prefix
-      - name: Configure installed consumer
-        run: cmake -S tests/consumer -B consumer-build -DCMAKE_PREFIX_PATH=${{ github.workspace }}/install-prefix
+      - name: Configure installed consumer (Unix)
+        if: runner.os != 'Windows'
+        run: cmake -S tests/consumer -B consumer-build -DCMAKE_CXX_COMPILER=${{ env.INFRA_CXX_COMPILER || matrix.compiler }} -DCMAKE_PREFIX_PATH=${{ github.workspace }}/install-prefix
+      - name: Configure installed consumer (Windows)
+        if: runner.os == 'Windows'
+        run: cmake -S tests/consumer -B consumer-build -A ${{ matrix.arch }} -DCMAKE_PREFIX_PATH=${{ github.workspace }}/install-prefix
       - name: Build installed consumer
         run: cmake --build consumer-build --config Release --parallel 2
       - name: Test installed consumer
         run: ctest --test-dir consumer-build -C Release --output-on-failure
       - name: Compiler version
         if: runner.os != 'Windows'
-        run: ${{ matrix.compiler }} --version
+        run: ${{ env.INFRA_CXX_COMPILER || matrix.compiler }} --version
 
   sanitizers:
+    needs: cancel-superseded
     name: 'Sanitizers (${{ matrix.sanitizer }})'
     strategy:
       fail-fast: false
@@ -63,6 +104,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Install Linux io_uring dependency
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y liburing-dev pkg-config
       - name: Clean sanitizer build
         run: cmake -E rm -rf build-sanitizer
       - name: Configure ASan/UBSan
@@ -77,6 +122,7 @@ jobs:
         run: ctest --test-dir build-sanitizer --output-on-failure
 
   static-analysis:
+    needs: cancel-superseded
     name: 'Static analysis (Clang-Tidy)'
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -85,10 +131,29 @@ jobs:
       - name: Install analysis tools
         run: |
           sudo apt-get update
-          sudo apt-get install --no-install-recommends -y clang-tidy ninja-build
+          sudo apt-get install --no-install-recommends -y clang-tidy ninja-build liburing-dev pkg-config
       - name: Configure curated static analysis
         run: cmake --preset analysis
       - name: Build with Clang-Tidy
         run: cmake --build --preset analysis --parallel 2
       - name: Run tests
         run: ctest --preset analysis
+
+
+  native-io-uring:
+    needs: cancel-superseded
+    name: Native io_uring registered resources, multishot and SEND_ZC
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install native I/O dependency
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y liburing-dev pkg-config
+      - name: Configure native async test
+        run: cmake -S . -B build-native -DCMAKE_CXX_COMPILER=g++ -DCMAKE_BUILD_TYPE=Release -DINFRA_BUILD_TESTS=ON -DINFRA_BUILD_EXAMPLES=OFF
+      - name: Build native async test
+        run: cmake --build build-native --target infra_native_async_io_tests --parallel 2
+      - name: Require registered resources, multishot and SEND_ZC integration tests
+        run: sudo ./build-native/infra_native_async_io_tests --require-native

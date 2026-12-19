@@ -30,22 +30,22 @@ ASan/UBSan and TSan options are applied at directory scope so both library imple
 - infra::ByteView, ByteReader, and PrefixBlockReader are borrowed views. Their backing storage must remain alive and stable for the duration of use; PrefixBlockReader::Find returns a borrowed value span.
 - ByteWriter and PrefixBlockBuilder own their accumulated byte storage. A view returned by ByteWriter::View() is invalidated by mutating or releasing the writer.
 - ShardedLRUCache owns cache entries but returns shared_ptr<const Value> handles; a handle remains valid after erase, replacement, or eviction.
-- SkipList owns nodes through its supplied PMR resource. The resource must outlive the list. Snapshot() returns copies and does not expose internal node pointers or iterators.
+- SkipList owns nodes through its supplied PMR resource. The resource must outlive the list. The list serializes its own allocate/deallocate calls so an unsynchronized resource is usable through that list; resource callbacks must not re-enter the same list, and external concurrent users of the same resource must synchronize independently. Snapshot() returns copies and does not expose internal node pointers or iterators.
 - compression::Registry retains registered codecs through shared_ptr<const Codec>. The codec object must honor its own thread-safety contract when the same instance is called concurrently.
 
 ### Concurrency
 
 - CRC32C and XXH64 are stateless and safe for concurrent calls.
 - A finished Bloom filter is immutable and safe for concurrent readers; its builder is single-writer.
-- SkipList serializes mutations and permits concurrent readers using shared_mutex; it is not lock-free or wait-free. Destruction requires exclusive ownership and must not race with any operation.
-- Cache synchronization is per shard. Capacity is divided among shards and unused capacity is not borrowed by other shards.
+- SkipList serializes mutations and permits concurrent readers using shared_mutex; it is not lock-free or wait-free. Compare must be a strict-weak-order comparator whose const call operator is safe for concurrent readers; it runs under the list lock and must not re-enter the same list. Compare exceptions propagate before structural mutation. Key/Value operations and PMR resource callbacks invoked while a list lock is held must not re-enter the same list. Destruction requires exclusive ownership and must not race with any operation.
+- Cache synchronization is per shard. Capacity is divided among shards and unused capacity is not borrowed by other shards. Hash/KeyEqual must be stable, default-constructible, safe for concurrent calls, and must not re-enter the cache; exceptions before the insert commit leave existing entries unchanged.
 - Registry lookup/registration uses a shared mutex. Codec implementations are called after the registry lock is released; custom codecs must independently be safe for concurrent calls if shared by concurrent operations.
 - Byte readers/writers and prefix-block builders/readers do not provide internal synchronization.
 
 ### Exceptions and error reporting
 
 - std::expected reports domain errors from the compression registry; allocation failures and exceptions thrown by custom codec implementations may still propagate.
-- Boolean-returning byte and prefix-block operations report malformed input, bounds, or ordering failures. They are not noexcept where vector growth or output copying can allocate.
+- Boolean-returning byte and prefix-block operations report malformed input, bounds, or ordering failures. They are not noexcept where vector growth or output copying can allocate. ByteWriter reserves each complete field before mutation and supports appending spans borrowed from its own View(); allocation failure leaves logical contents unchanged.
 - Container operations may propagate exceptions from user-provided key/value/comparator/hash operations and memory allocation.
 - Lock acquisition may throw std::system_error. The P3 review removed incorrect noexcept declarations from SkipList::Clear, Size, and Empty, which acquire a shared_mutex, and from RateLimiter::Rate, which acquires its mutex. The SkipList destructor performs cleanup without acquiring a lock; concurrent destruction remains outside the object contract.
 
@@ -174,3 +174,29 @@ A second successful run after the benchmark warning cleanup (workflow run 502600
 | Sharded-LRU lookup, 4,096 entries | 30,000 | 75.30 | 13,280,806 |
 
 The spread between these two hosted runs is itself evidence that CI is a smoke-test environment, not a stable benchmark lab. In particular, Bloom lookup moved in the opposite direction from most other cases. Keep both snapshots as raw observations; do not infer a regression or improvement from them.
+
+
+## P2 core-component rework review (2026-12-19)
+
+The first integrated hardening pass closes three concrete failure-path gaps:
+
+- ShardedLRUCache::Insert stages the LRU node and map node before evicting. Key
+  copy or allocation failure during new insertion no longer discards prior LRU
+  contents; the eviction path follows the stored map iterator and does not
+  repeat Hash/KeyEqual lookups after mutation begins. Clear reserves the complete
+  retirement list before clearing any shard and releases Value objects after all
+  locks are dropped.
+- PrefixBlockBuilder::Add reserves all three affected buffers before appending
+  entry bytes or updating restart/previous-key state. Allocation failure cannot
+  leave a partially appended entry.
+- BloomFilterBuilder::AddBatch checks size arithmetic before reserve and reserves
+  the complete batch before the noexcept hash/append loop.
+- Compression Registry retains its post-return output-size check. A regression
+  test deliberately uses a non-conforming codec to prove oversized output is
+  rejected; this does not protect against allocation performed internally by
+  that codec before it returns.
+
+The existing API constraints below remain: shard capacities are hard partitions,
+stateful hashers are not accepted by the current constructor, Bloom builder
+buffers one hash per inserted key, and custom codecs must enforce their own
+output cap while producing bytes.
