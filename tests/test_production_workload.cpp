@@ -10,6 +10,7 @@
 #include "infra/observability/metrics.hpp"
 #include "infra/observability/tracing.hpp"
 #include "test_support.hpp"
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -29,8 +30,16 @@ ByteView Bytes(std::string_view s) { return {reinterpret_cast<const std::byte*>(
 class TempDir final {
 public:
     TempDir() {
-        path_=std::filesystem::temp_directory_path()/("infra-p6-"+std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
-        std::filesystem::create_directories(path_);
+        static std::atomic<std::uint64_t> sequence{0};
+        const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+        path_ = std::filesystem::temp_directory_path() /
+            ("infra-p6-" + std::to_string(stamp) + "-" +
+             std::to_string(sequence.fetch_add(1, std::memory_order_relaxed)));
+        std::error_code error;
+        if (!std::filesystem::create_directory(path_, error) || error) {
+            throw std::runtime_error(
+                "could not create P6 temporary directory: " + error.message());
+        }
     }
     ~TempDir(){std::error_code ec;std::filesystem::remove_all(path_,ec);}
     const std::filesystem::path& Path()const{return path_;}
@@ -102,10 +111,30 @@ void TestProductionComposition(){
     observability::Counter reads;observability::Histogram latency({100,1000,10000});std::atomic<int> failures{0};
     std::vector<std::thread> threads;
     for(int t=0;t<4;++t)threads.emplace_back([&,t]{
-        for(int n=0;n<256;++n){auto id=static_cast<std::size_t>((n*71+t*17)%count);auto k=Key(id);std::vector<std::byte> found;std::span<const std::byte> value;
+        for(int n=0;n<256;++n){
+            auto id=static_cast<std::size_t>((n*71+t*17)%count);
+            auto k=Key(id);
+            std::vector<std::byte> found;
+            std::span<const std::byte> value;
+
+            // Exercise the IReadableFile concurrency contract directly: all
+            // workers share the same open handle and issue independent ReadAt calls.
+            std::array<std::byte,32> file_slice{};
+            const auto max_offset = bytes.size() - file_slice.size();
+            const auto file_offset = (id * 17u + static_cast<std::size_t>(t)) %
+                (max_offset + 1u);
+            const auto positional = (**r).ReadAt(file_offset, file_slice);
+            if (!positional || *positional != file_slice.size() ||
+                !std::equal(file_slice.begin(), file_slice.end(),
+                    bytes.begin() + static_cast<std::ptrdiff_t>(file_offset))) {
+                failures.fetch_add(1);
+                continue;
+            }
+
             if(!bloom.MightContain(Bytes(k))||index.Find(k)!=id||!block_reader.Find(Bytes(k),&found,&value)||!cache.Lookup(k)){failures.fetch_add(1);continue;}
             encoding::ByteReader vr(value);std::uint16_t ver=0;std::uint64_t rid=0,balance=0;std::uint32_t status=0;std::span<const std::byte> region,note;
-            if(!vr.ReadU16LE(&ver)||!vr.ReadU64LE(&rid)||!vr.ReadU64LE(&balance)||!vr.ReadVarint32(&status)||!vr.ReadLengthPrefixedBytes(32,&region)||!vr.ReadLengthPrefixedBytes(128,&note)||!vr.Empty()||ver!=1||rid!=id||balance!=90000+id*31||status!=id%7||note.size()!=64||std::string_view(reinterpret_cast<const char*>(note.data()),note.size())!=std::string(64,'A'))failures.fetch_add(1);
+            const auto expected_region = "region-" + std::to_string(id % 8u);
+            if(!vr.ReadU16LE(&ver)||!vr.ReadU64LE(&rid)||!vr.ReadU64LE(&balance)||!vr.ReadVarint32(&status)||!vr.ReadLengthPrefixedBytes(32,&region)||!vr.ReadLengthPrefixedBytes(128,&note)||!vr.Empty()||ver!=1||rid!=id||balance!=90000+id*31||status!=id%7||region.size()!=expected_region.size()||std::string_view(reinterpret_cast<const char*>(region.data()),region.size())!=expected_region||note.size()!=64||std::string_view(reinterpret_cast<const char*>(note.data()),note.size())!=std::string(64,'A'))failures.fetch_add(1);
             else{reads.Increment();latency.Observe(n+1);}
         }
     });
