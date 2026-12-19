@@ -13,6 +13,7 @@ set(_infra_component_headers
     "memory|infra/memory/arena.hpp"
     "concurrency|infra/concurrency/thread_pool.hpp"
     "io|infra/io/native_file_system.hpp"
+    "async_io|infra/io/async_io_service.hpp"
     "observability|infra/observability/tracing.hpp"
     "execution|infra/execution/rate_limiter.hpp"
     "codec|infra/codec/crc32c.hpp"

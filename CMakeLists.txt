@@ -86,6 +86,12 @@ target_compile_features(infra_io PUBLIC cxx_std_23)
 set_target_properties(infra_io PROPERTIES
     CXX_STANDARD 23 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
 
+add_library(infra_async_io INTERFACE)
+add_library(infra::async_io ALIAS infra_async_io)
+set_target_properties(infra_async_io PROPERTIES EXPORT_NAME async_io)
+target_link_libraries(infra_async_io INTERFACE infra::io infra::concurrency)
+target_compile_features(infra_async_io INTERFACE cxx_std_23)
+
 add_library(infra_observability STATIC src/observability/logger.cpp)
 add_library(infra::observability ALIAS infra_observability)
 set_target_properties(infra_observability PROPERTIES EXPORT_NAME observability)
@@ -174,7 +180,7 @@ add_library(infra_all INTERFACE)
 add_library(infra::infra ALIAS infra_all)
 set_target_properties(infra_all PROPERTIES EXPORT_NAME infra)
 target_link_libraries(infra_all INTERFACE
-    infra::core infra::memory infra::concurrency infra::io infra::observability infra::execution infra::codec infra::hash infra::filter infra::cache infra::containers infra::compression infra::encoding)
+    infra::core infra::memory infra::concurrency infra::io infra::async_io infra::observability infra::execution infra::codec infra::hash infra::filter infra::cache infra::containers infra::compression infra::encoding)
 target_compile_features(infra_all INTERFACE cxx_std_23)
 
 if(INFRA_BUILD_TESTS)
@@ -192,7 +198,10 @@ if(INFRA_BUILD_TESTS)
     infra_add_component_test(infra_core_tests infra::core tests/test_core.cpp)
     infra_add_component_test(infra_memory_tests infra::memory tests/test_arena.cpp)
     infra_add_component_test(infra_concurrency_tests infra::concurrency tests/test_thread_pool.cpp)
+    infra_add_component_test(infra_mpsc_tests infra::concurrency tests/test_mpsc.cpp)
+    infra_add_component_test(infra_snapshot_tests infra::concurrency tests/test_snapshot_store.cpp)
     infra_add_component_test(infra_io_tests infra::io tests/test_io.cpp)
+    infra_add_component_test(infra_async_io_tests infra::async_io tests/test_async_io.cpp)
     infra_add_component_test(infra_observability_tests infra::observability tests/test_observability.cpp)
     infra_add_component_test(infra_trace_context_tests infra::observability tests/test_trace_context.cpp)
     infra_add_component_test(infra_tracing_tests infra::observability tests/test_tracing.cpp)
@@ -222,7 +231,7 @@ if(INFRA_BUILD_EXAMPLES)
 endif()
 
 install(DIRECTORY include/ DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
-install(TARGETS infra_core infra_memory infra_concurrency infra_io infra_observability infra_execution infra_codec infra_hash infra_filter infra_cache infra_containers infra_compression infra_encoding infra_all
+install(TARGETS infra_core infra_memory infra_concurrency infra_io infra_async_io infra_observability infra_execution infra_codec infra_hash infra_filter infra_cache infra_containers infra_compression infra_encoding infra_all
     EXPORT infraTargets)
 install(EXPORT infraTargets FILE infraTargets.cmake NAMESPACE infra::
     DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/infra)
@@ -252,6 +261,12 @@ if(INFRA_BUILD_BENCHMARKS)
     target_link_libraries(infra_business_workload_benchmarks PRIVATE infra::infra)
     target_compile_features(infra_business_workload_benchmarks PRIVATE cxx_std_23)
     set_target_properties(infra_business_workload_benchmarks PROPERTIES
+        CXX_STANDARD 23 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
+
+    add_executable(infra_concurrency_benchmarks benchmarks/infra_concurrency_benchmarks.cpp)
+    target_link_libraries(infra_concurrency_benchmarks PRIVATE infra::infra)
+    target_compile_features(infra_concurrency_benchmarks PRIVATE cxx_std_23)
+    set_target_properties(infra_concurrency_benchmarks PROPERTIES
         CXX_STANDARD 23 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
 endif()
 

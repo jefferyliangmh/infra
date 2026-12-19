@@ -1,31 +1,49 @@
 # 实施计划与依赖顺序
 
-## Phase 0：只读审计
+## 已完成阶段（P0–P6）
 
-固定源分支与 SHA；核对源码、历史文档、测试、CI、平台差异和许可证。源仓库绝不写入。
+| 阶段 | 交付内容 | 主要验收 |
+|---|---|---|
+| P0 | Error/Result、ByteView/Buffer、Arena、ThreadPool | C++23、并发与生命周期测试、consumer、sanitizers |
+| P1 | Linux/Windows FileSystem、Logging、Metrics、RateLimiter | ISP 窄接口、平台后端、错误传播、consumer |
+| P2 | CRC32C、XXH64、Bloom Filter、LRU Cache、SkipList、Compression Registry、ByteCodec | oracle、边界/并发/错误路径、基准诊断 |
+| P3 | 编码块与模块集成 | API manifest、self-contained headers、跨模块测试 |
+| P4 | 工程治理 | fault injection、静态分析、依赖策略、发布约定 |
+| P5 | TraceContext/Tracing、兼容性与业务工作负载 | 并发 sink、consumer 版本策略、原始样本 |
+| P6 | 生产集成、Linux/Windows x64/ARM64 | full tests、fuzz、soak、benchmarks、四架构发行包 |
 
-## Phase 1：基础值类型、内存、执行
+历史阶段的具体实现与验证记录保留在各自文档中。P0–P6 的 CI 通过不表示 ABI 已稳定；项目当前仍为 0.x。
 
-Error/Result、ByteView/Buffer、Arena、有界 ThreadPool。验收 C++23、GCC/Clang/MSVC、独立 consumer、单测、ASan/UBSan 和 TSan。
+## P7：MPSC、Snapshot/RCU、Async I/O
 
-## Phase 2：文件系统
+### 依赖顺序
 
-按真实调用场景定义 IReadableFile、IWritableFile、IFileSystem、IFileLock 等窄接口。区分 Write、Flush、Sync、SyncDirectory、AtomicReplace。Fake/FaultInjecting FS 覆盖短读写、错误和持久化顺序；POSIX/Windows 分别声明能力。
+1. **MPSC queue**：实现有界 MPSC/SPSC-consumer ring，明确容量、发布顺序、队列满行为、类型约束和销毁前 producer quiescence。
+2. **Snapshot/RCU**：使用不可变版本和 atomic shared ownership 实现安全的 snapshot pin/reclaim；写者序列化，避免未经证明的 raw-pointer reclamation。
+3. **Async I/O**：基于既有 IReadableFile/IWritableFile 和 ThreadPool，提供拥有型请求、future completion、queued cancellation、bounded backpressure 和 draining shutdown。
+4. 将组件接入导出 targets、public header manifest、installed consumer、CMake API contracts、benchmark、soak 和平台 CI。
+5. 完整测试后记录最终 SHA 与失败/环境边界；未经授权不合并默认分支。
 
-## Phase 3：观测与限速
+### 验收矩阵
 
-Logger sink、Metrics counter/gauge/histogram、可取消和可控时钟的 RateLimiter。不泄漏 LSM 指标名称或后台任务优先级。
+- GCC/Clang/MSVC C++23 编译，Linux x86_64/ARM64，Windows x86_64/ARM64。
+- MPSC 确定性 unpublished-head interleaving、FIFO reservation order、多 producer 无丢失/重复、capacity/full/reuse。
+- Snapshot pinned old-version lifetime、并发 reader monotonic versions、多 writer unique version、last-reader reclamation。
+- Async I/O read/write/append/flush/sync、handle/buffer lifetime、queue-full、queued cancellation、in-flight non-preemptibility、error propagation、drain shutdown。
+- clean full build、CTest、ASan/UBSan、TSan、Clang-Tidy、installed package consumer/API compatibility、Fuzz/Soak/benchmark smoke。
+- 发行包只在版本 tag push 时发布；集成分支仅验证 package artifacts。
 
-## Phase 4：队列、快照、缓存
+### 实现边界
 
-先值语义 MPSC；无 profile 证据不自研 hazard pointer；缓存先定义 pin handle/eviction/deleter。Lock-free 组件必须有模型和确定性交错测试。
+MPSC 是 bounded queue，不提供阻塞等待 API；容量必须为 2 的幂且不小于 2。单消费者约束由调用方保证，析构前必须停止并 join 所有参与线程。
 
-## Phase 5：编码与异步 I/O
+SnapshotStore 是基于 atomic shared_ptr 的 RCU-style snapshot/reclamation。C++ 实现不保证 atomic shared_ptr lock-free；本阶段不提供 hazard pointers、QSBR、epoch-based reclamation 或实时 grace-period 保证。
 
-CRC32C、Hash、CPU dispatch、ByteCodec。Async I/O 先定义 buffer ownership、取消、完成和关闭契约。
+AsyncIoService 是可移植 blocking-I/O offload，不声称使用 io_uring/IOCP。取消检查发生在 worker dispatch 前；检查通过后请求进入执行态，不能取消底层同步系统调用。接受的请求在 Shutdown(drain) 中完成，队列达到上限时提交返回 queue_full。
 
-## Phase 6：跨项目集成
+## 后续候选（P8+）
 
-database、network、serial/Modbus 示例；验证 install/find_package、头文件依赖与版本策略。infra 不依赖消费它的项目。
-
-当前分支仅为首批候选。CI 全绿、API 审查前不标记 Stable、不合并 main。
+- 原生内核异步 I/O：Linux io_uring 和 Windows IOCP 独立设计与适配；需要运行时能力探测、完成端口/队列关闭、取消竞态和 buffer pin 生命周期完整模型。
+- 更高级 RCU：仅在 profile 证明 shared_ptr 原子计数成为瓶颈后，比较 epoch/QSBR/hazard pointers，并要求确定性延迟回收与线程退出模型。
+- 无界 MPSC 或 wait-free producer：当前没有业务需求或性能证据，不预先承诺。
+- database/network/serial(Modbus) 跨项目适配作为消费方示例，保持 infra 不反向依赖领域项目。

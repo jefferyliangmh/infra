@@ -2,6 +2,9 @@
 #include <infra/codec/crc32c.hpp>
 #include <infra/compression/registry.hpp>
 #include <infra/concurrency/thread_pool.hpp>
+#include <infra/concurrency/mpsc_queue.hpp>
+#include <infra/concurrency/snapshot_store.hpp>
+#include <infra/io/async_io_service.hpp>
 #include <infra/containers/skip_list.hpp>
 #include <infra/core/buffer.hpp>
 #include <infra/core/byte_view.hpp>
@@ -30,6 +33,7 @@
 #include <cstdint>
 #include <expected>
 #include <memory>
+#include <optional>
 #include <span>
 #include <stop_token>
 #include <string>
@@ -45,6 +49,45 @@ static_assert(std::is_aggregate_v<infra::Error>);
 static_assert(std::same_as<infra::ByteView, std::span<const std::byte>>);
 static_assert(std::same_as<infra::MutableByteView, std::span<std::byte>>);
 static_assert(std::same_as<decltype(std::declval<const infra::Buffer&>().View()), infra::ByteView>);
+
+using ApiMpscQueue = infra::concurrency::BoundedMpscQueue<std::uint64_t>;
+using ApiSnapshotStore = infra::concurrency::SnapshotStore<std::uint64_t>;
+using ApiAsyncIoService = infra::io::AsyncIoService;
+using ApiAsyncReadRequest = infra::io::AsyncIoRequest<infra::Buffer>;
+static_assert(!std::copy_constructible<ApiMpscQueue> && !std::move_constructible<ApiMpscQueue>);
+static_assert(std::same_as<decltype(std::declval<ApiMpscQueue&>().TryPop()),
+                           std::optional<std::uint64_t>>);
+static_assert(std::same_as<decltype(std::declval<ApiMpscQueue&>().TryPush(std::uint64_t{})),
+                           infra::Status>);
+static_assert(!std::copy_constructible<ApiSnapshotStore> && !std::move_constructible<ApiSnapshotStore>);
+static_assert(std::same_as<decltype(std::declval<const ApiSnapshotStore&>().Read()),
+                           infra::concurrency::Snapshot<std::uint64_t>>);
+static_assert(std::same_as<decltype(std::declval<ApiSnapshotStore&>().Publish(std::uint64_t{})),
+                           infra::Result<std::uint64_t>>);
+static_assert(!std::copy_constructible<ApiAsyncIoService> && !std::move_constructible<ApiAsyncIoService>);
+static_assert(!std::copy_constructible<ApiAsyncReadRequest> && std::move_constructible<ApiAsyncReadRequest>);
+static_assert(std::same_as<decltype(&ApiAsyncIoService::Shutdown),
+                           infra::Status (ApiAsyncIoService::*)()>);
+
+static_assert(std::same_as<
+    decltype(std::declval<ApiAsyncIoService&>().ReadAt(
+        std::declval<std::shared_ptr<const infra::io::IReadableFile>>(),
+        std::uint64_t{}, std::size_t{})),
+    infra::Result<ApiAsyncReadRequest>>);
+static_assert(std::same_as<
+    decltype(std::declval<ApiAsyncIoService&>().WriteAt(
+        std::declval<std::shared_ptr<infra::io::IWritableFile>>(),
+        std::uint64_t{}, std::declval<infra::Buffer>())),
+    infra::Result<infra::io::AsyncIoRequest<void>>>);
+static_assert(std::same_as<
+    decltype(std::declval<ApiAsyncIoService&>().Append(
+        std::declval<std::shared_ptr<infra::io::IWritableFile>>(),
+        std::declval<infra::Buffer>())),
+    infra::Result<infra::io::AsyncIoRequest<void>>>);
+static_assert(std::same_as<
+    decltype(std::declval<ApiAsyncIoService&>().Sync(
+        std::declval<std::shared_ptr<infra::io::IWritableFile>>())),
+    infra::Result<infra::io::AsyncIoRequest<void>>>);
 
 static_assert(!std::copy_constructible<infra::ThreadPool>);
 static_assert(!std::move_constructible<infra::ThreadPool>);

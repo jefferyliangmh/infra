@@ -8,8 +8,8 @@
 |---|---|---|
 | `infra::core` | Error / Result、ByteView、Buffer | 首批验证通过 |
 | `infra::memory` | Arena | P0 验证通过 |
-| `infra::concurrency` | 有界 ThreadPool | P0 验证通过 |
-| `infra::io` | 文件句柄、路径级文件操作、目录操作、进程锁 | P1a 验证通过 |
+| `infra::concurrency` | 有界 ThreadPool、BoundedMpscQueue、SnapshotStore | P0 已验收；P7 新增 |
+| `infra::io` | 文件句柄、路径级文件操作、目录操作、进程锁、AsyncIoService | P1a 已验收；P7 新增 |
 | `infra::observability` | Logger sinks、Counter、Gauge、Histogram、W3C trace context、RAII spans | P1b/P5 验证中 |
 | `infra::execution` | FIFO Token Bucket RateLimiter | P1c 验证通过 |
 | `infra::codec` | CRC32C（软件表驱动 + SSE4.2 自动分派） | P2a 验证通过 |
@@ -61,3 +61,12 @@ target_link_libraries(app PRIVATE infra::infra)
 - 新增客户账户混合读/缺失查询/更新基准，覆盖 1,024、16,384、65,536 条记录，三种读写比例和 1/4 线程；支持原始样本 CSV。
 - 基准只用于工作负载诊断，不设跨机器绝对性能门槛。
 - Release workflow 为 Linux x86_64/ARM64 和 Windows x64/ARM64 分别构建原生发行包，并提供独立 SHA-256 校验文件。
+
+
+## P7：MPSC、Snapshot/RCU 与 Async I/O
+
+- **BoundedMpscQueue**：有界、多生产者、单消费者序号环形队列；容量必须为 2 的幂；满时返回 queue_full；消费者不会越过尚未发布的队首 reservation。
+- **SnapshotStore**：发布不可变版本，读取方通过 Snapshot 固定版本；写者串行化并分配单调版本；旧版本由 shared_ptr 引用计数延迟回收。
+- **AsyncIoService**：异步 ReadAt、WriteAt、Append、Flush、Sync，采用有界线程池 offload。读结果与写入数据均由请求持有；取消只在任务开始前生效；Shutdown 排空已接受请求。
+- Async I/O 是 Linux/Windows 公共线程池异步 facade，不是 io_uring 或 IOCP 内核完成端口。原生异步后端属于后续独立阶段。
+- MPSC、Snapshot、Async I/O 各有独立测试目标；Async I/O 同时验证真实 NativeFileSystem 写/追加/Flush/Sync/重开/异步读；Soak 覆盖 MPSC 与 snapshot 压力，完整 CTest 纳入 TSan。并发基准记录吞吐，不设置跨机器绝对性能门槛。

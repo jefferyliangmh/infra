@@ -1,15 +1,29 @@
 # 后续提取路线图
 
+## 已交付阶段
+
 | 阶段 | 组件 | 核心验收 |
 |---|---|---|
-| P0 已实现 | Error/Result、ByteView/Buffer、Arena、ThreadPool | C++23、多平台、生命周期/并发契约、clean build、sanitizers |
-| P1a 已实现 | FileAccess、FileOperations、DirectoryAccess、FileLock | 接口隔离、POSIX/Windows 后端、故障传播、consumer |
-| P1b 已实现 | Logger sinks、Counter、Gauge、Histogram | 多 sink 组合、并发回调、错误隔离、relaxed 观测、consumer |
-| P1c 已实现 | FIFO Token Bucket RateLimiter | 可控时钟、stop-token 取消、改速唤醒、背压与公平性契约 |
-| P2a 已实现 | CRC32C（软件查表 + SSE4.2 runtime dispatch） | 独立逐位 oracle、流式 Extend、边界/并发、三平台 consumer |
-| P2b 当前 | XXH64、ByteCodec | 算法参考 oracle、固定字节序、边界/溢出和非法输入 |
-| P2c 后续 | Sharded Cache | handle pin 生命周期、eviction 模型、竞争测试和基准 |
-| P3 | MPSC、Snapshot/RCU、Async I/O | 模型测试、内存序审查、buffer 生命周期与关闭矩阵 |
-| P4 | 跨项目组合与迁移 | 独立 consumer、示例项目、安装和版本策略 |
+| P0 | Error/Result、ByteView/Buffer、Arena、ThreadPool | 生命周期、并发、C++23、consumer、sanitizers |
+| P1 | Linux/Windows FileSystem、Logging、Metrics、RateLimiter | ISP 窄接口、错误传播、平台能力、consumer |
+| P2 | CRC32C、XXH64、Bloom Filter、Sharded LRU、SkipList、Compression Registry、ByteCodec | oracle、边界、并发和故障路径 |
+| P3 | 编码块和公共 API 组织 | self-contained headers、API manifest、模块集成 |
+| P4 | 工程治理与 release policy | fault injection、clang-tidy、依赖/版本策略 |
+| P5 | TraceContext/Tracing、API 兼容和读路径基准 | trace 契约、consumer 版本测试、原始样本 |
+| P6 | 生产组合、业务负载、平台矩阵 | Linux/Windows x64/ARM64、ASan/UBSan、TSan、Fuzz、Soak、Release packages |
 
-RateLimiter 使用 FIFO 排队和 condition_variable 的 stop-aware timed wait，避免短周期 sleep polling。FIFO 会带来队首大请求阻塞小请求的取舍，契约与测试已明确。P2a CRC32C 已独立通过；P2b 先规范 XXH64 的跨端字节序与 seed 语义，再实现有边界的 ByteReader/ByteWriter；P2c 再评估缓存的句柄 pin/eviction 模型。MPSC/RCU/Async I/O 必须完成模型、确定性交错、错误路径和资源回收测试后才进入实现。跨项目以 database、network service、serial/Modbus 示例验证，infra 不依赖消费它的项目。
+## P7 — 当前实施
+
+**MPSC、Snapshot/RCU、Async I/O**
+
+- MPSC：固定容量、多 producer、单 consumer 的 sequence ring；队列满显式返回错误；确定性测试覆盖 producer reservation 与 publication 之间的交错。
+- Snapshot/RCU：不可变版本、atomic shared_ptr read pin、writer-serialized version publish、旧版本最后引用回收。
+- Async I/O：基于 ThreadPool 的有界任务 offload，异步读返回拥有型 Buffer，写/追加持有拥有型输入，future completion、排队取消与 drain shutdown。
+- P7 完整验收包含 Linux x86_64 GCC/Clang、Linux ARM64 GCC、Windows x86_64/ARM64 MSVC，以及 sanitizer、consumer、soak 和性能 smoke。
+
+## P8+ 候选
+
+- Native async backends：Linux io_uring 与 Windows IOCP，需先设计 completion/cancel/close/buffer lifetime 竞态矩阵；不能将当前线程池 offload 描述成内核异步。
+- Advanced RCU：仅在 profile 证明 shared_ptr overhead 需要优化时，研究 epoch/QSBR/hazard pointer，并验证线程注册、退出、reclamation latency。
+- MPSC 其他拓扑：无界队列、多消费者和 wait-free producer 均需独立 API/算法/benchmark 论证。
+- 消费方适配：database、network service、serial/Modbus sample project；领域知识仅停留在上层，不进入 infra。

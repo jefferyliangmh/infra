@@ -1,5 +1,7 @@
 #include "infra/cache/sharded_lru_cache.hpp"
 #include "infra/concurrency/thread_pool.hpp"
+#include "infra/concurrency/mpsc_queue.hpp"
+#include "infra/concurrency/snapshot_store.hpp"
 #include "infra/containers/skip_list.hpp"
 #include "infra/execution/rate_limiter.hpp"
 
@@ -224,6 +226,107 @@ void SoakCache(std::chrono::seconds duration) {
               << ",charge=" << cache.TotalCharge() << '\n';
 }
 
+
+void SoakMpsc(std::chrono::seconds duration) {
+    constexpr std::size_t producer_count = 4;
+    infra::concurrency::BoundedMpscQueue<std::uint64_t> queue(1024);
+    std::atomic<std::uint64_t> accepted{0};
+    std::atomic<std::uint64_t> consumed{0};
+    std::atomic<bool> producers_done{false};
+    std::atomic<bool> failed{false};
+    const auto deadline = Clock::now() + duration;
+
+    std::thread consumer([&] {
+        while (!producers_done.load(std::memory_order_acquire) ||
+               consumed.load(std::memory_order_relaxed) <
+                   accepted.load(std::memory_order_acquire)) {
+            auto value = queue.TryPop();
+            if (value) consumed.fetch_add(1, std::memory_order_relaxed);
+            else std::this_thread::yield();
+        }
+    });
+
+    std::vector<std::thread> producers;
+    producers.reserve(producer_count);
+    for (std::size_t producer = 0; producer < producer_count; ++producer) {
+        producers.emplace_back([&, producer] {
+            std::uint64_t sequence = static_cast<std::uint64_t>(producer) << 48;
+            while (Clock::now() < deadline) {
+                const auto value = sequence++;
+                auto pushed = queue.TryPush(value);
+                if (pushed) accepted.fetch_add(1, std::memory_order_release);
+                else if (pushed.error().code == infra::Errc::queue_full)
+                    std::this_thread::yield();
+                else {
+                    failed.store(true, std::memory_order_relaxed);
+                    break;
+                }
+            }
+        });
+    }
+    for (auto& producer : producers) producer.join();
+    producers_done.store(true, std::memory_order_release);
+    consumer.join();
+
+    Check(!failed.load(std::memory_order_relaxed),
+          "MPSC producer encountered an unexpected error");
+    Check(consumed.load(std::memory_order_relaxed) ==
+              accepted.load(std::memory_order_relaxed),
+          "MPSC accepted/consumed accounting mismatch");
+    Check(queue.ApproximateSize() == 0,
+          "MPSC queue retained values after producers stopped");
+    std::cout << "mpsc,accepted=" << accepted.load()
+              << ",consumed=" << consumed.load() << '\n';
+}
+
+void SoakSnapshots(std::chrono::seconds duration) {
+    infra::concurrency::SnapshotStore<std::uint64_t> store(0);
+    std::atomic<bool> stop_readers{false};
+    std::atomic<bool> failed{false};
+    std::atomic<std::uint64_t> publications{0};
+    std::atomic<std::uint64_t> reads{0};
+    std::vector<std::jthread> readers;
+    readers.reserve(4);
+
+    for (std::size_t i = 0; i < 4; ++i) {
+        readers.emplace_back([&] {
+            std::uint64_t last_version = 0;
+            while (!stop_readers.load(std::memory_order_acquire)) {
+                const auto snapshot = store.Read();
+                if (snapshot.Version() < last_version ||
+                    snapshot.Version() != snapshot.Value() + 1)
+                    failed.store(true, std::memory_order_relaxed);
+                last_version = snapshot.Version();
+                reads.fetch_add(1, std::memory_order_relaxed);
+            }
+        });
+    }
+
+    const auto deadline = Clock::now() + duration;
+    std::uint64_t value = 0;
+    while (Clock::now() < deadline) {
+        auto published = store.Publish(++value);
+        if (!published) {
+            failed.store(true, std::memory_order_relaxed);
+            break;
+        }
+        publications.fetch_add(1, std::memory_order_relaxed);
+    }
+    stop_readers.store(true, std::memory_order_release);
+    readers.clear();
+
+    const auto final = store.Read();
+    Check(!failed.load(std::memory_order_relaxed),
+          "SnapshotStore reader observed an inconsistent version");
+    Check(final.Version() == publications.load(std::memory_order_relaxed) + 1,
+          "SnapshotStore version counter mismatch");
+    Check(final.Value() == publications.load(std::memory_order_relaxed),
+          "SnapshotStore published value mismatch");
+    std::cout << "snapshot_rcu,published=" << publications.load()
+              << ",reads=" << reads.load()
+              << ",version=" << final.Version() << '\n';
+}
+
 void SoakSkipList(std::chrono::seconds duration) {
     constexpr std::uint64_t kKeys = 4096;
     infra::containers::SkipList<std::uint64_t, std::uint64_t> list;
@@ -298,6 +401,8 @@ int main(int argc, char** argv) {
         SoakRateLimiter(config.duration);
         SoakCache(config.duration);
         SoakSkipList(config.duration);
+        SoakMpsc(config.duration);
+        SoakSnapshots(config.duration);
         std::cout << "infra_soak_tests: PASS\n";
         return 0;
     } catch (const std::exception& exception) {
