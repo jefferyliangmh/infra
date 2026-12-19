@@ -153,10 +153,12 @@ public:
     }
 
 private:
+    // Keep producer and consumer counters on separate cache lines while
+    // placing immutable metadata in the producer counter's line.
+    alignas(64) std::atomic<std::uint64_t> enqueue_position_{0};
     const std::size_t capacity_;
     const std::size_t mask_;
     std::unique_ptr<Cell[]> cells_;
-    alignas(64) std::atomic<std::uint64_t> enqueue_position_{0};
     alignas(64) std::atomic<std::uint64_t> dequeue_position_{0};
 };
 

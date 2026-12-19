@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <iostream>
 #include <latch>
+#include <memory>
 #include <stdexcept>
 #include <thread>
 #include <vector>
@@ -15,6 +16,20 @@ namespace {
 struct Item final {
     std::uint32_t producer;
     std::uint32_t sequence;
+};
+
+struct MoveProbe final {
+    explicit MoveProbe(std::shared_ptr<std::atomic<bool>> moved) noexcept
+        : moved_(std::move(moved)) {}
+    MoveProbe(const MoveProbe&) = delete;
+    MoveProbe& operator=(const MoveProbe&) = delete;
+    MoveProbe(MoveProbe&& other) noexcept : moved_(std::move(other.moved_)) {
+        if (moved_) moved_->store(true, std::memory_order_relaxed);
+    }
+    MoveProbe& operator=(MoveProbe&&) = delete;
+
+private:
+    std::shared_ptr<std::atomic<bool>> moved_;
 };
 
 struct GateValue final {
@@ -46,10 +61,22 @@ void TestCapacityAndReuse() {
     INFRA_CHECK(queue.Capacity() == 2);
     INFRA_CHECK(queue.TryPush(std::uint64_t{10}));
     INFRA_CHECK(queue.TryPush(std::uint64_t{20}));
-    auto retained = std::uint64_t{30};
-    const auto full = queue.TryPush(std::move(retained));
+    const auto full = queue.TryPush(std::uint64_t{30});
     INFRA_CHECK(!full && full.error().code == infra::Errc::queue_full);
-    INFRA_CHECK(retained == 30);
+
+    infra::concurrency::BoundedMpscQueue<MoveProbe> move_probe_queue(2);
+    const auto first_probe = std::make_shared<std::atomic<bool>>(false);
+    const auto second_probe = std::make_shared<std::atomic<bool>>(false);
+    INFRA_CHECK(move_probe_queue.TryEmplace(first_probe));
+    INFRA_CHECK(move_probe_queue.TryEmplace(second_probe));
+    const auto retained_was_moved = std::make_shared<std::atomic<bool>>(false);
+    MoveProbe retained(retained_was_moved);
+    const auto rejected_probe = move_probe_queue.TryPush(std::move(retained));
+    INFRA_CHECK(!rejected_probe &&
+                rejected_probe.error().code == infra::Errc::queue_full);
+    INFRA_CHECK(!retained_was_moved->load(std::memory_order_relaxed));
+    INFRA_CHECK(move_probe_queue.TryPop().has_value());
+    INFRA_CHECK(move_probe_queue.TryPop().has_value());
     INFRA_CHECK(queue.ApproximateSize() == 2);
     auto first = queue.TryPop();
     auto second = queue.TryPop();
