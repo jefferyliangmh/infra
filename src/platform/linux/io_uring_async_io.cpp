@@ -744,6 +744,8 @@ public:
             stopping_ = true;
             const Status cancelled = CancelAllMultishotLocked();
             if (!cancelled) return cancelled;
+            const Status awakened = WakeDispatcherLocked();
+            if (!awakened) return awakened;
         }
         pending_changed_.notify_all();
 
@@ -1102,6 +1104,33 @@ private:
         return {};
     }
 
+    [[nodiscard]] Status WakeDispatcherLocked() {
+        io_uring_sqe* sqe = ::io_uring_get_sqe(&ring_);
+        while (sqe == nullptr) {
+            int submitted = 0;
+            do {
+                submitted = ::io_uring_submit(&ring_);
+                if (submitted == 0) std::this_thread::yield();
+            } while (submitted == 0 || submitted == -EINTR);
+            if (submitted < 0)
+                return LinuxError("submit pending SQEs before dispatcher wake",
+                                  -submitted);
+            sqe = ::io_uring_get_sqe(&ring_);
+        }
+
+        ::io_uring_prep_nop(sqe);
+        sqe->user_data = kWakeId;
+        int submitted = 0;
+        do {
+            submitted = ::io_uring_submit(&ring_);
+            if (submitted == 0) std::this_thread::yield();
+        } while (submitted == 0 || submitted == -EINTR);
+        if (submitted < 0)
+            return LinuxError("submit io_uring dispatcher wake NOP",
+                              -submitted);
+        return {};
+    }
+
     [[nodiscard]] Status CancelAllMultishotLocked() {
         bool queued = false;
         for (const auto& [id, operation] : pending_) {
@@ -1274,12 +1303,13 @@ private:
 
     void Dispatch() noexcept {
         for (;;) {
-            __kernel_timespec timeout{};
-            timeout.tv_sec = 0;
-            timeout.tv_nsec = 100000000;
             io_uring_cqe* cqe = nullptr;
-            const int waited =
-                ::io_uring_wait_cqe_timeout(&ring_, &cqe, &timeout);
+            // Do not use io_uring_wait_cqe_timeout() here. On kernels without
+            // IORING_FEAT_EXT_ARG liburing implements it with an internal
+            // timeout SQE, which mutates the submission queue. The backend has
+            // a separate completion thread and concurrent submitters, so that
+            // helper would violate the split SQ/CQ synchronization contract.
+            const int waited = ::io_uring_wait_cqe(&ring_, &cqe);
 
             if (waited == 0 && cqe != nullptr) {
                 const auto user_data = cqe->user_data;
@@ -1287,9 +1317,10 @@ private:
                 const unsigned flags = cqe->flags;
                 ::io_uring_cqe_seen(&ring_, cqe);
 
-                if ((user_data & kCancelBit) == 0)
+                if (user_data != kWakeId &&
+                    (user_data & kCancelBit) == 0)
                     Complete(user_data, result, flags);
-            } else if (waited != -ETIME && waited != -EINTR && waited < 0) {
+            } else if (waited != -EINTR && waited < 0) {
                 // Preserve pending operation and all buffers across transient
                 // CQ wait failures; a kernel request may still be using them.
                 std::this_thread::sleep_for(std::chrono::milliseconds(10));
@@ -1709,6 +1740,8 @@ private:
 
 
     static constexpr std::uint64_t kCancelBit = std::uint64_t{1} << 63;
+    // Operation IDs begin at one; zero is reserved for the shutdown wake NOP.
+    static constexpr std::uint64_t kWakeId = 0;
     const NativeAsyncIoOptions options_;
     const std::size_t capacity_;
     io_uring ring_{};

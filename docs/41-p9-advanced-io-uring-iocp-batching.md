@@ -89,3 +89,10 @@ P9 does not add direct I/O, SQPOLL CPU affinity, multishot send, fixed-buffer se
 ## Sync cancellation contract
 
 Sync is a non-cancellable durability operation on both platforms. Cancel() on a Sync request is a no-op; the Linux fsync CQE or Windows queued FlushFileBuffers work packet remains authoritative and is drained to completion.
+
+
+## Completion-queue wait and shutdown wake
+
+The Linux completion dispatcher uses the untimed `io_uring_wait_cqe()` API. It deliberately does not call `io_uring_wait_cqe_timeout()`: on kernels without `IORING_FEAT_EXT_ARG`, liburing implements the timeout helper by acquiring and submitting an internal timeout SQE. That helper mutates the submission queue and is not safe when SQ submission and CQ consumption are split across threads without shared synchronization. The backend keeps SQ submission serialized under its admission mutex while the dispatcher consumes the CQ independently.
+
+Shutdown posts a reserved NOP SQE with `user_data == 0` under the same submission mutex. The dispatcher consumes this wake CQE, observes the stopping/drained state and exits. Normal operation IDs start at one, and cancellation CQEs use the high-bit namespace, so the wake identifier cannot collide with an operation or cancellation request. The wake SQE does not alter pending-operation accounting.
