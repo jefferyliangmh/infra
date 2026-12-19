@@ -69,10 +69,10 @@ target_compile_features(infra_concurrency INTERFACE cxx_std_23)
 
 if(WIN32)
     set(INFRA_NATIVE_IO_SOURCE src/platform/windows/native_file_system.cpp)
-elseif(UNIX)
+elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     set(INFRA_NATIVE_IO_SOURCE src/platform/posix/native_file_system.cpp)
 else()
-    message(FATAL_ERROR "infra::io currently supports Windows and POSIX platforms")
+    message(FATAL_ERROR "infra currently supports only Linux and Windows")
 endif()
 
 add_library(infra_io STATIC ${INFRA_NATIVE_IO_SOURCE})

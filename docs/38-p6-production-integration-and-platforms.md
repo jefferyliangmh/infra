@@ -12,7 +12,7 @@ The small file envelope is test-fixture framing only. It is not a new infra stor
 
 ## Platform matrix
 
-The supported platform scope is Linux and Windows only. The main build and installed-consumer/API compatibility gates cover Linux x86_64 (GCC and Clang), Linux ARM64 (GCC), Windows x86_64 (MSVC), and Windows ARM64 (MSVC). Each matrix entry compiles and executes the full test suite and installed consumer tests. macOS is explicitly outside the supported and tested platform scope.
+The supported platform scope is Linux and Windows only. The main build and installed-consumer/API compatibility gates cover Linux x86_64 (GCC and Clang), Linux ARM64 (GCC), Windows x86_64 (MSVC), and Windows ARM64 (MSVC). Each matrix entry compiles and executes the full test suite and installed consumer tests. macOS and other operating systems are explicitly outside the supported and tested platform scope. CMake rejects non-Linux/non-Windows targets during configuration rather than selecting the POSIX backend.
 
 Sanitizer and fuzz jobs remain on their established Linux x86_64 runners; this does not imply sanitizer support on every platform. The x86 CRC32C implementation remains runtime-dispatched and the software path is retained on non-x86 architectures. Endianness-sensitive fields are encoded explicitly rather than using host object layout.
 

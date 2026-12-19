@@ -57,6 +57,6 @@ target_link_libraries(app PRIVATE infra::infra)
 
 - 新增端到端客户记录验证：PrefixBlock/ByteCodec、压缩、CRC32C/XXH64、NativeFileSystem 持久化与原子替换、Bloom Filter、SkipList、ShardedLRUCache、Metrics 和 Tracing 组合。
 - 验证多线程随机读和多生产者并发追加、Sync、重新打开及记录回放。
-- 主构建和安装 Consumer/API Gate 仅覆盖 Linux x64/ARM64 与 Windows x64/ARM64；macOS 不在支持范围内。
+- 仅支持 Linux 与 Windows；CMake 会拒绝其他操作系统。主构建和安装 Consumer/API Gate 覆盖 Linux x64/ARM64 与 Windows x64/ARM64；macOS 不在支持范围内。
 - 新增客户账户混合读/缺失查询/更新基准，覆盖 1,024、16,384、65,536 条记录，三种读写比例和 1/4 线程；支持原始样本 CSV。
 - 基准只用于工作负载诊断，不设跨机器绝对性能门槛。
