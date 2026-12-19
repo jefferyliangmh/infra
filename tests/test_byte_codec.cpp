@@ -112,6 +112,21 @@ void TestFailureDoesNotAdvanceOrModifyOutput() {
     INFRA_CHECK(!overflow_reader.ReadVarint32(&value));
     INFRA_CHECK(overflow_reader.Position() == 0);
 
+    const std::array<std::byte, 10> overflow64{
+        std::byte{0x80}, std::byte{0x80}, std::byte{0x80}, std::byte{0x80},
+        std::byte{0x80}, std::byte{0x80}, std::byte{0x80}, std::byte{0x80},
+        std::byte{0x80}, std::byte{0x02}};
+    ByteReader overflow64_reader(overflow64);
+    std::uint64_t value64 = 0x0123456789abcdefull;
+    INFRA_CHECK(!overflow64_reader.ReadVarint64(&value64));
+    INFRA_CHECK(overflow64_reader.Position() == 0);
+    INFRA_CHECK(value64 == 0x0123456789abcdefull);
+
+    const std::array<std::byte, 2> overlong64{std::byte{0x80}, std::byte{0}};
+    ByteReader overlong64_reader(overlong64);
+    INFRA_CHECK(!overlong64_reader.ReadVarint64(&value64));
+    INFRA_CHECK(overlong64_reader.Position() == 0);
+
     std::span<const std::byte> output;
     INFRA_CHECK(!reader.ReadBytes(3, &output));
     INFRA_CHECK(reader.Position() == 0);
@@ -209,6 +224,135 @@ void TestPrefixCompressedBlocks() {
     INFRA_CHECK(!invalid_reader.IsValid());
 }
 
+void StoreU32LE(std::vector<std::byte>& bytes,
+                std::size_t offset, std::uint32_t value) {
+    for (unsigned i = 0; i < 4; ++i)
+        bytes[offset + i] = static_cast<std::byte>((value >> (8 * i)) & 0xffu);
+}
+
+std::span<const std::byte> BytesOf(std::string_view value) {
+    return {reinterpret_cast<const std::byte*>(value.data()), value.size()};
+}
+
+std::vector<std::byte> EncodeRawEntry(std::string_view key,
+                                      std::string_view value,
+                                      std::uint32_t shared = 0) {
+    INFRA_CHECK(shared <= key.size());
+    ByteWriter writer;
+    writer.WriteVarint32(shared);
+    writer.WriteVarint32(static_cast<std::uint32_t>(key.size() - shared));
+    writer.WriteVarint32(static_cast<std::uint32_t>(value.size()));
+    writer.WriteBytes(BytesOf(key.substr(shared)));
+    writer.WriteBytes(BytesOf(value));
+    return std::move(writer).Release();
+}
+
+std::vector<std::byte> MakeRawBlock(
+    const std::vector<std::byte>& entries,
+    const std::vector<std::uint32_t>& restart_offsets) {
+    ByteWriter writer;
+    writer.WriteBytes(entries);
+    for (const auto offset : restart_offsets) writer.WriteU32LE(offset);
+    writer.WriteU32LE(static_cast<std::uint32_t>(restart_offsets.size()));
+    return std::move(writer).Release();
+}
+
+void ExpectInvalidPrefixBlock(const std::vector<std::byte>& block) {
+    infra::encoding::PrefixBlockReader reader(block);
+    INFRA_CHECK(!reader.IsValid());
+    std::vector<std::byte> found_key{std::byte{0x7f}};
+    std::span<const std::byte> found_value{BytesOf("sentinel")};
+    INFRA_CHECK(!reader.Find(BytesOf("a"), &found_key, &found_value));
+    INFRA_CHECK(found_key.size() == 1 && found_key[0] == std::byte{0x7f});
+    INFRA_CHECK(found_value.size() == 8);
+}
+
+void TestMalformedPrefixBlockMatrix() {
+    using infra::encoding::PrefixBlockBuilder;
+    using infra::encoding::PrefixBlockReader;
+
+    ExpectInvalidPrefixBlock({});
+    ExpectInvalidPrefixBlock({std::byte{0}, std::byte{0}, std::byte{0}});
+    ExpectInvalidPrefixBlock({std::byte{1}, std::byte{0}, std::byte{0}, std::byte{0}});
+
+    const auto one_entry = EncodeRawEntry("a", "v");
+    ExpectInvalidPrefixBlock(MakeRawBlock(one_entry, {1}));
+    ExpectInvalidPrefixBlock(MakeRawBlock(
+        {std::byte{0x80}}, {0})); // truncated first varint
+
+    auto overlong_shared = one_entry;
+    INFRA_CHECK(overlong_shared.size() >= 2);
+    overlong_shared[0] = std::byte{0x80};
+    overlong_shared[1] = std::byte{0x00};
+    ExpectInvalidPrefixBlock(MakeRawBlock(overlong_shared, {0}));
+
+    ExpectInvalidPrefixBlock(MakeRawBlock(
+        {std::byte{0}, std::byte{2}, std::byte{1}, static_cast<std::byte>('a')}, {0}));
+
+    auto nonempty_without_restarts = one_entry;
+    ByteWriter no_restarts;
+    no_restarts.WriteBytes(nonempty_without_restarts);
+    no_restarts.WriteU32LE(0);
+    ExpectInvalidPrefixBlock(std::move(no_restarts).Release());
+
+    auto restart_shared_entries = EncodeRawEntry("a", "1");
+    const auto second_restart = static_cast<std::uint32_t>(restart_shared_entries.size());
+    const auto second_entry = EncodeRawEntry("ab", "2", 1);
+    restart_shared_entries.insert(
+        restart_shared_entries.end(), second_entry.begin(), second_entry.end());
+    ExpectInvalidPrefixBlock(MakeRawBlock(
+        restart_shared_entries, {0, second_restart}));
+
+    auto descending_entries = EncodeRawEntry("b", "1");
+    const auto second_offset = static_cast<std::uint32_t>(descending_entries.size());
+    const auto out_of_order = EncodeRawEntry("a", "2");
+    descending_entries.insert(descending_entries.end(),
+                              out_of_order.begin(), out_of_order.end());
+    ExpectInvalidPrefixBlock(MakeRawBlock(descending_entries, {0, second_offset}));
+
+    PrefixBlockBuilder builder(1);
+    INFRA_CHECK(builder.Add(BytesOf("a"), BytesOf("1")));
+    INFRA_CHECK(builder.Add(BytesOf("b"), BytesOf("2")));
+    INFRA_CHECK(builder.Add(BytesOf("c"), BytesOf("3")));
+    const auto valid = builder.Finish();
+    const std::size_t entries_end = valid.size() - 4 - 3 * 4;
+    const auto offset_at = [&](std::size_t index) {
+        const auto position = entries_end + index * 4;
+        std::uint32_t value = 0;
+        for (unsigned i = 0; i < 4; ++i)
+            value |= static_cast<std::uint32_t>(
+                std::to_integer<std::uint8_t>(valid[position + i])) << (8 * i);
+        return value;
+    };
+    const auto first_offset = offset_at(0);
+    const auto second_offset_value = offset_at(1);
+    INFRA_CHECK(first_offset == 0 && second_offset_value > first_offset);
+
+    auto nonzero_first = valid;
+    StoreU32LE(nonzero_first, entries_end, 1);
+    ExpectInvalidPrefixBlock(nonzero_first);
+
+    auto duplicate_offsets = valid;
+    StoreU32LE(duplicate_offsets, entries_end + 4, first_offset);
+    ExpectInvalidPrefixBlock(duplicate_offsets);
+
+    auto descending_offsets = valid;
+    StoreU32LE(descending_offsets, entries_end + 8, second_offset_value - 1);
+    ExpectInvalidPrefixBlock(descending_offsets);
+
+    auto offset_inside_entry = valid;
+    StoreU32LE(offset_inside_entry, entries_end + 4, first_offset + 1);
+    ExpectInvalidPrefixBlock(offset_inside_entry);
+
+    auto offset_at_end = valid;
+    StoreU32LE(offset_at_end, entries_end + 4,
+               static_cast<std::uint32_t>(entries_end));
+    ExpectInvalidPrefixBlock(offset_at_end);
+
+    PrefixBlockReader valid_reader(valid);
+    INFRA_CHECK(valid_reader.IsValid() && valid_reader.EntryCount() == 3);
+}
+
 void TestWriterSelfAppendIsSafe() {
     ByteWriter writer;
     const std::array<std::byte, 4> initial{
@@ -265,6 +409,7 @@ int main() {
         TestFailureDoesNotAdvanceOrModifyOutput();
         TestLengthPrefixedFields();
         TestPrefixCompressedBlocks();
+        TestMalformedPrefixBlockMatrix();
         TestWriterSelfAppendIsSafe();
         TestByteSlicesAndRelease();
         std::cout << "infra_encoding_tests: PASS\n";

@@ -85,26 +85,28 @@ void PrintResult(std::string_view name, std::size_t threads,
 }
 
 template <class Function>
-void RunSerial(std::string_view name, Function&& function) {
+void RunSerial(std::string_view name, Function&& function,
+               std::size_t iteration_count = kSerialIterations) {
     std::vector<double> samples;
     samples.reserve(kRounds);
     std::uint64_t local_sink = 0;
 
-    for (std::size_t i = 0; i < 2048; ++i)
+    const auto warmup_iterations = (std::min)(iteration_count, std::size_t{2048});
+    for (std::size_t i = 0; i < warmup_iterations; ++i)
         local_sink += static_cast<std::uint64_t>(function(i % kItems));
 
     for (std::size_t round = 0; round < kRounds; ++round) {
         const auto start = Clock::now();
-        for (std::size_t i = 0; i < kSerialIterations; ++i)
+        for (std::size_t i = 0; i < iteration_count; ++i)
             local_sink += static_cast<std::uint64_t>(function(i % kItems));
         const auto stop = Clock::now();
         const auto elapsed =
             std::chrono::duration<double, std::nano>(stop - start).count();
-        samples.push_back(elapsed / static_cast<double>(kSerialIterations));
+        samples.push_back(elapsed / static_cast<double>(iteration_count));
     }
 
     g_sink.fetch_xor(local_sink, std::memory_order_relaxed);
-    PrintResult(name, 1, kSerialIterations, samples);
+    PrintResult(name, 1, iteration_count, samples);
 }
 
 template <class Function>
@@ -282,6 +284,10 @@ int main(int argc, char** argv) {
     });
     std::vector<std::byte> prefix_found_key;
     prefix_found_key.reserve(64);
+    RunSerial("prefix_block_validate_4096", [&](std::size_t) {
+        const infra::encoding::PrefixBlockReader validated(prefix_bytes);
+        return validated.IsValid() ? validated.EntryCount() : std::size_t{0};
+    }, (std::min)(kSerialIterations, std::size_t{100}));
     RunSerial("prefix_block_find_4096", [&](std::size_t i) {
         std::span<const std::byte> found_value;
         return prefix_reader.Find(Bytes(keys[i]), &prefix_found_key, &found_value)

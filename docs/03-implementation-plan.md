@@ -56,3 +56,7 @@ Compression Registry 输出后置检查已完成。第二轮 P1 重构继续覆�
 4. Cache Hash/KeyEqual 异常路径以及同 Key 的并发替换、删除和 Clear。
 5. Compression Registry 并发注册、重复 ID 竞争和共享 Codec 并发调用。
 6. 每项变更增加定向回归测试，并在同一最终 SHA 上执行完整 CI。
+
+P1 工作已完成。后续 P2-4/P2-5/P2-6 继续覆盖 PrefixBlock 输入验证及验证成本、
+XXH64/CRC32C 跨平台参考结果，以及 SkipList/Cache/Bloom 模型对照 Fuzz；
+三个 Fuzz 新目标必须纳入 CI 矩阵，不允许只在本地手动运行。

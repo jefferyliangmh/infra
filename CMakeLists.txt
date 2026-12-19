@@ -332,6 +332,9 @@ if(INFRA_BUILD_FUZZERS)
     infra_add_fuzzer(infra_fuzz_compression_registry
         fuzz/fuzz_compression_registry.cpp
         src/compression/registry.cpp)
+    infra_add_fuzzer(infra_fuzz_skip_list fuzz/fuzz_skip_list.cpp)
+    infra_add_fuzzer(infra_fuzz_sharded_lru_cache fuzz/fuzz_sharded_lru_cache.cpp)
+    infra_add_fuzzer(infra_fuzz_bloom_filter fuzz/fuzz_bloom_filter.cpp)
 endif()
 
 option(INFRA_BUILD_SOAK_TESTS "Build bounded concurrency soak tests" OFF)

@@ -21,6 +21,9 @@ jobs:
           - infra_fuzz_byte_codec
           - infra_fuzz_prefix_block
           - infra_fuzz_compression_registry
+          - infra_fuzz_skip_list
+          - infra_fuzz_sharded_lru_cache
+          - infra_fuzz_bloom_filter
     steps:
       - uses: actions/checkout@v4
       - name: Install Linux io_uring dependency

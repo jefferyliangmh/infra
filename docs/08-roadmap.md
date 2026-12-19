@@ -28,7 +28,8 @@
 
 ## P2 核心组件重构（当前工作）
 
-P2a–P2i 的提取交付已存在。第一轮稳定化已完成 Cache 插入/清理事务性、
-PrefixBlockBuilder 多容器追加、Bloom 批量容量检查和 Compression Registry
-超限返回值检查。第二轮 P1 优先完成 SkipList/PMR、ByteWriter、Bloom 双重
-哈希边界、Cache 同键并发及 Registry 并发注册/调用，再进行整批验证。
+P2a–P2i 的提取交付已存在。第一轮稳定化和第二轮 P1 核心正确性/生命周期
+重构已完成。本轮实施 P2-4 PrefixBlock/ByteReader 输入验证与验证成本优化、
+P2-5 XXH64/CRC32C 独立参考结果和跨平台一致性、P2-6 SkipList/Cache/Bloom
+模型对照 Fuzz；全部六个 Fuzz 目标已纳入 CI。最终验收以本批最终 SHA 的
+平台构建、sanitizer、API、Fuzz、Soak、Benchmark 和 Release 工作流为准。

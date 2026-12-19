@@ -121,6 +121,53 @@ This tranche closes the highest-risk boundaries from the second-pass review:
 - Full Linux GCC/Clang and Windows MSVC x64 CI, sanitizers, fuzz, soak, API gate,
   consumers, benchmarks, and release packaging run against the final commit SHA.
 
+## P2-4: encoding input validation and verification cost
+
+- PrefixBlockReader reuses its previous/current key buffers while validating and
+  searching instead of constructing a new pair of vectors for every entry.
+- Restart offsets use compact uint32 storage. Restart keys are borrowed spans into
+  the source block rather than copied key vectors; initial span-index reservation
+  is capped, avoiding allocation proportional to an untrusted restart count.
+- Malformed-block tests cover truncated trailers, impossible restart counts,
+  noncanonical/truncated varints, truncated suffixes, out-of-order keys, invalid
+  first offsets, duplicate/descending offsets, offsets inside entries or at the
+  end boundary, and restart entries with a nonzero shared prefix.
+- The fuzzer validates generated well-formed blocks, checks every generated
+  key/value round trip, and mutates structured blocks to reach deeper validator
+  states.
+- The benchmark runner measures PrefixBlockReader construction/validation
+  separately from exact lookup; the validation sample count is bounded so the
+  benchmark stays practical in CI.
+
+## P2-5: cross-platform algorithm consistency
+
+- XXH64 tests add 21 official upstream sanity vectors over deterministic
+  reference input, including 31/32/33, 63/64/65-byte boundaries, larger payloads
+  through 4 KiB, and both seed 0 and 0x9E3779B1.
+- The same published vectors are checked at eight input alignments.
+- CRC32C independent bitwise-oracle tests now sweep more unaligned offsets,
+  checking the selected backend against the same oracle. The test also confirms
+  the selected hardware/software backend agrees with runtime feature detection.
+
+Reference: Cyan4973/xxHash tests/sanity_test_vectors.h and
+tests/sanity_test.c; the published XXH64 specification defines little-endian
+input reads and platform-independent results.
+
+## P2-6: model-based container and filter fuzzing
+
+Three additional bounded libFuzzer targets are included:
+
+- SkipList executes random insert/find/erase/clear/snapshot sequences and
+  compares results, size, and order with std::map.
+- ShardedLRUCache models shard assignment, MRU/LRU order, replacement, eviction,
+  erase, clear, value lookup, total size, and byte charge with independent
+  standard-library structures.
+- Bloom Filter fuzzing checks AddBatch versus individual Add, no false negatives,
+  probe configuration, and raw-hash degenerate inputs.
+
+CI's fuzz matrix now builds and smoke-tests all six targets. Each target remains
+bounded by the existing per-target time and input-size limits.
+
 ## Remaining boundaries
 
 - A non-conforming compression codec may allocate above the requested limit
@@ -128,6 +175,7 @@ This tranche closes the highest-risk boundaries from the second-pass review:
 - Stateful Hash/KeyEqual injection remains unsupported by the cache constructor;
   the policy and map use default-constructed, stateless functors.
 - Bloom builder retains one 64-bit hash per key until Finish.
-- PrefixBlockReader validates the full block during construction and may
-  allocate restart-key storage.
+- PrefixBlockReader validates the full block during construction and allocates
+  compact restart-offset and borrowed restart-key span indexes; the source block
+  must remain alive and stable for the reader and returned value spans.
 - Hosted CI performance results are diagnostic, not cross-machine thresholds.

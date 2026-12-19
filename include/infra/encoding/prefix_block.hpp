@@ -168,8 +168,8 @@ public:
 
         std::size_t offset = restart_offsets_[restart_index];
         std::vector<std::byte> previous;
+        std::vector<std::byte> key;
         while (offset < entries_end_) {
-            std::vector<std::byte> key;
             std::span<const std::byte> value;
             std::size_t next = 0;
             if (!DecodeEntry(offset, previous, &key, &value, &next)) return false;
@@ -179,7 +179,9 @@ public:
                 *found_value = value;
                 return true;
             }
-            previous = std::move(key);
+            previous.swap(key);
+            if (key.capacity() < previous.capacity())
+                key.reserve(previous.capacity());
             offset = next;
         }
         return false;
@@ -191,7 +193,8 @@ private:
                      std::vector<std::byte>* key,
                      std::span<const std::byte>* value,
                      std::size_t* next,
-                     std::uint32_t* shared_out = nullptr) const {
+                     std::uint32_t* shared_out = nullptr,
+                     std::span<const std::byte>* restart_key_out = nullptr) const {
         ByteReader reader(block_.subspan(offset, entries_end_ - offset));
         std::uint32_t shared = 0, suffix = 0, value_size = 0;
         if (!reader.ReadVarint32(&shared) || !reader.ReadVarint32(&suffix) ||
@@ -205,6 +208,9 @@ private:
         key->assign(previous.begin(), previous.begin() + shared);
         if (shared_out != nullptr) *shared_out = shared;
         key->insert(key->end(), suffix_bytes.begin(), suffix_bytes.end());
+        if (restart_key_out != nullptr) {
+            *restart_key_out = shared == 0 ? suffix_bytes : std::span<const std::byte>{};
+        }
         *value = value_bytes;
         *next = offset + reader.Position();
         return true;
@@ -221,6 +227,9 @@ private:
         }
 
         restart_offsets_.reserve(count);
+        // Keep initial restart-key allocation bounded for untrusted trailers.
+        restart_keys_.reserve((std::min)(static_cast<std::size_t>(count),
+                                         std::size_t{64}));
         for (std::uint32_t i = 0; i < count; ++i) {
             const auto offset = detail::LoadU32LE(block_, entries_end_ +
                 static_cast<std::size_t>(i) * 4);
@@ -231,6 +240,7 @@ private:
 
         std::size_t offset = 0, restart_index = 0;
         std::vector<std::byte> previous;
+        std::vector<std::byte> key;
         bool has_previous = false;
         while (offset < entries_end_) {
             const bool is_restart = restart_index < restart_offsets_.size() &&
@@ -238,19 +248,24 @@ private:
             if (restart_index < restart_offsets_.size() &&
                 restart_offsets_[restart_index] < offset) return;
 
-            std::vector<std::byte> key;
             std::span<const std::byte> value;
+            std::span<const std::byte> restart_key;
             std::size_t next = 0;
             std::uint32_t shared = 0;
-            if (!DecodeEntry(offset, previous, &key, &value, &next, &shared) ||
+            if (!DecodeEntry(offset, previous, &key, &value, &next, &shared,
+                             is_restart ? &restart_key : nullptr) ||
                 next <= offset || (is_restart && shared != 0)) return;
 
             if (is_restart) {
-                restart_keys_.push_back(key);
+                // Restart entries have shared==0, so their uncompressed key is
+                // a contiguous borrowed span into the source block.
+                restart_keys_.push_back(restart_key);
                 ++restart_index;
             }
             if (has_previous && !detail::ByteLess(previous, key)) return;
-            previous = std::move(key);
+            previous.swap(key);
+            if (key.capacity() < previous.capacity())
+                key.reserve(previous.capacity());
             has_previous = true;
             offset = next;
             ++entry_count_;
@@ -261,8 +276,9 @@ private:
     std::span<const std::byte> block_;
     std::size_t entries_end_ = 0;
     std::size_t entry_count_ = 0;
-    std::vector<std::size_t> restart_offsets_;
-    std::vector<std::vector<std::byte>> restart_keys_;
+    std::vector<std::uint32_t> restart_offsets_;
+    // Each restart key is stored uncompressed in the borrowed source block.
+    std::vector<std::span<const std::byte>> restart_keys_;
     bool valid_ = false;
 };
 

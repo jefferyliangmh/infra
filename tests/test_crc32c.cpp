@@ -54,12 +54,12 @@ void TestSoftwareAgainstIndependentOracle() {
     };
 
     for (const std::size_t length : lengths) {
-        std::vector<std::byte> storage(length + 16);
+        std::vector<std::byte> storage(length + 64);
         for (auto& value : storage) {
             value = static_cast<std::byte>(random() & 0xFFu);
         }
 
-        for (std::size_t offset = 0; offset < 8; ++offset) {
+        for (std::size_t offset = 0; offset < 32; ++offset) {
             const ByteView input{storage.data() + offset, length};
             const auto expected = ReferenceCompute(input);
             INFRA_CHECK(CRC32C::ComputeSoftware(input) == expected);

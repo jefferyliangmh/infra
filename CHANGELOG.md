@@ -34,6 +34,11 @@ project version and tagged as `vX.Y.Z`.
 - Documented the runtime dependency inventory and the pre-1.0 release boundary.
 - Clarified deprecation, source-compatibility, package-version, and ABI policies.
 
+### Added
+
+- Add model-based libFuzzer targets for SkipList, ShardedLRUCache, and Bloom Filter; extend the Fuzz workflow to cover all six targets.
+- Add official XXH64 reference vectors over block-boundary, unaligned, seeded, and large inputs; add structured PrefixBlock corruption tests and validation-cost benchmark.
+
 ### Fixed
 
 - Serialize SkipList PMR allocation/deallocation across concurrent insert/erase/clear operations; add comparator exception-injection coverage for search and equivalence paths.

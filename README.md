@@ -15,11 +15,11 @@
 | `infra::execution` | FIFO Token Bucket RateLimiter | P1c 验证通过 |
 | `infra::codec` | CRC32C（软件表驱动 + SSE4.2 自动分派） | P2a 验证通过 |
 | `infra::hash` | XXH64 单条与批量哈希 | P2b 全矩阵验证通过 |
-| `infra::filter` | 内存态 Bloom Filter 构建与并发查询 | P2c 已交付；批量容量和零探测增量边界已加固 |
-| `infra::cache` | 泛型分片 LRU 缓存 | P2d 已交付；插入/清理事务性、哈希异常和同键并发已验证 |
-| `infra::containers` | PMR 支持的泛型有序 SkipList | P2e 已交付；比较器异常和 PMR 并发分配/释放已加固 |
+| `infra::filter` | 内存态 Bloom Filter 构建与并发查询 | P2c 已交付；退化探测边界、批量一致性及模型 Fuzz 已覆盖 |
+| `infra::cache` | 泛型分片 LRU 缓存 | P2d 已交付；事务边界、同键并发及模型 Fuzz 已覆盖 |
+| `infra::containers` | PMR 支持的泛型有序 SkipList | P2e 已交付；比较器异常、PMR 并发和 std::map 模型 Fuzz 已覆盖 |
 | `infra::compression` | 可插拔压缩 Codec Registry 与输出大小策略 | P2f 已交付；并发注册与共享 Codec 调用已验证 |
-| `infra::encoding` | 有界字节读写、LE 定宽整数、varint、长度前缀与重启式前缀压缩块 | P2i 已交付；ByteWriter 完整字段提交和自引用追加已加固 |
+| `infra::encoding` | 有界字节读写、LE 定宽整数、varint、长度前缀与重启式前缀压缩块 | P2i 已交付；ByteWriter 事务性、自引用追加和畸形 Block 验证已覆盖 |
 
 ## 技术要求
 
@@ -110,3 +110,13 @@ P2 算法提取已完成；当前补强重点是 cache 的失败原子性、Pref
 跨容器更新的异常安全、Bloom 批量添加的溢出检查和 Compression Registry
 对超限 codec 返回值的拒绝。详细范围与验收见
 [ P2 core components refactor ](docs/44-p2-core-components-refactor.md)。
+
+## P2 core-component stabilization
+
+P2-4 strengthens malformed PrefixBlock/ByteReader validation, reuses decode
+buffers, keeps restart offsets compact and restart keys borrowed, and separates
+reader validation-cost measurements from lookup benchmarks. P2-5 adds upstream
+XXH64 sanity vectors and expanded CRC32C oracle checks across input alignments.
+P2-6 adds model-based SkipList, ShardedLRUCache, and Bloom Filter fuzz targets;
+all six fuzzers run in the bounded CI matrix. See
+[ P2 core-component refactor ](docs/44-p2-core-components-refactor.md).
