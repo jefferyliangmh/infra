@@ -10,6 +10,25 @@
 
 namespace {
 
+class OversizedCodec final : public infra::compression::Codec {
+public:
+    [[nodiscard]] std::string_view Id() const noexcept override { return "oversized"; }
+
+    [[nodiscard]] infra::compression::CodecResult Compress(
+        std::span<const std::byte> input) const override {
+        return infra::compression::Bytes(input.begin(), input.end());
+    }
+
+    // Deliberately violates the codec contract to verify the registry's
+    // postcondition check. It cannot prevent this codec's own allocation.
+    [[nodiscard]] infra::compression::CodecResult Decompress(
+        std::span<const std::byte>,
+        std::optional<std::size_t>,
+        std::size_t max_output_size) const override {
+        return infra::compression::Bytes(max_output_size + 1, std::byte{0});
+    }
+};
+
 class PairCodec final : public infra::compression::Codec {
 public:
     [[nodiscard]] std::string_view Id() const noexcept override { return "pair"; }
@@ -58,6 +77,13 @@ int main() {
     CHECK(registry.Contains("none"));
     CHECK(!registry.Contains("pair"));
     CHECK(!registry.Register(nullptr));
+
+    auto oversized_codec = std::make_shared<OversizedCodec>();
+    CHECK(registry.Register(oversized_codec));
+    auto rejected_oversized = registry.Decompress(
+        "oversized", std::span<const std::byte>{}, std::nullopt, 8);
+    CHECK(!rejected_oversized);
+    CHECK(rejected_oversized.error().code == ErrorCode::output_limit_exceeded);
 
     auto codec = std::make_shared<PairCodec>();
     CHECK(registry.Register(codec));

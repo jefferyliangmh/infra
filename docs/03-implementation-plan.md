@@ -41,3 +41,17 @@
 EpochDomain 是 mutex-backed retire/collect 的 epoch/QSBR 风格回收域；reader fast path 使用 per-participant atomic epoch announce，但全套 API 不声称 lock-free。Participant thread-affinity、RAII guard 和显式 quiescent 是调用契约。
 
 项目仍为 0.x，不承诺稳定 ABI。PR 保持 Draft，不自动合并默认分支。
+
+
+## P2 核心组件集成重构（2026-12-19）
+
+P2a–P2i 的算法/组件提取已完成；本轮进入第二阶段的集成与异常安全复核，
+不是重新提取 LSM 源码。首批重构聚焦：
+
+1. ShardedLRUCache 插入/替换失败不得在提交成功前驱逐已有条目；Clear 在
+   分配退休句柄列表失败时不得出现半清理状态。
+2. PrefixBlockBuilder::Add 的多缓冲区追加必须具备一致的异常安全边界。
+3. BloomFilterBuilder::AddBatch 的容量加法必须先检查溢出并预留完整批次。
+4. Compression Registry 继续验证自定义 codec 返回值上限，并明确不能代替
+   codec 内部限额分配。
+5. 对每项修正增加定向异常路径/行为测试，并由同一最终 SHA 的完整 CI 验收。

@@ -174,3 +174,29 @@ A second successful run after the benchmark warning cleanup (workflow run 502600
 | Sharded-LRU lookup, 4,096 entries | 30,000 | 75.30 | 13,280,806 |
 
 The spread between these two hosted runs is itself evidence that CI is a smoke-test environment, not a stable benchmark lab. In particular, Bloom lookup moved in the opposite direction from most other cases. Keep both snapshots as raw observations; do not infer a regression or improvement from them.
+
+
+## P2 core-component rework review (2026-12-19)
+
+The first integrated hardening pass closes three concrete failure-path gaps:
+
+- ShardedLRUCache::Insert stages the LRU node and map node before evicting. Key
+  copy or allocation failure during new insertion no longer discards prior LRU
+  contents; the eviction path follows the stored map iterator and does not
+  repeat Hash/KeyEqual lookups after mutation begins. Clear reserves the complete
+  retirement list before clearing any shard and releases Value objects after all
+  locks are dropped.
+- PrefixBlockBuilder::Add reserves all three affected buffers before appending
+  entry bytes or updating restart/previous-key state. Allocation failure cannot
+  leave a partially appended entry.
+- BloomFilterBuilder::AddBatch checks size arithmetic before reserve and reserves
+  the complete batch before the noexcept hash/append loop.
+- Compression Registry retains its post-return output-size check. A regression
+  test deliberately uses a non-conforming codec to prove oversized output is
+  rejected; this does not protect against allocation performed internally by
+  that codec before it returns.
+
+The existing API constraints below remain: shard capacities are hard partitions,
+stateful hashers are not accepted by the current constructor, Bloom builder
+buffers one hash per inserted key, and custom codecs must enforce their own
+output cap while producing bytes.

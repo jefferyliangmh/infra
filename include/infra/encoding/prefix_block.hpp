@@ -66,6 +66,20 @@ public:
         if (static_cast<std::uint64_t>(entries_.size()) + entry_bytes > kMax)
             return false;
 
+        const auto additional_bytes = static_cast<std::size_t>(entry_bytes);
+        if (additional_bytes > entries_.max_size() - entries_.size() ||
+            key.size() > previous_key_.max_size() ||
+            (restart && restart_offsets_.size() == restart_offsets_.max_size())) {
+            return false;
+        }
+
+        // Reserve every buffer before changing the logical block. Once these
+        // reservations succeed, the following byte/uint32 insertions cannot
+        // allocate, so an allocation failure leaves the builder unchanged.
+        entries_.reserve(entries_.size() + additional_bytes);
+        if (restart) restart_offsets_.reserve(restart_offsets_.size() + 1);
+        previous_key_.reserve(key.size());
+
         if (restart) restart_offsets_.push_back(static_cast<std::uint32_t>(entries_.size()));
         detail::AppendVarint32(entries_, shared);
         detail::AppendVarint32(entries_, suffix);

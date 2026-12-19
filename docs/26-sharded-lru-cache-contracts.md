@@ -33,3 +33,20 @@
 
 ## 验收
 LRU 顺序、重复键替换、超大条目拒绝、Erase 后句柄生命周期、Clear、并发插入查询；GCC/Clang/MSVC、ASan/UBSan、TSan 和安装 consumer。
+
+
+## Exception-safety and eviction commit
+
+- Insert prepares the pending LRU node and entry before changing the shard. For a
+  new key, the map node is successfully inserted before capacity eviction begins.
+  A key-copy/allocation failure during staging leaves existing entries, charge,
+  and LRU order unchanged.
+- The LRU node keeps a pointer to its stable heap-allocated entry, and the entry
+  retains its map iterator. Eviction removes the exact map node without invoking
+  Hash/KeyEqual again after the eviction mutation has started.
+- Clear locks shards in increasing index order, computes the complete retirement
+  count and reserves its Value handle list before clearing any shard. If that
+  allocation fails, no shard has yet been cleared. Value destructors run after
+  all shard locks are released.
+- Hash/KeyEqual and Key operations used by map lookup/insertion still execute
+  under the relevant shard lock and must not re-enter the same cache.

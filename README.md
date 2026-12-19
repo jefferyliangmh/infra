@@ -15,11 +15,11 @@
 | `infra::execution` | FIFO Token Bucket RateLimiter | P1c 验证通过 |
 | `infra::codec` | CRC32C（软件表驱动 + SSE4.2 自动分派） | P2a 验证通过 |
 | `infra::hash` | XXH64 单条与批量哈希 | P2b 全矩阵验证通过 |
-| `infra::filter` | 内存态 Bloom Filter 构建与并发查询 | P2c 全矩阵验证通过 |
-| `infra::cache` | 泛型分片 LRU 缓存 | P2d 验证通过 |
+| `infra::filter` | 内存态 Bloom Filter 构建与并发查询 | P2c 已交付；批量输入边界加固中 |
+| `infra::cache` | 泛型分片 LRU 缓存 | P2d 已交付；插入/清理异常安全重构中 |
 | `infra::containers` | PMR 支持的泛型有序 SkipList | P2e 验证通过 |
 | `infra::compression` | 可插拔压缩 Codec Registry 与输出大小策略 | P2f 验证通过 |
-| `infra::encoding` | 有界字节读写、LE 定宽整数、varint、长度前缀与重启式前缀压缩块 | P2i 验证通过 |
+| `infra::encoding` | 有界字节读写、LE 定宽整数、varint、长度前缀与重启式前缀压缩块 | P2i 已交付；PrefixBlock Builder 异常安全加固中 |
 
 ## 技术要求
 
@@ -102,3 +102,11 @@ target_link_libraries(app PRIVATE infra::infra)
 P0 加固范围、事务顺序、持久化边界、崩溃恢复验证、Append 失败语义、
 1.0 兼容策略与发布前置条件见
 [Production Readiness Hardening](docs/42-production-readiness-hardening.md)。
+
+
+## P2 核心组件稳定化重构
+
+P2 算法提取已完成；当前补强重点是 cache 的失败原子性、PrefixBlockBuilder
+跨容器更新的异常安全、Bloom 批量添加的溢出检查和 Compression Registry
+对超限 codec 返回值的拒绝。详细范围与验收见
+[ P2 core components refactor ](docs/44-p2-core-components-refactor.md)。

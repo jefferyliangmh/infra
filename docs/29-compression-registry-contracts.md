@@ -34,3 +34,12 @@ registered codec IDs.
 No LZ4/Zstd implementation or vendored third-party source is included. This
 keeps the module independently buildable and lets consumers select dependency
 versions and licensing terms.
+
+
+## Postcondition regression boundary
+
+The registry checks the size returned by every decompressor and rejects a
+payload above max_output_size, even when a custom codec violates its contract.
+This is a postcondition check: it cannot prevent a non-conforming codec from
+allocating an oversized output before returning. Custom codecs remain responsible
+for enforcing the supplied limit during production.

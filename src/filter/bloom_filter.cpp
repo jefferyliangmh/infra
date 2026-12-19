@@ -80,7 +80,12 @@ void BloomFilterBuilder::AddHash(std::uint64_t hash) {
 }
 
 void BloomFilterBuilder::AddBatch(std::span<const ByteView> keys) {
+    if (keys.size() > hashes_.max_size() - hashes_.size()) {
+        throw std::length_error("Bloom filter hash batch exceeds vector max_size");
+    }
     hashes_.reserve(hashes_.size() + keys.size());
+    // Capacity is fully reserved before adding any hash; hashing itself is
+    // noexcept, so allocation failure cannot leave a partial batch appended.
     for (const ByteView key : keys) Add(key);
 }
 

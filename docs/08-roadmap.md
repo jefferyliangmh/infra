@@ -24,3 +24,13 @@
 - IOCP 批量 completion dequeue 与异步 flush optimization；需微基准和文件系统行为证据。
 - Epoch participant 注册池、分段 epoch 和 QSBR heartbeat；需在 participant 规模及读写比例 profile 后优化。
 - database/network/serial(Modbus) 消费方适配依然在上层，不将领域模型引入 infra。
+
+
+## P2 核心组件重构（当前工作）
+
+P2a–P2i 的提取交付已存在；继续进行稳定化重构，优先保证：
+- Cache 插入/清理的事务边界与 Value 析构锁外执行。
+- PrefixBlockBuilder 多容器追加的异常安全。
+- Bloom 批量哈希添加的尺寸溢出与完整预留。
+- Compression Registry 对违规 codec 输出的返回值检测。
+- 以 GCC/Clang/MSVC C++23、ASan/UBSan、TSan、Fuzz 和安装 consumer 验证最终提交。

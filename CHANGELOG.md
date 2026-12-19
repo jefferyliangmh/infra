@@ -8,6 +8,8 @@ project version and tagged as `vX.Y.Z`.
 
 ### Added
 
+- P2 core-component hardening for transactional cache updates, exception-safe prefix-block building, checked Bloom batches, and codec output-limit postconditions.
+
 - P1 integration hardening for filesystem special-file rejection, concurrent logging/metrics, and queued RateLimiter cancellation.
 - Linux x86_64 and Windows x64-only build, API compatibility, and release package matrix.
 
@@ -33,6 +35,9 @@ project version and tagged as `vX.Y.Z`.
 - Clarified deprecation, source-compatibility, package-version, and ABI policies.
 
 ### Fixed
+
+- Preserve existing cache entries when a staged insertion fails; make Clear reserve retirement storage before mutating shards.
+- Prevent PrefixBlockBuilder from partially appending an entry when a buffer reservation fails; guard Bloom AddBatch capacity arithmetic.
 
 - Prevent Linux OpenRead from blocking on FIFO paths before rejecting non-regular files; reject invalid WriteMode values consistently on POSIX and Windows.
 

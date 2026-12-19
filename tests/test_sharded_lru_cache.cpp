@@ -11,6 +11,30 @@
 
 namespace {
 using Cache = infra::cache::ShardedLRUCache<std::string, std::string>;
+
+struct CopyFaultKey final {
+    explicit CopyFaultKey(int input) noexcept : value(input) {}
+    CopyFaultKey(const CopyFaultKey& other) : value(other.value) {
+        if (copies_before_throw == 0) {
+            throw std::runtime_error("injected key copy failure");
+        }
+        if (copies_before_throw > 0) --copies_before_throw;
+    }
+    CopyFaultKey(CopyFaultKey&&) noexcept = default;
+    CopyFaultKey& operator=(const CopyFaultKey&) = default;
+    CopyFaultKey& operator=(CopyFaultKey&&) noexcept = default;
+
+    friend bool operator==(const CopyFaultKey&, const CopyFaultKey&) = default;
+
+    int value;
+    inline static int copies_before_throw{-1};
+};
+
+struct CopyFaultKeyHash final {
+    std::size_t operator()(const CopyFaultKey& key) const noexcept {
+        return std::hash<int>{}(key.value);
+    }
+};
 std::shared_ptr<const std::string> Value(std::string v) {
     return std::make_shared<const std::string>(std::move(v));
 }
@@ -62,7 +86,7 @@ struct ReentrantValue final {
 
 void TestValueDestructorsRunOutsideShardLocks() {
     using ReentrantCache = infra::cache::ShardedLRUCache<int, ReentrantValue>;
-    ReentrantCache cache(64, 1);
+    ReentrantCache cache(64, 4);
     std::atomic<int> callbacks{0};
     auto make_value = [&] {
         return std::make_shared<const ReentrantValue>([&] {
@@ -89,6 +113,35 @@ void TestValueDestructorsRunOutsideShardLocks() {
 
     INFRA_CHECK(callbacks.load(std::memory_order_relaxed) == 4);
 }
+void TestInsertFailureDoesNotEvictOrReplace() {
+    using FaultCache =
+        infra::cache::ShardedLRUCache<CopyFaultKey, int, CopyFaultKeyHash>;
+    FaultCache cache(8, 1);
+    const CopyFaultKey existing_key{1};
+    const CopyFaultKey new_key{2};
+    INFRA_CHECK(cache.Insert(
+        existing_key, std::make_shared<const int>(101), 8));
+
+    // The staged LRU key copy succeeds; the subsequent unordered_map key copy
+    // fails. Existing contents must remain intact because eviction is not yet
+    // part of the insertion commit.
+    CopyFaultKey::copies_before_throw = 1;
+    bool threw = false;
+    try {
+        (void)cache.Insert(new_key, std::make_shared<const int>(202), 8);
+    } catch (const std::runtime_error&) {
+        threw = true;
+    }
+    CopyFaultKey::copies_before_throw = -1;
+
+    INFRA_CHECK(threw);
+    const auto existing = cache.Lookup(existing_key);
+    INFRA_CHECK(existing && *existing == 101);
+    INFRA_CHECK(!cache.Lookup(new_key));
+    INFRA_CHECK(cache.Size() == 1);
+    INFRA_CHECK(cache.TotalCharge() == 8);
+}
+
 void TestConcurrentAccess() {
     infra::cache::ShardedLRUCache<int, int> c(1'000'000, 16);
     constexpr int nthreads = 8, nkeys = 1000;
@@ -111,7 +164,9 @@ void TestConcurrentAccess() {
 int main() {
     try {
         TestLru(); TestReplaceAndReject(); TestEraseLifetimeAndClear();
-        TestValueDestructorsRunOutsideShardLocks(); TestConcurrentAccess();
+        TestValueDestructorsRunOutsideShardLocks();
+        TestInsertFailureDoesNotEvictOrReplace();
+        TestConcurrentAccess();
         std::cout << "infra_cache_tests: PASS\n";
         return 0;
     } catch (const std::exception& e) {
