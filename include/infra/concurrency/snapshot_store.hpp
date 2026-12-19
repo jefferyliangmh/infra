@@ -1,5 +1,17 @@
 #pragma once
 
+// ============================================================================
+// 文件: include/infra/concurrency/snapshot_store.hpp
+// 模块: 并发组件：不可变快照存储
+// 职责: 以 shared_ptr 发布不可变版本，为读者提供稳定快照；写者串行发布单调递增版本。
+// 设计要点:
+//   - Read 使用 atomic shared_ptr acquire 取得当前版本，不获取写者互斥锁。
+//   - Publish 先完整构造新状态，再用 release 原子替换；构造失败时旧版本保持不变。
+//   - 旧版本由读者持有的 shared_ptr 自动延长生命周期，不需要读侧显式注册或回收屏障。
+// 线程安全与生命周期: 多个读者可并发 Read；多个写者由内部互斥锁串行化。快照中的 Value 通过 const 引用暴露，读者不得修改已发布对象。
+// ============================================================================
+
+
 #include "infra/core/error.hpp"
 
 #include <atomic>
@@ -26,8 +38,10 @@ struct SnapshotState final {
 template <class T>
 class SnapshotStore;
 
-// A pinned, immutable view. Keeping this object alive keeps its version and value
-// alive even after later publications or destruction of the SnapshotStore.
+// Snapshot 固定持有一个不可变版本。只要 Snapshot 自身存活，其版本和值就继续存活，
+// 即使 Store 后续发布了新版本，甚至 Store wrapper 已经析构，也不会使旧快照悬空。
+// Snapshot 通过 shared_ptr 持有某个不可变版本；即使 Store 发布了新版本，旧快照仍然有效。
+// Value() 返回 const 引用，其有效期不超过 Snapshot 对象本身。
 template <class T>
 class Snapshot final {
 public:
@@ -36,9 +50,11 @@ public:
     Snapshot(Snapshot&&) noexcept = default;
     Snapshot& operator=(Snapshot&&) noexcept = default;
 
+    // 读取此快照的不可变值；默认构造的空 Snapshot 不应调用 Value/Version。
     [[nodiscard]] const T& Value() const noexcept { return state_->value; }
     [[nodiscard]] const T& operator*() const noexcept { return Value(); }
     [[nodiscard]] const T* operator->() const noexcept { return &Value(); }
+    // 读取发布版本号；版本仅在同一个 Store 内单调递增。
     [[nodiscard]] std::uint64_t Version() const noexcept { return state_->version; }
 
 private:
@@ -49,11 +65,12 @@ private:
     std::shared_ptr<const detail::SnapshotState<T>> state_;
 };
 
-// Immutable snapshot publication with shared_ptr-based RCU-style reclamation.
-// Readers atomically pin one complete version and never take the writer mutex.
-// Writers are serialized so version assignment and publication cannot be lost.
-// The last reader releases the old state; there is no raw-pointer grace-period API.
-// Atomic shared_ptr is not guaranteed to be lock-free by the C++ implementation.
+// 基于 shared_ptr 的不可变快照发布，采用类似 RCU 的版本固定与延迟回收方式。
+// 读者通过原子 shared_ptr 固定一个完整版本，不获取写者互斥锁；写者串行化，避免版本分配/发布丢失。
+// 最后一个读者释放旧版本后，旧状态自动析构；不需要裸指针 grace-period API。
+// C++ 标准库不保证 atomic<shared_ptr> 一定 lock-free，因此本组件不宣称读路径无锁。
+// 轻量读、多写者串行的快照发布器。内部 current_ 是 atomic shared_ptr，读者不获取写者互斥锁。
+// T 在发布后必须通过 Snapshot 的 const 视图访问；不要通过外部别名继续修改已发布对象。
 template <class T>
 class SnapshotStore final {
     static_assert(std::is_move_constructible_v<T>,
@@ -71,12 +88,17 @@ public:
     SnapshotStore(SnapshotStore&&) = delete;
     SnapshotStore& operator=(SnapshotStore&&) = delete;
 
+    // 获取当前快照。acquire 与 Publish 的 release store 配对，确保读者看到完整构造的 T。
+    // shared_ptr 引用计数同时解决旧版本回收，不需要读者显式登记临界区。
     [[nodiscard]] Snapshot<T> Read() const noexcept {
         return Snapshot<T>(current_.load(std::memory_order_acquire));
     }
 
-    // Publishes a new immutable value and returns its strictly increasing version.
-    // Failure leaves the currently published snapshot unchanged.
+    // 发布一个不可变新值并返回严格递增的版本号。
+    // 若对象构造、内存分配或版本推进失败，当前已发布快照保持不变。
+    // 发布新值：先在写者互斥锁内分配下一版本并构造完整不可变状态，再 release 原子替换。
+    // 构造/分配失败时 current_ 不变；旧状态只有在最后一个 Snapshot 释放后才析构。
+    // 返回新版本号；版本号耗尽或内存/值构造失败时返回错误。
     [[nodiscard]] Result<std::uint64_t> Publish(T next_value) {
         std::lock_guard lock(writer_mutex_);
         if (version_ == std::numeric_limits<std::uint64_t>::max())
@@ -96,6 +118,7 @@ public:
         }
     }
 
+    // 读取当前已发布版本号；这是并发观测值，不应将它用作跨对象事务锁。
     [[nodiscard]] std::uint64_t CurrentVersion() const noexcept {
         return current_.load(std::memory_order_acquire)->version;
     }

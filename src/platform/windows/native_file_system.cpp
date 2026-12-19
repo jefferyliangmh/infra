@@ -1,4 +1,16 @@
 #define NOMINMAX
+// ============================================================================
+// 文件: src/platform/windows/native_file_system.cpp
+// 模块: I/O 平台实现：Windows 文件系统
+// 职责: 使用 CreateFileW/ReadFile/WriteFile/FlushFileBuffers/MoveFileExW 等 Win32 API 实现通用文件接口。
+// 设计要点:
+//   - Reader/Writer 通过 SetFilePointerEx + ReadFile/WriteFile 操作共享 HANDLE；互斥量保护“定位+读写”整个序列。
+//   - 循环处理部分读写；写入错误时保留已成功前缀的逻辑长度更新，不承诺回滚。
+//   - WriteMode 在打开文件前验证；句柄打开后再读取文件大小，避免依赖路径预检查。
+//   - AtomicReplace 使用 MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH；目录 FlushFileBuffers 另行尝试。
+// 错误处理: 立即保存 GetLastError；仅对明确的目录 Flush 不支持错误返回 not_supported，其余错误正常传播。
+// ============================================================================
+
 #include "infra/io/native_file_system.hpp"
 
 #include <Windows.h>
@@ -18,6 +30,7 @@
 namespace infra::io {
 namespace {
 
+// 将 Win32 错误码映射为库内稳定 Errc；原始 DWORD 通过 system_category error_code 保留。
 Errc MapWindowsError(DWORD value) noexcept {
     if (value == ERROR_FILE_NOT_FOUND || value == ERROR_PATH_NOT_FOUND) return Errc::not_found;
     if (value == ERROR_ALREADY_EXISTS || value == ERROR_FILE_EXISTS) return Errc::already_exists;
@@ -40,12 +53,15 @@ std::unexpected<Error> WindowsError(
                 std::error_code(static_cast<int>(value), std::system_category()));
 }
 
+// Windows 文件 API 使用有符号 64 位 LONGLONG 表示偏移；用减法检查长度避免加法溢出。
 bool ValidRange(std::uint64_t offset, std::size_t length) noexcept {
     const auto maximum = static_cast<std::uint64_t>(
         (std::numeric_limits<LONGLONG>::max)());
     return offset <= maximum && length <= maximum - offset;
 }
 
+// Windows 同步句柄 Reader。ReadFile 通过共享 HANDLE 当前指针进行读取，所以 mutex_ 必须覆盖
+// SetFilePointerEx + 整个 ReadFile 循环，不能只保护单个 API 调用。
 class WindowsReadableFile final : public IReadableFile {
 public:
     WindowsReadableFile(HANDLE handle, std::uint64_t size) noexcept
@@ -54,6 +70,8 @@ public:
         if (handle_ != INVALID_HANDLE_VALUE) (void)::CloseHandle(handle_);
     }
 
+    // 先把 HANDLE 文件指针移动到 offset，再循环读取目标范围；互斥量保证两步不会被另一个读线程插入。
+    // 打开时记录的 size_ 是长度快照；如果文件随后变短，ReadFile 可能提前返回 0/短读。
     Result<std::size_t> ReadAt(
         std::uint64_t offset, MutableByteView destination) const override {
         if (destination.empty() || offset >= size_) return std::size_t{0};
@@ -96,6 +114,8 @@ private:
     mutable std::mutex mutex_;
 };
 
+// Windows 同步写句柄。由于 SetFilePointerEx 修改 HANDLE 共享游标，WriteAt/Append/Sync/Size
+// 均由一个互斥量串行化，以保护游标、size_ 和 append_offset_ 的一致性。
 class WindowsWritableFile final : public IWritableFile {
 public:
     WindowsWritableFile(HANDLE handle, std::uint64_t size) noexcept
@@ -114,12 +134,16 @@ public:
         return WriteAtLocked(append_offset_, source);
     }
 
+    // 当前写入通过同步 Win32 API 直接进入 OS，不存在库内缓存；Flush 因此不执行额外操作。
+    // 需要持久性请求时调用 Sync/FlushFileBuffers。
     Status Flush() override {
         std::lock_guard lock(mutex_);
         // Native backend writes directly through synchronous Win32 calls.
         return {};
     }
 
+    // FlushFileBuffers 请求刷新该文件句柄的数据与相关元数据；失败必须返回真实 GetLastError。
+    // 成功仍不构成对所有设备写缓存/虚拟化层的绝对掉电保证。
     Status Sync() override {
         std::lock_guard lock(mutex_);
         if (::FlushFileBuffers(handle_)) return {};
@@ -133,6 +157,8 @@ public:
     }
 
 private:
+    // 调用方必须持有 mutex_。每轮重新定位到 offset + completed，再 WriteFile 当前剩余部分，
+    // 以应对部分写入；失败时 UpdateSize 记录已写入前缀，不把错误误解为完全未修改文件。
     Status WriteAtLocked(std::uint64_t offset, ByteView source) {
         if (source.empty()) return {};
         if (!ValidRange(offset, source.size())) {
@@ -180,6 +206,7 @@ private:
     std::uint64_t append_offset_;
 };
 
+// 基于 LockFileEx 的跨进程锁。OVERLAPPED 是锁请求/释放所使用的稳定状态，需与句柄一起保留。
 class WindowsFileLock final : public IFileLock {
 public:
     explicit WindowsFileLock(HANDLE handle) noexcept : handle_(handle) {}
@@ -225,6 +252,8 @@ std::wstring WildcardPath(const std::filesystem::path& directory) {
 
 } // namespace
 
+// 用宽字符 CreateFileW 直接接收 std::filesystem::path 的原生 Windows 路径，避免窄字符编码转换。
+// 共享标志允许其他句柄同时读/写/删除；具体读写一致性由文件系统及接口快照语义定义。
 Result<std::unique_ptr<IReadableFile>> NativeFileSystem::OpenRead(
     const std::filesystem::path& path) {
     if (path.empty()) return Fail(Errc::invalid_argument, "OpenRead path is empty");
@@ -255,6 +284,8 @@ Result<std::unique_ptr<IReadableFile>> NativeFileSystem::OpenRead(
     }
 }
 
+// 先验证 WriteMode，再映射到 CREATE_ALWAYS/OPEN_ALWAYS；这样非法枚举值不会意外截断文件。
+// 打开后再 GetFileSizeEx，以实际 HANDLE 对象状态初始化 Size 与逻辑 Append offset。
 Result<std::unique_ptr<IWritableFile>> NativeFileSystem::OpenWrite(
     const std::filesystem::path& path, WriteMode mode) {
     if (path.empty()) return Fail(Errc::invalid_argument, "OpenWrite path is empty");
@@ -351,6 +382,8 @@ Status NativeFileSystem::TruncateFile(
     return {};
 }
 
+// MOVEFILE_REPLACE_EXISTING 请求替换目标，MOVEFILE_WRITE_THROUGH 请求等待移动操作写穿。
+// 这是平台命名空间替换语义，不替代调用方对目录/卷掉电行为的部署验证。
 Status NativeFileSystem::AtomicReplace(
     const std::filesystem::path& source,
     const std::filesystem::path& destination) {
@@ -392,6 +425,8 @@ Status NativeFileSystem::CreateDirectoryIfMissing(
     return {};
 }
 
+// FindFirst/FindNext 枚举直接子项；使用 guard 确保所有错误返回路径都会 FindClose。
+// 遇到非 ERROR_NO_MORE_FILES 的枚举错误时丢弃局部结果，不返回部分列表。
 Result<std::vector<std::filesystem::path>> NativeFileSystem::ListChildren(
     const std::filesystem::path& directory) const {
     if (directory.empty()) return Fail(Errc::invalid_argument, "directory path is empty");
@@ -426,6 +461,8 @@ Result<std::vector<std::filesystem::path>> NativeFileSystem::ListChildren(
     return children;
 }
 
+// FILE_FLAG_BACKUP_SEMANTICS 允许 CreateFileW 打开目录句柄，再尝试 FlushFileBuffers。
+// 只有 ERROR_INVALID_FUNCTION/ERROR_NOT_SUPPORTED 表示能力不支持；ACL/设备等错误不得吞掉。
 Result<DirectorySyncResult> NativeFileSystem::SyncDirectory(
     const std::filesystem::path& directory) {
     if (directory.empty()) return Fail(Errc::invalid_argument, "directory path is empty");
@@ -452,6 +489,8 @@ Result<DirectorySyncResult> NativeFileSystem::SyncDirectory(
     return DirectorySyncResult::synced;
 }
 
+// 创建锁文件并申请 LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY；冲突立即返回错误，不隐式等待。
+// 成功后 WindowsFileLock 持有 HANDLE 和 OVERLAPPED，直到显式 Release 或析构。
 Result<std::unique_ptr<IFileLock>> NativeFileSystem::AcquireExclusive(
     const std::filesystem::path& lock_path) {
     if (lock_path.empty()) return Fail(Errc::invalid_argument, "lock path is empty");

@@ -1,3 +1,15 @@
+// ============================================================================
+// 文件: src/filter/bloom_filter.cpp
+// 模块: 过滤组件：Bloom Filter 构建与查询
+// 职责: 把 XXH64 哈希映射到紧凑位数组，以概率型预筛查减少后续精确索引访问。
+// 设计要点:
+//   - 位数按 key_count * bits_per_key 计算，并向上对齐到 64 bit word；最小使用 64 bit。
+//   - 探测次数近似使用 bits_per_key * ln(2)，并限制在 [1, 30]，控制误判率与 CPU 成本。
+//   - 使用双重哈希 position(i) = h1 + i * delta，避免为每个探测点重复完整哈希输入。
+//   - Builder 先预留完整批量哈希容量，再执行 noexcept 哈希，保证 AddBatch 不留下半批结果。
+// 注意事项: Bloom Filter 可误判存在但不能误判不存在；构建和查询必须使用相同 seed 与哈希方案。
+// ============================================================================
+
 #include "infra/filter/bloom_filter.hpp"
 
 #include "infra/hash/xxh64.hpp"
@@ -12,12 +24,16 @@
 namespace infra::filter {
 namespace {
 
+// Bloom 的近似最优探测次数为 (m/n) * ln(2)。这里以 0.69 近似 ln(2)，
+// 并将次数限制到 [1, 30]，避免极端参数导致循环成本过高或出现 0 次探测。
 [[nodiscard]] std::size_t ProbeCountFor(std::uint32_t bits_per_key) noexcept {
     const auto probes = static_cast<std::size_t>(
         static_cast<double>(bits_per_key) * 0.69);
     return std::clamp<std::size_t>(probes, 1, 30);
 }
 
+// 计算位数组长度并对齐到 64 位 word。所有乘法和 +63 的对齐运算都先做溢出检查，
+// 否则 size_t 回绕可能导致实际分配远小于预期，后续位索引越界。
 [[nodiscard]] std::size_t CheckedBitCount(
     std::size_t key_count, std::uint32_t bits_per_key) {
     constexpr std::size_t kMinimumBits = 64;
@@ -43,6 +59,8 @@ BloomFilter::BloomFilter(std::vector<std::uint64_t> words,
       probe_count_(probe_count),
       seed_(seed) {}
 
+// 查询路径只读，因此同一个完成构建的 BloomFilter 可被多个线程并发访问。
+// 若任一探测位为 0，可确定该 Key 从未被插入；全部为 1 只代表可能存在（假阳性）。
 bool BloomFilter::MightContain(ByteView key) const noexcept {
     if (Empty()) return true;
 
@@ -75,6 +93,8 @@ void BloomFilterBuilder::AddHash(std::uint64_t hash) {
     hashes_.push_back(hash);
 }
 
+// 批量添加采用预留后提交：先检查 max_size 算术并 Reserve 完整目标容量。
+// XXH64::Compute 为 noexcept；Reserve 成功后追加哈希不会再因 vector 扩容失败而留下部分批次。
 void BloomFilterBuilder::AddBatch(std::span<const ByteView> keys) {
     if (keys.size() > hashes_.max_size() - hashes_.size()) {
         throw std::length_error("Bloom filter hash batch exceeds vector max_size");
@@ -85,12 +105,16 @@ void BloomFilterBuilder::AddBatch(std::span<const ByteView> keys) {
     for (const ByteView key : keys) Add(key);
 }
 
+// Finish 是右值限定操作，表示消费构建过程并生成不可变过滤器。
+// 先精确计算/分配最终位数组，再遍历收集的哈希并置位；返回后不再保留可变 Builder 状态。
 BloomFilter BloomFilterBuilder::Finish() && {
     if (hashes_.empty()) return {};
 
     const std::size_t bit_count = CheckedBitCount(hashes_.size(), bits_per_key_);
     std::vector<std::uint64_t> words(bit_count / 64, 0);
 
+    // 双重哈希产生一组探测位置：每轮 position += delta；uint64_t 自然模 2^64 回绕，
+    // 再对 bit_count 取模映射到位数组。BloomProbeDelta 保证步长非零，避免重复探测同一位。
     for (const std::uint64_t hash : hashes_) {
         std::uint64_t position = static_cast<std::uint32_t>(hash);
         const std::uint64_t delta = detail::BloomProbeDelta(hash);

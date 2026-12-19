@@ -1,4 +1,15 @@
 #pragma once
+// ============================================================================
+// 文件: include/infra/observability/tracing.hpp
+// 模块: 可观测性组件：RAII Span 与 Sink 分发
+// 职责: 将 TraceContext、父 Span 关系和耗时测量封装为显式 StartSpan + RAII End 生命周期。
+// 设计要点:
+//   - Tracer 在构造时冻结 Sink 列表；ScopedSpan 持有该列表的 shared_ptr，创建后不受 Tracer wrapper 销毁影响。
+//   - Span ID 由调用方提供，库不隐式生成随机标识；时间测量使用 steady_clock，避免系统时钟回拨。
+//   - End 幂等；显式 End 可观察 Sink 错误，析构自动 End 但不会抛出 Sink 异常。
+// 注意事项: SpanRecord::name 仅在 OnSpanEnd 回调期间有效；Sink 可能并发接收多个 Span，必须自行同步。
+// ============================================================================
+
 
 #include "infra/core/error.hpp"
 #include "infra/observability/trace_context.hpp"
@@ -16,6 +27,7 @@
 
 namespace infra::observability {
 
+// 一次 Span 结束事件。name 是借用视图，仅在 ITraceSink::OnSpanEnd 调用期间有效；Sink 不得保留该视图。
 struct SpanRecord final {
     TraceContext context;
     SpanId parent_span_id; // All-zero for a root span.
@@ -23,16 +35,15 @@ struct SpanRecord final {
     std::uint64_t duration_ns{0};
 };
 
-// A sink can be called concurrently by independent spans. Implementations
-// must synchronize their own state and must not retain SpanRecord::name.
+// 不同线程结束的 Span 可能并发调用同一个 Sink。实现必须保护自身可变状态，且不能保留 SpanRecord::name。
 class ITraceSink {
 public:
     virtual ~ITraceSink() = default;
     [[nodiscard]] virtual Status OnSpanEnd(const SpanRecord& span) = 0;
 };
 
-// Move-only RAII span. End() is idempotent; explicit callers can observe sink
-// failures. The destructor ends an unfinished span and suppresses sink errors.
+// 只移动的 RAII Span。End 幂等；显式调用者可收到 Sink 错误。未显式结束时析构自动调用 End，
+// 但析构为 noexcept 路径，会抑制 Sink 错误，避免异常穿透析构函数。
 class ScopedSpan final {
 public:
     using Clock = std::chrono::steady_clock;
@@ -55,7 +66,7 @@ public:
         try {
             (void)End();
         } catch (...) {
-            // Destructors never propagate user sink failures.
+            // 析构函数不能传播用户 Sink 异常，避免在栈展开/对象销毁阶段触发二次异常。
         }
     }
 
@@ -115,8 +126,8 @@ private:
     bool ended_{false};
 };
 
-// Tracer owns an immutable sink set. Span IDs are supplied by the caller so
-// infra does not impose a global RNG, entropy, or ID-generation policy.
+// Tracer 持有不可变 Sink 集合。Span ID 由调用方提供，infra 不强制全局 RNG、熵源或 ID 生成算法。
+// 多个 ScopedSpan 可共享同一 Sink 列表；Sink 自身必须支持并发调用。
 class Tracer final {
 public:
     using SinkList = std::vector<std::shared_ptr<ITraceSink>>;
@@ -128,6 +139,8 @@ public:
         }
     }
 
+    // 创建一个新的 RAII Span。name 必须非空，context 的 TraceId/SpanId 必须有效；
+    // parent_span_id 为全零表示根 Span。名字会被复制到 ScopedSpan，避免调用方 string_view 悬空。
     [[nodiscard]] Result<ScopedSpan> StartSpan(
         std::string_view name,
         TraceContext context,

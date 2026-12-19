@@ -1,4 +1,15 @@
 #pragma once
+// ============================================================================
+// 文件: include/infra/observability/trace_context.hpp
+// 模块: 可观测性组件：W3C Trace Context 标识与 traceparent 编解码
+// 职责: 提供跨模块/跨服务传播的 TraceId、SpanId、采样标记及 version 00 traceparent 格式化。
+// 设计要点:
+//   - TraceId 固定 16 字节，SpanId 固定 8 字节；全零标识按 W3C 规则视为无效。
+//   - 标识生成策略交由应用/runtime 提供，不引入全局随机数发生器、熵源或平台策略。
+//   - ParseTraceParent 严格检查长度、分隔符、版本、十六进制字符及非零标识；Format 输出小写规范形式。
+// 注意事项: Trace Context 是关联上下文，不是认证凭据；trace_flags 不应作为安全授权条件。
+// ============================================================================
+
 
 #include "infra/core/error.hpp"
 
@@ -9,8 +20,8 @@
 
 namespace infra::observability {
 
-// W3C Trace Context identifiers. Generation is deliberately left to the
-// application/runtime so this header does not impose an RNG or platform policy.
+// W3C Trace Context 标识。生成逻辑交由应用/runtime 负责，避免通用头文件强制引入 RNG、熵源或平台策略。
+// 128 位 Trace ID；全零值保留为无效标识。字节数组按协议顺序保存，不直接依赖整数端序。
 struct TraceId final {
     std::array<std::uint8_t, 16> bytes{};
 
@@ -24,6 +35,7 @@ struct TraceId final {
     friend constexpr bool operator==(const TraceId&, const TraceId&) = default;
 };
 
+// 64 位 Span ID；全零值保留为无效标识。一个 Trace 内每个 Span 应由调用方生成不同 ID。
 struct SpanId final {
     std::array<std::uint8_t, 8> bytes{};
 
@@ -37,6 +49,7 @@ struct SpanId final {
     friend constexpr bool operator==(const SpanId&, const SpanId&) = default;
 };
 
+// 当前 Span 的传播上下文。trace_flags 按 W3C Trace Context 字节保留，最低位表示 sampled 标志。
 struct TraceContext final {
     TraceId trace_id;
     SpanId span_id;
@@ -53,8 +66,9 @@ struct TraceContext final {
     friend constexpr bool operator==(const TraceContext&, const TraceContext&) = default;
 };
 
-// Version 00 traceparent is exactly 55 ASCII bytes:
-// 00-<32 lowercase hex>-<16 lowercase hex>-<2 lowercase hex>.
+// W3C Trace Context version 00 的 traceparent 固定为 55 个 ASCII 字节：
+// 00-<32 位 TraceId 十六进制>-<16 位 SpanId 十六进制>-<2 位 flags 十六进制>。
+// Parse 接受大小写十六进制输入；Format 始终输出小写规范形式。
 using TraceParent = std::array<char, 55>;
 
 [[nodiscard]] inline constexpr int HexValue(char value) noexcept {
@@ -64,6 +78,8 @@ using TraceParent = std::array<char, 55>;
     return -1;
 }
 
+// 解析 version 00 traceparent。长度/分隔符/版本错误、非法十六进制或全零 ID 均返回 invalid_argument。
+// 输入仅在调用期间借用；成功结果完全拥有 TraceId/SpanId/flags，不保存原字符串视图。
 [[nodiscard]] inline Result<TraceContext> ParseTraceParent(std::string_view value) {
     if (value.size() != 55 || value.substr(0, 3) != "00-" ||
         value[35] != '-' || value[52] != '-') {
@@ -98,6 +114,7 @@ using TraceParent = std::array<char, 55>;
     return context;
 }
 
+// 将有效 TraceContext 编码成固定长度 traceparent，输出小写十六进制；无效上下文拒绝格式化。
 [[nodiscard]] inline Result<TraceParent> FormatTraceParent(
     const TraceContext& context) {
     if (!context.IsValid()) {

@@ -1,4 +1,16 @@
 #pragma once
+
+// ============================================================================
+// 文件: include/infra/memory/arena.hpp
+// 模块: 内存组件：单调增长 Arena 分配器
+// 职责: 为批量生命周期对象提供按块分配和整体回收，减少小对象反复 malloc/free 的开销。
+// 设计要点:
+//   - Allocate 使用当前块的对齐游标作为快路径；空间不足时分配新块或独立大块。
+//   - Allocate/Reset 不逐个释放对象；Create 仅允许 trivially_destructible 类型，避免整体回收漏调析构。
+//   - 对齐要求为非零 2 的幂；所有大小计算先检查溢出，失败返回 Result 而不是返回未对齐内存。
+// 线程安全与生命周期: Arena 线程亲和/非线程安全，调用方需外部串行化 Allocate/Create/Reset。Reset 或析构会立即使此前返回的所有指针和 span 失效。
+// ============================================================================
+
 #include "infra/core/error.hpp"
 #include "infra/core/byte_view.hpp"
 
@@ -16,10 +28,10 @@
 
 namespace infra {
 
-// A monotonic arena. It is thread-confined: callers must externally serialize
-// Allocate/Create/Reset. Reset and destruction invalidate every returned view/pointer.
-// The arena does not run object destructors; Create is restricted to trivially
-// destructible types so that bulk release cannot skip required destruction.
+// 单调增长 Arena。线程亲和/非线程安全：Allocate/Create/Reset 必须由调用方外部串行化。
+// Reset 和析构会释放全部块，立即使此前返回的所有指针/span 失效。
+// Arena 不会逐个调用对象析构函数；Create 仅允许平凡可析构类型，确保整体释放内存块时不会跳过
+// 必须执行的资源释放逻辑。含有文件句柄、锁、智能指针等 RAII 成员的对象不得通过 Create 创建。
 class Arena final {
 public:
     explicit Arena(std::size_t block_size = 4096) : block_size_(block_size) {
@@ -34,6 +46,9 @@ public:
     Arena(Arena&&) = delete;
     Arena& operator=(Arena&&) = delete;
 
+    // 分配至少 bytes 字节并满足 alignment 对齐。alignment 必须为非零 2 的幂；
+    // 当前块有足够空间时仅推进游标（快路径），否则申请新块/大块（慢路径）。
+    // 返回的 span 不拥有内存，生命周期由 Arena 管理；失败以 Errc 返回，不抛出分配失败异常。
     [[nodiscard]] Result<MutableByteView> Allocate(
         std::size_t bytes,
         std::size_t alignment = alignof(std::max_align_t)) {
@@ -73,6 +88,8 @@ public:
         return MutableByteView{data, bytes};
     }
 
+    // 在 Arena 分配区间上 placement-new 构造 T。静态限制 trivially_destructible，
+    // 因 Reset/析构只释放内存块而不会逐对象调用析构函数。
     template <class T, class... Args>
     [[nodiscard]] Result<T*> Create(Args&&... args) {
         static_assert(std::is_trivially_destructible_v<T>,
@@ -89,7 +106,8 @@ public:
         }
     }
 
-    // Reset invalidates all pointers and views previously returned by this arena.
+    // Reset 会立即使此前通过 Allocate/Create 返回的所有指针和视图失效，调用方不得继续访问。
+    // 释放所有标准块和大块并清零账本；不运行对象析构，所有先前返回的指针立即失效。
     void Reset() noexcept {
         for (const Block& block : blocks_) {
             ::operator delete(block.data, std::align_val_t{block.alignment});
@@ -97,6 +115,7 @@ public:
         blocks_.clear();
     }
 
+    // 返回已向系统申请的总容量（包含块内尚未使用空间），不是已分配对象字节数。
     [[nodiscard]] std::size_t BytesReserved() const noexcept {
         std::size_t total = 0;
         for (const Block& block : blocks_) total += block.size;

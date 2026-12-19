@@ -1,4 +1,16 @@
 #pragma once
+
+// ============================================================================
+// 文件: include/infra/concurrency/thread_pool.hpp
+// 模块: 并发组件：有界工作线程池
+// 职责: 把任务提交、排队、执行、异常隔离与关闭过程封装为统一的 C++23 接口。
+// 设计要点:
+//   - 固定 worker 数量 + 有界 FIFO；非阻塞 TrySubmit 与可取消等待的 Submit 分离。
+//   - Shutdown 的首个调用确定 drain/cancel_pending 模式，后续调用等待同一次 join。
+//   - StopToken 只影响等待入队，不会中断已接受或正在执行的任务。
+// 线程安全与生命周期: 任务和错误回调可在不同 worker 上并发执行；析构前必须停止外部生产者；worker 不得 Join 或销毁自身线程池。
+// ============================================================================
+
 #include "infra/core/error.hpp"
 #include <algorithm>
 #include <atomic>
@@ -15,24 +27,28 @@
 #include <vector>
 
 namespace infra {
+// drain：不再接受新任务，但执行完所有已入队任务；cancel_pending：取消尚未开始的任务。
+// 两种模式都不会强行中断正在执行的用户任务。
 enum class ShutdownMode { drain, cancel_pending };
 
+// 线程池创建参数。worker_count 必须大于 0；queue_capacity 是等待队列容量，不包含正在执行的任务。
 struct ThreadPoolOptions final {
     std::size_t worker_count{
         static_cast<std::size_t>(std::max(1u, std::thread::hardware_concurrency()))};
     std::size_t queue_capacity{1024};
-    // Invoked on worker threads; calls can overlap. It must be thread-safe and
-    // must not destroy this ThreadPool.
+    // 错误回调在 worker 线程中执行，多个 worker 可能并发调用；回调必须线程安全，且不得销毁所属 ThreadPool。
     std::function<void(std::exception_ptr)> error_handler;
 };
 
-// Fixed-size pool with a bounded FIFO pending-task queue.
-// Stop-token cancellation applies to Submit's wait, not to accepted/running work.
-// Owner must stop producers and externally synchronize object destruction.
+// 固定 worker 数量、有限 FIFO 等待队列的线程池。
+// stop_token 只取消 Submit 对队列空位的等待，不撤销已接受或正在执行的任务。
+// 析构要求所有外部生产者已停止并与销毁线程完成同步。
 class ThreadPool final {
 public:
     using Task = std::move_only_function<void()>;
 
+    // 创建 worker。若创建中途线程启动失败，先通知已启动 worker 退出并 join，随后再抛出异常，
+    // 避免局部 joinable jthread 析构导致 terminate。
     explicit ThreadPool(ThreadPoolOptions options = {})
         : queue_capacity_(options.queue_capacity),
           error_handler_(std::move(options.error_handler)) {
@@ -63,6 +79,8 @@ public:
     ThreadPool(ThreadPool&&) = delete;
     ThreadPool& operator=(ThreadPool&&) = delete;
 
+    // 非阻塞提交：队列满立即返回 queue_full，不会等待 worker 释放空间。
+    // 任务成功入队后由线程池持有其捕获对象，直到执行结束或 cancel_pending 摘除。
     [[nodiscard]] Status TrySubmit(Task task) {
         if (!task) return Fail(Errc::invalid_argument, "empty task");
         {
@@ -77,6 +95,8 @@ public:
         return {};
     }
 
+    // 阻塞式提交：队列满时等待空位，stop_token 可中止等待；被接受后不再响应该 token。
+    // worker 若向同一已满线程池阻塞提交，会自我等待，故返回 would_deadlock。
     [[nodiscard]] Status Submit(Task task, std::stop_token stop = {}) {
         if (!task) return Fail(Errc::invalid_argument, "empty task");
         std::unique_lock lock(mutex_);
@@ -95,7 +115,9 @@ public:
         return {};
     }
 
-    // The first shutdown call determines the mode. Later calls wait for the same join.
+    // 关闭线程池。第一次进入时确定关闭模式；并发/重复调用者通过 join_mutex_ 等待同一轮 join。
+    // drain 保留待执行队列；cancel_pending 把队列移到局部变量并在释放状态锁后销毁任务捕获。
+    // 不能从 worker 调用，因为 join 自己会死锁；失败语义通过 Status 返回。
     [[nodiscard]] Status Shutdown(ShutdownMode mode = ShutdownMode::drain) {
         if (active_pool_ == this)
             return Fail(Errc::would_deadlock, "worker cannot join its own ThreadPool");
@@ -121,9 +143,8 @@ public:
             }
         }
         workers_.clear();
-        // Destroy user task captures outside the state mutex. The recursive
-        // join mutex permits same-thread Shutdown re-entry from those destructors
-        // while keeping concurrent Shutdown callers serialized until cleanup ends.
+        // 用户任务闭包可能在析构时执行任意用户代码，因此先把待销毁任务移到局部容器，释放 state mutex 后再析构。
+        // join_mutex_ 使用递归锁，允许这些析构函数在同一线程重入 Shutdown；同时继续串行化其他关闭调用者。
         discarded.clear();
         return {};
     }
@@ -143,6 +164,9 @@ public:
     }
 
 private:
+    // worker 主循环：在状态锁下等待/取出任务，释放锁后执行用户代码；执行期间不持有队列锁。
+    // 任务异常只增加 failed 计数并交给错误回调，回调本身再抛异常也不能穿透 noexcept worker。
+    // stopping 且队列为空时退出；drain 模式下 stopping 不会丢弃仍在队列中的任务。
     void Worker(std::stop_token stop) noexcept {
         const ThreadPool* previous = active_pool_;
         active_pool_ = this;

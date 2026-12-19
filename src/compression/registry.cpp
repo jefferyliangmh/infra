@@ -1,3 +1,15 @@
+// ============================================================================
+// 文件: src/compression/registry.cpp
+// 模块: 压缩组件：Codec 注册表与默认 none Codec
+// 职责: 管理 Codec 插件生命周期，并统一执行压缩选择、解压输出上限和尺寸后置验证。
+// 设计要点:
+//   - 注册表使用 shared_mutex：查找为共享锁，注册为独占锁；找到 Codec 后复制 shared_ptr 再释放锁。
+//   - Codec 算法执行不在注册表互斥锁内，避免慢压缩操作阻塞其他读者/注册者。
+//   - 压缩结果若不小于原始输入，统一退回 none，防止小数据块因压缩头部开销而膨胀。
+//   - 解压前将 expected_size 与 max_output_size 比较，解压后再次检查实现是否违反输出约束。
+// 安全边界: Codec 插件可能来自外部实现；Registry 不能只信任插件声明，必须对实际输出进行后置验证。
+// ============================================================================
+
 #include "infra/compression/registry.hpp"
 
 #include <mutex>
@@ -6,6 +18,8 @@
 namespace infra::compression {
 namespace {
 
+// 内置 none Codec：不改变数据内容，只复制输入为拥有型 Bytes。
+// 即使不压缩也统一走 CodecResult，便于调用方使用同一块格式/注册流程。
 class NoneCodec final : public Codec {
 public:
     [[nodiscard]] std::string_view Id() const noexcept override { return "none"; }
@@ -30,10 +44,13 @@ public:
 
 }  // namespace
 
+// 注册表始终提供 none 算法，确保“原样存储”是一个可持久化且可解码的显式格式。
 Registry::Registry() {
     codecs_.emplace("none", std::make_shared<NoneCodec>());
 }
 
+// 注册 Codec。先在锁外读取/复制稳定 ID 并验证参数，再在独占锁内做唯一性检查和插入。
+// Codec 以 shared_ptr<const Codec> 保存，查找者可在注册表锁释放后继续持有插件对象。
 std::expected<void, Error> Registry::Register(std::shared_ptr<const Codec> codec) {
     if (!codec)
         return std::unexpected(Error{ErrorCode::invalid_argument,
@@ -57,12 +74,16 @@ bool Registry::Contains(std::string_view codec_id) const {
     return static_cast<bool>(FindCodec(codec_id));
 }
 
+// 只在共享锁内完成索引查找并复制 shared_ptr；返回后调用方拥有 Codec 生命周期，
+// 算法执行不需要继续持有注册表锁，避免慢插件阻塞其他注册表访问。
 std::shared_ptr<const Codec> Registry::FindCodec(std::string_view codec_id) const {
     std::shared_lock lock(mutex_);
     const auto it = codecs_.find(std::string(codec_id));
     return it == codecs_.end() ? nullptr : it->second;
 }
 
+// 压缩时先取得 Codec 的共享所有权，再在锁外调用插件。
+// 若压缩输出不小于原文，选择 none 原样保存：压缩头部/元数据开销不应使存储体积扩大。
 std::expected<CompressedBlock, Error> Registry::Compress(
     std::string_view codec_id, std::span<const std::byte> input) const {
     auto codec = FindCodec(codec_id);
@@ -79,6 +100,8 @@ std::expected<CompressedBlock, Error> Registry::Compress(
     return CompressedBlock{std::string(codec_id), std::move(*encoded)};
 }
 
+// 解压防护分为三层：先验证 expected_size 不超过上限；把上限传给 Codec；
+// 最后再检查实际返回 Bytes 的大小和 expected_size。后置检查用于防止插件实现违反接口契约。
 std::expected<Bytes, Error> Registry::Decompress(
     std::string_view codec_id, std::span<const std::byte> input,
     std::optional<std::size_t> expected_size,

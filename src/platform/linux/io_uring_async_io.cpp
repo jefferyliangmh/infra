@@ -1,3 +1,18 @@
+// ============================================================================
+// 文件: src/platform/linux/io_uring_async_io.cpp
+// 模块: I/O 平台实现：Linux io_uring 原生异步后端
+// 职责: 管理 SQE 提交、CQE 收割、请求注册表、注册资源、Socket multishot 与 SEND_ZC 生命周期。
+// 核心不变量:
+//   - 每个已提交请求先进入 pending_，再提交 SQE；CQ dispatcher 只能通过 user_data 找到仍然存活的 Operation。
+//   - Cancel SQE 的 CQE 只表示取消请求的处理结果；原始 I/O CQE 才是释放 Buffer、文件状态和在途计数的权威终态。
+//   - 所有 SQ 提交路径使用 mutex_ 串行化；Dispatcher 独立消费 CQ，不调用会隐式提交 timeout SQE 的等待 helper。
+//   - Registered Buffer / Fixed File / provided-buffer ring 在内核可能引用它们期间不得注销、复用或释放。
+//   - Append 的完整尾部范围在 SQE 成功提交后永久预留；短写续传只推进请求内部 completed，不回收已预留尾部。
+//   - Shutdown 先停止 admission 并请求 multishot 取消，再等待 pending_ 为空，最后注销资源并销毁 ring。
+// 性能与进展: SQPOLL、注册资源和 multishot 都是 opt-in；队列容量限制的是已接受请求数量，不承诺 lock-free/wait-free。
+// 平台边界: 仅 Linux；Windows 对应实现位于 iocp_async_io.cpp。
+// ============================================================================
+
 #include "native_async_io_backend.hpp"
 
 #include <liburing.h>
@@ -62,6 +77,8 @@ NativeAsyncIoRequest<T> ReadyRequest(Result<T> result) {
 
 class LinuxIoUringBackend;
 
+// 一组 io_uring provided buffers。ring 中的 buffer address 必须比任何在飞 multishot SQE 更长寿；
+// 只在消费方已归还槽位且原始 multishot 操作终止后，才允许 unregister/free。
 struct LinuxProvidedBufferPool final {
     unsigned group_id{0};
     unsigned entries{0};
@@ -94,6 +111,8 @@ private:
     int fixed_slot_{-1};
 };
 
+// 对应用层暴露的 multishot 队列状态。内核 buffer ID 与拥有型 Buffer 一一对应：
+// CQE 到达后先复制为 Buffer，再入队；只有 Next 将 Buffer 移交给调用方后才把槽位重新交给内核。
 class LinuxReadStreamState final
     : public NativeAsyncReadStreamState,
       public std::enable_shared_from_this<LinuxReadStreamState> {
@@ -137,6 +156,8 @@ public:
         finished_ = true;
         changed_.notify_all();
     }
+    // 队列在接收线程与应用消费者之间传递消息所有权。deque 分配可能失败，因此捕获异常并将流置为终态；
+    // 不能丢弃 buffer_id 后继续运行，否则对应 provided slot 永远无法安全回收。
     [[nodiscard]] bool Enqueue(Buffer buffer, unsigned id) noexcept {
         try {
             std::lock_guard lock(mutex_);
@@ -187,6 +208,8 @@ private:
     std::optional<Error> terminal_error_;
 };
 
+// 文件状态持有原生 fd、访问权限、已知长度和逻辑 Append 游标。
+// Operation 保存 shared_ptr<LinuxFileState>，保证内核仍可能访问 fd 时状态不会析构。
 class LinuxFileState final : public NativeAsyncFileState {
 public:
     LinuxFileState(int descriptor, std::uint64_t size,
@@ -228,6 +251,8 @@ public:
     [[nodiscard]] std::mutex& AppendMutex() noexcept { return append_mutex_; }
 
 private:
+    // 并发完成可能乱序到达，文件长度只能单调增加，不能被较早/较小的完成覆盖。
+    // CAS 循环以 release 发布新上界；读取方使用 acquire 观察更新后的 Size/AppendOffset。
     static void AdvanceMaximum(
         std::atomic<std::uint64_t>& target, std::uint64_t candidate) noexcept {
         auto current = target.load(std::memory_order_relaxed);
@@ -253,6 +278,9 @@ class LinuxIoUringBackend final
 private:
     enum class OperationKind { read, write, sync, recv_multishot, send_zc };
 
+    // 一个 Operation 对应一个用户请求及其内核生命周期。pending_ 持有 shared_ptr，直到原始终态 CQE；
+    // buffer/file/socket/stream/provided_pool 都放在同一对象中，避免请求句柄销毁后资源提前释放。
+    // SEND_ZC 可能有数据 CQE 与后续 NOTIF CQE，故必须分别记录两者是否到达。
     struct Operation final {
         std::uint64_t id{0};
         OperationKind kind{OperationKind::read};
@@ -286,6 +314,8 @@ public:
         if (!status) std::terminate();
     }
 
+    // 初始化顺序很重要：先创建 ring，再注册固定文件/Buffer，最后启动唯一 CQ dispatcher。
+    // 任一阶段失败都按逆序释放已创建资源；不得遗留已经注册的用户态地址或可接收 CQE 的半成品线程。
     [[nodiscard]] Status Initialize() {
         io_uring_params parameters{};
         if (options_.sqpoll) {
@@ -314,12 +344,14 @@ public:
             return Fail(Errc::not_supported,
                         "this SQPOLL kernel requires a registered fixed-file table");
         }
+        // 固定文件表在 ring 存活期间注册；后续打开文件时才分配具体 slot。
         const Status fixed_files = InitializeFixedFiles();
         if (!fixed_files) {
             ::io_uring_queue_exit(&ring_);
             ring_initialized_ = false;
             return fixed_files;
         }
+        // 注册 Buffer 依赖 ring 与元数据表都已就绪；失败时注销/释放部分注册，之后才能安全销毁 ring。
         const Status fixed_buffers = InitializeRegisteredBuffers();
         if (!fixed_buffers) {
             DestroyRegisteredBuffers();
@@ -428,6 +460,8 @@ public:
         }
     }
 
+    // 创建拥有型读请求并预先分配目标 Buffer。Submit 会先登记 Operation，再写入 SQE 并提交，
+    // 因此即使内核立即完成，Dispatcher 也能在 pending_ 中找到对应状态。
     [[nodiscard]] Result<NativeAsyncIoRequest<Buffer>> ReadAt(
         std::shared_ptr<NativeAsyncFileState> file,
         std::uint64_t offset, std::size_t length) override {
@@ -459,6 +493,8 @@ public:
         }
     }
 
+    // 同一文件上的定位写与 Append 共用 AppendMutex，串行化 offset/append_offset 更新和 SQE 提交。
+    // Submit 成功后才推进 append_offset；提交失败时不得预留一个没有对应内核请求的区间。
     [[nodiscard]] Result<NativeAsyncIoRequest<std::size_t>> WriteAt(
         std::shared_ptr<NativeAsyncFileState> file,
         std::uint64_t offset, Buffer data) override {
@@ -493,6 +529,9 @@ public:
         }
     }
 
+    // Append 的偏移由逻辑游标分配，而非依赖内核 O_APPEND 语义。
+    // 在 AppendMutex 内读取当前尾部、验证范围、提交 SQE，并且仅在 Submit 成功后永久推进游标；
+    // 后续取消/失败不会回滚，避免已可能被内核访问的区间被另一个 Append 覆盖。
     [[nodiscard]] Result<NativeAsyncIoRequest<std::size_t>> Append(
         std::shared_ptr<NativeAsyncFileState> file, Buffer data) override {
         auto native = std::dynamic_pointer_cast<LinuxFileState>(std::move(file));
@@ -536,6 +575,8 @@ public:
         return ReadyRequest<void>(Status{});
     }
 
+    // fsync 作为不可取消操作提交；Cancel API 不为该操作建立取消 SQE。
+    // 原始 fsync CQE 返回真实耐久性结果，并负责释放 Operation 与文件状态引用。
     [[nodiscard]] Result<NativeAsyncIoRequest<void>> Sync(
         std::shared_ptr<NativeAsyncFileState> file) override {
         auto native = std::dynamic_pointer_cast<LinuxFileState>(std::move(file));
@@ -604,6 +645,8 @@ public:
     }
 
     [[nodiscard]] Result<std::shared_ptr<NativeAsyncReadStreamState>>
+    // 为每条流创建独立的 buffer group 和对齐内存池；buffer_count 必须是 2 的幂以满足 ring mask 算法。
+    // pool 与 stream 均由 shared_ptr 持有，直到所有 CQE、队列消息和应用侧 Buffer 回收约定完成。
     ReceiveMultishot(
         std::shared_ptr<NativeAsyncSocketState> socket,
         std::size_t buffer_size,
@@ -701,6 +744,8 @@ public:
         return std::static_pointer_cast<NativeAsyncReadStreamState>(stream);
     }
 
+    // SEND_ZC 的 payload 在数据完成后不一定立即可释放；若数据 CQE 带 F_MORE，还要等 NOTIF CQE。
+    // operation 保存 Buffer 并分别记录 data/notification 状态，两个阶段都完成后才履行 future。
     [[nodiscard]] Result<NativeAsyncIoRequest<std::size_t>> SendZeroCopy(
         std::shared_ptr<NativeAsyncSocketState> socket, Buffer data) override {
         auto native = std::dynamic_pointer_cast<LinuxSocketState>(std::move(socket));
@@ -736,6 +781,8 @@ public:
         }
     }
 
+    // Shutdown 以 shutdown_mutex_ 串行化多个关闭调用。先关 admission 并为 multishot 请求提交 cancel，
+    // 再等待 pending_ 为空；此时原始终态 CQE 和 SEND_ZC 通知均已处理，才允许释放 pool/注册资源/ring。
     [[nodiscard]] Status Shutdown() override {
         std::lock_guard shutdown_lock(shutdown_mutex_);
         {
@@ -756,6 +803,7 @@ public:
 
         {
             std::unique_lock lock(mutex_);
+            // 不能仅等待 cancel SQE 完成：pending_ 只有在原始 I/O/Socket operation 的终态 CQE 被处理后才清空。
             pending_changed_.wait(lock, [this] { return pending_.empty(); });
             for (auto& weak_stream : streams_) {
                 if (auto stream = weak_stream.lock())
@@ -811,6 +859,8 @@ public:
         ReleaseFixedFileLocked(slot);
     }
 
+    // 只有 Next 已将消息从内部队列取出并把 Buffer 所有权交给用户后，才会调用此处回收槽位。
+    // 若流因 ENOBUFS 终止并标记 rearm_pending，归还任意已消费槽位后可尝试重新提交 multishot。
     void RecycleStreamBuffer(
         const std::shared_ptr<LinuxProvidedBufferPool>& pool,
         const std::shared_ptr<LinuxReadStreamState>& stream,
@@ -835,6 +885,8 @@ public:
         }
     }
 
+    // Cancel 只提交针对原始 multishot user_data 的异步取消请求，不在这里注销 buffer ring。
+    // 即使 cancel SQE 提交成功，内核可能仍在使用 ring；必须等原始 multishot 终态 CQE 后由 Complete 释放。
     void CancelStream(const std::shared_ptr<LinuxReadStreamState>& stream) noexcept {
         std::lock_guard lock(mutex_);
         if (!stream || stream->Finished()) return;
@@ -884,6 +936,8 @@ public:
     // submission and shutdown.
     
 private:
+    // 注册 sparse fixed-file 表，初始 slot 全部为空；打开文件/Socket 时通过 register_files_update 填充。
+    // 表本身不持有应用文件状态，具体 slot 的清理由对应 FileState/SocketState 析构路径驱动。
     [[nodiscard]] Status InitializeFixedFiles() {
         if (options_.registered_file_count == 0) return {};
         try {
@@ -906,6 +960,8 @@ private:
         return {};
     }
 
+    // 每个注册 Buffer 以页对齐内存分配并构造 iovec，随后一次性向 ring 注册。
+    // free_registered_buffers_ 保存可租用 slot；请求终态 CQE 到达后才能归还 slot。
     [[nodiscard]] Status InitializeRegisteredBuffers() {
         if (options_.registered_buffer_count == 0) return {};
         try {
@@ -948,6 +1004,8 @@ private:
         return {};
     }
 
+    // 先向内核 unregister，再释放用户态内存；顺序不可交换，否则在飞请求仍可能访问已释放地址。
+    // 调用方必须已确认 pending_ 不再包含引用这些 Buffer 的 Operation。
     void DestroyRegisteredBuffers() noexcept {
         if (registered_buffers_registered_ && ring_initialized_) {
             (void)::io_uring_unregister_buffers(&ring_);
@@ -1048,6 +1106,8 @@ private:
         });
     }
 
+    // 调用方持有 mutex_。先在 pending_ 放入 Operation，再构造带 BUFFER_SELECT 的 SQE，
+    // 提交成功后 stream 标记 active；如果提交失败，撤销 pending_ 和 in_flight 账本。
     [[nodiscard]] Status SubmitMultishotLocked(
         const std::shared_ptr<LinuxSocketState>& socket,
         const std::shared_ptr<LinuxReadStreamState>& stream,
@@ -1109,6 +1169,8 @@ private:
         return {};
     }
 
+    // CQ dispatcher 使用无超时 io_uring_wait_cqe 阻塞等待；Shutdown 通过保留 ID=0 的 NOP 唤醒它。
+    // ID=0 与普通请求 ID（从 1 开始）及高位取消 ID 命名空间不冲突，且不计入 pending_/in_flight。
     [[nodiscard]] Status WakeDispatcherLocked() {
         io_uring_sqe* sqe = ::io_uring_get_sqe(&ring_);
         while (sqe == nullptr) {
@@ -1176,6 +1238,9 @@ private:
                static_cast<std::uint64_t>(length) <= maximum - offset;
     }
 
+    // SQE 提交临界区。mutex_ 同时保护 admission、pending_、注册 Buffer slot 和 submission queue；
+    // 必须先 pending_.emplace，再获取/填写 SQE 并 submit，因为 CQE 可能在 submit 返回前就被 dispatcher 收到。
+    // 若 get_sqe/submit 失败，撤销注册表、in_flight 与 Buffer slot，保证账本与实际已提交请求一致。
     [[nodiscard]] Status Submit(const std::shared_ptr<Operation>& operation) {
         std::lock_guard lock(mutex_);
         if (stopping_) return Fail(Errc::closed, "io_uring service is shutting down");
@@ -1274,6 +1339,8 @@ private:
         return {};
     }
 
+    // 返回的闭包只弱引用 backend/operation，不延长请求生命周期；调用时重新 lock，防止悬空裸指针。
+    // 若请求已经终结或服务已析构，Cancel 变成无操作。
     [[nodiscard]] std::function<void()> MakeCancel(
         const std::shared_ptr<Operation>& operation) {
         std::weak_ptr<LinuxIoUringBackend> weak_backend = shared_from_this();
@@ -1285,6 +1352,8 @@ private:
         };
     }
 
+    // Cancel 仅尽力提交 cancel SQE。cancel CQE 使用高位 user_data 标记并由 Dispatch 忽略业务完成处理；
+    // 原始请求 CQE 才会进入 Complete、减少 in_flight 并释放 Operation Buffer/FileState。
     void Cancel(const std::shared_ptr<Operation>& operation) noexcept {
         std::lock_guard lock(mutex_);
         if (stopping_ || !pending_.contains(operation->id)) return;
@@ -1306,6 +1375,8 @@ private:
         // file reference stay pinned until that CQE is consumed.
     }
 
+    // 唯一 CQ 消费线程。所有 CQE 先复制 user_data/result/flags，再立即 io_uring_cqe_seen；
+    // 只有普通请求 ID 才交给 Complete，取消 CQE 和关闭唤醒 NOP 不能被误认为原始 I/O 完成。
     void Dispatch() noexcept {
         for (;;) {
             io_uring_cqe* cqe = nullptr;
@@ -1336,6 +1407,8 @@ private:
         }
     }
 
+    // 处理原始请求的 CQE；pending_ 查找与状态推进在 mutex_ 下进行，promise 的履行在锁外完成。
+    // 终态判定必须覆盖不同操作的额外阶段（Append 续写、multishot 多 CQE、SEND_ZC 通知 CQE）。
     void Complete(std::uint64_t id, int result, unsigned flags) noexcept {
         std::shared_ptr<Operation> operation;
         std::optional<Error> failure;
@@ -1400,10 +1473,9 @@ private:
                                         // buffer ID is recycled only by Stream::Next.
                                         return;
                                     }
-                                } else {
-                                    // Publish the inactive state before waking a
-                                    // consumer that can immediately recycle a buffer
-                                    // and request re-arming.
+                                } else {\n                                    // 必须先发布 inactive/rearm_pending 状态，再把最后一条消息入队唤醒消费者。
+                                    // 否则消费者可能立即取出并归还 buffer，但生产者仍认为 stream active，
+                                    // 这次归还就不会触发 re-arm，导致流永久停在无活动 SQE 的状态。
                                     operation->stream->MarkInactive(true);
                                     if (!operation->stream->Enqueue(
                                             std::move(received), buffer_id)) {
@@ -1470,8 +1542,8 @@ private:
                         operation->send_zc_bytes =
                             static_cast<std::size_t>(result);
                     }
-                    // Without F_MORE there is no later notification CQE and
-                    // the payload is no longer referenced by the kernel.
+                    // 数据 CQE 不带 F_MORE 时，内核不会再发送 NOTIF，payload 可在此阶段视为不再被引用。
+                    // 若带 F_MORE，则必须继续保留 Operation/Buffer，直到后续 NOTIF CQE 到达。
                     if ((flags & IORING_CQE_F_MORE) == 0)
                         operation->send_zc_notification_seen = true;
                 }
@@ -1482,8 +1554,8 @@ private:
                     pending_.erase(found);
                     in_flight_.fetch_sub(1, std::memory_order_relaxed);
                 } else {
-                    // In particular, keep the payload pinned after the data
-                    // CQE with F_MORE until the notification CQE arrives.
+                    // 关键生命周期规则：数据 CQE + F_MORE 不是最终完成；保持 pending_ 与 Buffer pin，
+                    // 直到通知 CQE 也被消费，才可删除 Operation 并履行用户 future。
                     return;
                 }
             } else {
@@ -1491,11 +1563,9 @@ private:
                     operation->kind == OperationKind::write &&
                     !operation->cancel_requested.load(std::memory_order_acquire) &&
                     !stopping_ && operation->kernel_cancel_retries < 2) {
-                    // A kernel-side ECANCELED without an application cancellation
-                    // is not a completed write. Retry the exact same file range;
-                    // for Append this is only the not-yet-completed tail. pwrite
-                    // to the same offset is idempotent if the kernel made partial
-                    // progress before reporting cancellation.
+                    // 内核返回 ECANCELED 但用户未请求取消时，不能直接把写操作报告为取消失败。
+                    // 在服务仍接收请求且重试次数未超限时，对同一文件区间做有限重试；Append 只重试尚未完成的尾部。
+                    // 使用相同 offset/data 可覆盖内核可能已写入但未报告的部分进度，避免重复追加造成偏移漂移。
                     io_uring_sqe* retry_sqe = ::io_uring_get_sqe(&ring_);
                     while (retry_sqe == nullptr) {
                         int flushed = 0;
@@ -1744,6 +1814,7 @@ private:
 
 
 
+    // user_data 高位区分取消请求 CQE；普通 Operation ID 禁止占用该位。
     static constexpr std::uint64_t kCancelBit = std::uint64_t{1} << 63;
     // Operation IDs begin at one; zero is reserved for the shutdown wake NOP.
     static constexpr std::uint64_t kWakeId = 0;

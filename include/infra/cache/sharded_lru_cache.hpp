@@ -1,5 +1,17 @@
 #pragma once
 
+// ============================================================================
+// 文件: include/infra/cache/sharded_lru_cache.hpp
+// 模块: 缓存组件：分片 LRU 缓存
+// 职责: 提供按字节计费、固定分片容量的并发安全 LRU 缓存；每个分片独立维护哈希索引、最近使用顺序和容量账本。
+// 设计要点:
+//   - 先在锁外构造候选节点，再在分片锁内提交，避免分配/键复制失败破坏已有条目。
+//   - 替换、淘汰和 Clear 将旧 Value 暂存，确保用户析构函数在分片锁释放后执行。
+//   - 容量按 shard_count 均分，余数分配给前几个分片；分片之间不借用空闲容量。
+// 线程安全与生命周期: 公开操作按分片加锁；Hash/KeyEqual 必须可并发调用、满足哈希相等性约定且不得重入本缓存。Value 通过 shared_ptr 返回，命中方可独立延长对象寿命。
+// ============================================================================
+
+
 #include <cstddef>
 #include <functional>
 #include <iterator>
@@ -13,10 +25,9 @@
 
 namespace infra::cache {
 
-// Thread-safe, byte-charged LRU cache. Each shard has a hard capacity partition;
-// unused capacity is not borrowed by other shards. Hash and KeyEqual must be
-// stable, default-constructible function objects safe for concurrent calls.
-// They must preserve the hash/equality contract and must not re-enter this cache.
+// 按字节计费的分片 LRU 缓存。每个分片拥有硬性容量配额，未使用配额不会被其他分片借用。
+// Hash 与 KeyEqual 必须是稳定、可默认构造且可并发调用的函数对象；二者必须保持
+// hash/equal 约定，并且不得在回调期间重入本缓存。
 template <class Key, class Value, class Hash = std::hash<Key>,
           class KeyEqual = std::equal_to<Key>>
 class ShardedLRUCache final {
@@ -49,6 +60,9 @@ class ShardedLRUCache final {
     };
 
 public:
+    // 功能：创建固定分片数的缓存，并把总字节容量确定性地分摊到各分片。
+    // 参数：capacity_bytes 为总计费容量；shard_count 为分片数，不能为 0。
+    // 注意：分片容量固定，热点 Key 集中到同一分片时，可能在总容量尚有空闲时提前拒绝插入。
     explicit ShardedLRUCache(
         std::size_t capacity_bytes, std::size_t shard_count = 16) {
         if (shard_count == 0) {
@@ -70,6 +84,10 @@ public:
     ShardedLRUCache(ShardedLRUCache&&) = delete;
     ShardedLRUCache& operator=(ShardedLRUCache&&) = delete;
 
+    // 功能：查找 Key，并在命中时把对应节点移动到本分片 LRU 链表头部。
+    // 原理：哈希确定唯一分片；持有该分片互斥锁完成索引查找和 LRU 顺序更新。
+    // 返回：命中返回共享的只读 Value；未命中返回空 shared_ptr。
+    // 生命周期：返回值的 shared_ptr 使 Value 可在条目被替换/淘汰后继续存活。
     [[nodiscard]] std::shared_ptr<const Value> Lookup(const Key& key) {
         Shard& shard = ShardFor(key);
         std::lock_guard lock(shard.mutex);
@@ -81,9 +99,13 @@ public:
         return entry.value;
     }
 
-    // Stages the LRU node and map entry before evicting or replacing anything.
-    // Allocation/key-copy failure therefore leaves the existing shard contents
-    // and LRU order unchanged.
+    // 功能：插入新条目或原位替换同 Key 的 Value，并按字节预算淘汰最久未使用条目。
+    // 原理：先在锁外分配 LRU 节点和候选 Entry；锁内预留旧 Value 暂存空间后再提交。
+    //        新条目先进入索引，再链接 LRU；替换则复用 Entry 地址，修正 LRU 迭代器。
+    // 异常安全：哈希、键复制或容器分配在提交前失败时，不淘汰已有条目；旧 Value
+    //        被移入局部退休列表，析构发生在分片锁释放后，避免用户析构代码重入死锁。
+    // 参数：charge 是调用方定义的字节成本，不会自动按 sizeof(Value) 推断。
+    // 返回：成功返回 true；空 Value、零成本或单条成本超过分片容量时返回 false。
     [[nodiscard]] bool Insert(
         const Key& key, std::shared_ptr<const Value> value, std::size_t charge) {
         if (!value || charge == 0) return false;
@@ -91,22 +113,21 @@ public:
         Shard& shard = ShardFor(key);
         if (charge > shard.capacity) return false;
 
-        // Both staging allocations/copies happen before taking the shard lock.
+        // 两项暂存分配/复制均在取得分片锁之前完成，避免分配器或用户复制代码在锁内运行。
         LruList staged_lru;
         staged_lru.emplace_front(key, nullptr);
         const auto staged_position = staged_lru.begin();
         auto candidate = std::make_unique<Entry>(
             Entry{std::move(value), charge, staged_position, {}});
-        // Keep the new Value alive if unordered_map insertion throws after it
-        // has moved the candidate node into an internal temporary.
+        // 即使 unordered_map 插入在移动候选节点后抛异常，也要通过局部 shared_ptr 保持新 Value 存活，
+        // 直到异常路径退出并在分片锁释放后执行其析构。
         [[maybe_unused]] const std::shared_ptr<const Value> insertion_guard =
             candidate->value;
 
         std::vector<std::shared_ptr<const Value>> retired_values;
         std::lock_guard lock(shard.mutex);
-        // At most the entries that existed before this operation can be retired.
-        // Reserve before mutating so pushing retired handles cannot allocate under
-        // the lock and cannot interrupt the commit half-way through.
+        // 本次操作最多只能退休调用开始前已存在的条目。先预留完整退休列表容量，再修改索引和 LRU，
+        // 这样锁内追加退休句柄不会再分配，也不会在提交到一半时因分配失败中断。
         retired_values.reserve(shard.entries.size());
 
         const auto existing = shard.entries.find(key);
@@ -124,8 +145,8 @@ public:
             shard.lru.erase(previous_position);
             shard.charge -= previous_charge;
         } else {
-            // If key copying, hashing, equality, or allocation fails here, no
-            // pre-existing entry has been evicted and the staged list remains local.
+            // 如果此处键复制、Hash、KeyEqual 或容器分配失败，已有条目尚未淘汰，
+            // 候选 LRU 节点仍由局部变量管理，异常退出后可安全回收。
             const auto [it, inserted] =
                 shard.entries.emplace(key, std::move(candidate));
             if (!inserted) return false;
@@ -144,6 +165,9 @@ public:
         return true;
     }
 
+    // 功能：删除指定 Key，并扣减该条目的字节成本。
+    // 原理：在分片锁内摘除索引与 LRU 节点；Value 的最后一次引用在锁外释放。
+    // 返回：实际删除条目时返回 true；Key 不存在时返回 false。
     [[nodiscard]] bool Erase(const Key& key) {
         Shard& shard = ShardFor(key);
         std::shared_ptr<const Value> retired_value;
@@ -161,9 +185,10 @@ public:
         return true;
     }
 
-    // Locks shards in a stable order and reserves the complete retirement list
-    // before changing any shard. Allocation failure therefore leaves the cache
-    // untouched; Value destructors run only after all shard locks are released.
+    // 功能：清空所有分片。
+    // 原理：按 shards_ 固定顺序取得全部分片锁，先统计并预留完整退休列表，再统一摘除条目。
+    // 异常安全：锁数组或退休列表分配失败时不会开始修改缓存；所有 Value 在锁释放后析构。
+    // 并发语义：执行期间会短暂阻塞所有分片操作，适用于明确的全量清理边界。
     void Clear() {
         std::vector<std::shared_ptr<const Value>> retired_values;
         std::vector<std::unique_lock<std::mutex>> locks;
@@ -194,6 +219,8 @@ public:
         }
     }
 
+    // 功能：汇总当前所有分片的字节计费值。逐分片加锁，因此是安全采样值，
+    //        但并非跨全部分片同一时刻的原子快照。
     [[nodiscard]] std::size_t TotalCharge() const {
         std::size_t total = 0;
         for (const auto& ptr : shards_) {
@@ -204,6 +231,7 @@ public:
         return total;
     }
 
+    // 功能：汇总条目数。与 TotalCharge 一样，结果是逐分片加锁得到的并发观测值。
     [[nodiscard]] std::size_t Size() const {
         std::size_t total = 0;
         for (const auto& ptr : shards_) {
@@ -223,6 +251,9 @@ private:
         return *shards_[Hash{}(key) % shards_.size()];
     }
 
+    // 内部步骤：移除本分片 LRU 链表尾部节点（最近最少使用项）。先把 Value 句柄
+    // 移入退休列表，再通过 Entry 保存的 map 迭代器删除索引，避免淘汰路径再次调用
+    // 可能抛异常或重入的 Hash/KeyEqual；实际 Value 析构延后到锁外。
     static void EvictLeastRecent(
         Shard& shard,
         std::vector<std::shared_ptr<const Value>>& retired_values) {
@@ -230,8 +261,8 @@ private:
         Entry* const entry = position->entry;
         shard.charge -= entry->charge;
         retired_values.push_back(std::move(entry->value));
-        // Erase by the stable node iterator; eviction does not call Hash/KeyEqual
-        // again after the mutation has begun.
+        // 使用 Entry 中保存的稳定节点迭代器删除索引；变更一旦开始，淘汰路径不再调用 Hash/KeyEqual，
+        // 避免用户函数再次抛异常或重入缓存。
         shard.entries.erase(entry->map_position);
         shard.lru.erase(position);
     }

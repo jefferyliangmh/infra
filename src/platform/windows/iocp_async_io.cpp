@@ -1,3 +1,18 @@
+// ============================================================================
+// 文件: src/platform/windows/iocp_async_io.cpp
+// 模块: I/O 平台实现：Windows IOCP 原生异步后端
+// 职责: 将 OVERLAPPED 文件读写提交到 IOCP，并由多个 completion worker 批量收割完成包。
+// 核心不变量:
+//   - 每个 Operation 自身内嵌 OVERLAPPED；pending_ 以其地址为键并持有 shared_ptr，直到对应完成包被处理。
+//   - ReadFile/WriteFile 成功提交后，内核可能继续访问 OVERLAPPED 与 Buffer；CancelIoEx 只是取消请求，不是终态。
+//   - SubmitSync 通过 PostQueuedCompletionStatus 把 FlushFileBuffers 派发到 worker，完成包处理后才履行 future。
+//   - GetQueuedCompletionStatusEx 的 entry 数组在 worker 启动前预分配，避免完成热路径动态分配。
+//   - Append 的逻辑偏移在提交成功时永久预留；短写由同一 Operation/OVERLAPPED 继续写完剩余段。
+//   - Shutdown 等待 pending_ 清空后才投递 stop packet，所有 worker 退出后才关闭 IOCP port。
+// 性能与进展: completion_batch_size 控制一次批量出队数量；批次中 stop packet 必须正确分配给全部 worker。
+// 平台边界: Windows x64；Linux 对应实现位于 linux/io_uring_async_io.cpp。
+// ============================================================================
+
 #define NOMINMAX
 #ifndef _WIN32_WINNT
 #define _WIN32_WINNT 0x0601
@@ -27,6 +42,7 @@
 namespace infra::io::detail {
 namespace {
 
+// 将 Win32 错误码映射为跨平台 Errc；原始 DWORD 通过 system_category error_code 保留。
 Errc MapWindowsError(DWORD value) noexcept {
     if (value == ERROR_FILE_NOT_FOUND || value == ERROR_PATH_NOT_FOUND)
         return Errc::not_found;
@@ -54,6 +70,8 @@ NativeAsyncIoRequest<T> ReadyRequest(Result<T> result) {
     return NativeAsyncIoRequest<T>(std::move(future));
 }
 
+// 文件状态持有 HANDLE、权限和逻辑长度/Append 游标。pending Operation 通过 shared_ptr 持有它，
+// 确保在 IOCP 返回原始 OVERLAPPED 完成包之前不会 CloseHandle。
 class WindowsFileState final : public NativeAsyncFileState {
 public:
     WindowsFileState(HANDLE handle, std::uint64_t size,
@@ -89,6 +107,8 @@ public:
     }
 
 private:
+    // 并发写请求的完成顺序可能不同，文件长度与 Append 游标只能单调增加，不能被旧完成回退。
+    // release CAS 与 Size/AppendOffset 的 acquire load 配对，发布每次更新的最大 end offset。
     static void AdvanceMaximum(
         std::atomic<std::uint64_t>& target, std::uint64_t candidate) noexcept {
         auto current = target.load(std::memory_order_relaxed);
@@ -111,6 +131,9 @@ class WindowsIocpBackend final
 private:
     enum class OperationKind { read, write, sync };
 
+    // OVERLAPPED 必须在请求整个生命周期内保持同一地址：pending_ 以 &overlapped 为键，系统也持有该地址。
+    // 因此 Operation 通过 shared_ptr 固定分配，直到原始完成包到达并从 pending_ 移除后才能销毁。
+    // Buffer 与 file shared_ptr 同 Operation 绑定，不能因用户请求句柄销毁或取消请求而提前释放。
     struct Operation final {
         OVERLAPPED overlapped{};
         OperationKind kind{OperationKind::read};
@@ -137,6 +160,8 @@ public:
         if (!status) std::terminate();
     }
 
+    // 先创建 completion port，再按 worker 数量预分配各自的 OVERLAPPED_ENTRY 数组，最后启动线程。
+    // 部分线程启动失败时发送 stop packet 并 join 已启动线程，再关闭 port，保证不会遗留 joinable worker。
     [[nodiscard]] Status Initialize() {
         port_ = ::CreateIoCompletionPort(INVALID_HANDLE_VALUE, nullptr, 0,
                                          static_cast<DWORD>(completion_threads_));
@@ -188,6 +213,8 @@ public:
                         true, true, "CreateFileW native async write");
     }
 
+    // 创建拥有型读 Buffer 与稳定 OVERLAPPED；Submit 在调用 ReadFile 前先登记 Operation，
+    // 以应对操作快速完成并立即产生 IOCP packet 的竞态。
     [[nodiscard]] Result<NativeAsyncIoRequest<Buffer>> ReadAt(
         std::shared_ptr<NativeAsyncFileState> file,
         std::uint64_t offset, std::size_t length) override {
@@ -219,6 +246,8 @@ public:
         }
     }
 
+    // 定位写与 Append 共用 AppendMutex，串行化逻辑游标与提交动作；仅 Submit 成功后推进 Append 游标。
+    // Buffer 按值移动到 Operation，内核完成包处理前持续保留。
     [[nodiscard]] Result<NativeAsyncIoRequest<std::size_t>> WriteAt(
         std::shared_ptr<NativeAsyncFileState> file,
         std::uint64_t offset, Buffer data) override {
@@ -253,6 +282,8 @@ public:
         }
     }
 
+    // 在互斥量内读取当前 Append 游标并永久预留完整 data 长度；提交失败时不推进游标。
+    // 成功提交后即使取消或部分写入失败，后续 Append 仍从预留区间之后开始，可能产生文件空洞。
     [[nodiscard]] Result<NativeAsyncIoRequest<std::size_t>> Append(
         std::shared_ptr<NativeAsyncFileState> file, Buffer data) override {
         auto native = std::dynamic_pointer_cast<WindowsFileState>(std::move(file));
@@ -296,6 +327,8 @@ public:
         return ReadyRequest<void>(Status{});
     }
 
+    // Sync 不直接在提交线程执行 FlushFileBuffers，而是发一个 IOCP 内部 work packet 给 worker。
+    // 这样耐久性调用不阻塞业务提交线程，Operation/HANDLE 生命周期仍由 pending_ 管理。
     [[nodiscard]] Result<NativeAsyncIoRequest<void>> Sync(
         std::shared_ptr<NativeAsyncFileState> file) override {
         auto native = std::dynamic_pointer_cast<WindowsFileState>(std::move(file));
@@ -319,6 +352,8 @@ public:
         }
     }
 
+    // 先关闭 admission，再等待所有已接受 Operation 从 pending_ 终结；只有没有原始 I/O 在途时才投递 stop packet。
+    // 每个 worker 都必须收到一个 stop 事件后退出，之后才可以关闭 port 和释放批量数组。
     [[nodiscard]] Status Shutdown() override {
         std::lock_guard shutdown_lock(shutdown_mutex_);
         {
@@ -383,6 +418,8 @@ private:
                static_cast<std::uint64_t>(length) <= maximum - offset;
     }
 
+    // admission mutex 覆盖 CreateFileW 到 IOCP 关联全过程；防止 Shutdown 已关闭入口后仍发生 CREATE_ALWAYS 截断。
+    // 文件 HANDLE 在被关联到 port 后，后续 ReadFile/WriteFile 使用同一 completion key。
     [[nodiscard]] Result<std::shared_ptr<NativeAsyncFileState>> OpenFile(
         const std::filesystem::path& path,
         DWORD desired_access,
@@ -440,6 +477,8 @@ private:
         }
     }
 
+    // Submit 的原子步骤：在锁内检查 admission/capacity，设置 OVERLAPPED offset，先登记 pending_，
+    // 再调用 ReadFile/WriteFile。ERROR_IO_PENDING 表示请求已被接受，完成包稍后到达；其他错误立即回滚账本。
     [[nodiscard]] Status Submit(const std::shared_ptr<Operation>& operation) {
         std::lock_guard lock(mutex_);
         if (stopping_) return Fail(Errc::closed, "IOCP service is shutting down");
@@ -497,6 +536,8 @@ private:
         return {};
     }
 
+    // 将 Sync Operation 登记后通过 PostQueuedCompletionStatus 投递内部 kSyncKey 包。
+    // 此包只是 worker 调度信号；真正的 FlushFileBuffers 在 CompleteOperation 中执行并返回实际结果。
     [[nodiscard]] Status SubmitSync(const std::shared_ptr<Operation>& operation) {
         std::lock_guard lock(mutex_);
         if (stopping_) return Fail(Errc::closed, "IOCP service is shutting down");
@@ -530,6 +571,8 @@ private:
         };
     }
 
+    // CancelIoEx 发出异步取消请求，不会同步终结 OVERLAPPED，也不会立即释放 Buffer/HANDLE。
+    // 完成包仍必须由 CompleteOperation 收割，才能移除 pending_ 并减少 in_flight。
     void Cancel(const std::shared_ptr<Operation>& operation) noexcept {
         std::lock_guard lock(mutex_);
         const auto found = pending_.find(&operation->overlapped);
@@ -554,6 +597,9 @@ private:
         return convert != nullptr ? convert(status) : ERROR_GEN_FAILURE;
     }
 
+    // 单个完成包处理：先在 mutex_ 下按 OVERLAPPED 地址找到并更新 Operation 状态，
+    // 对 Append 短写可重置同一个 OVERLAPPED 并续投剩余字节；只有真正终态才移除 pending_。
+    // 锁外履行 promise，避免 future 唤醒方在持有后端锁时重入服务。
     void CompleteOperation(const OVERLAPPED_ENTRY& entry) noexcept {
         const ULONG_PTR key = entry.lpCompletionKey;
         const bool succeeded =
@@ -589,6 +635,8 @@ private:
                 } else {
                     operation->completed += static_cast<std::size_t>(bytes);
                     if (operation->completed < operation->length) {
+                        // 同一 Operation 的 Append 续写仍复用原 OVERLAPPED 地址（pending_ key 不变），
+                        // 只清零内容并更新下一段 offset；不得创建新 Operation 或释放原 Buffer。
                         operation->overlapped = OVERLAPPED{};
                         const auto next_offset =
                             operation->offset + operation->completed;
@@ -641,6 +689,8 @@ private:
         if (!terminal) return;
         pending_changed_.notify_all();
 
+        // Sync 内部包到达仅表示 worker 已取到调度任务；FlushFileBuffers 才是真正耐久性调用。
+        // 同步 API 在 worker 线程运行，结果通过 sync_completion 交回用户；Sync 不提供取消句柄。
         if (operation->kind == OperationKind::sync || key == kSyncKey) {
             // Sync has no cancellation callback: always report the actual
             // FlushFileBuffers result for the submitted durability operation.
@@ -692,6 +742,8 @@ private:
         }
     }
 
+    // 每个 worker 独占自己的预分配 entries 数组，故 GetQueuedCompletionStatusEx 返回后无需申请临时数组。
+    // 同一批次可能混合文件 I/O 完成、Sync work packet 和 stop packet；每一项都必须独立处理。
     void Complete(std::size_t worker_index) noexcept {
         auto& entries = completion_batches_[worker_index];
         for (;;) {
@@ -719,6 +771,8 @@ private:
                     CompleteOperation(entry);
             }
 
+            // 批量出队可能一次取走多个 stop packet；当前 worker 消耗其中一个后，
+            // 将其余 stop packet 重新投递，使每个剩余 worker 都有机会取到一个退出信号。
             if (stop_packets != 0) {
                 // A batch can contain more than one stop packet. Requeue all
                 // but one so every completion worker receives its own stop.

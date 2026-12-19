@@ -1,4 +1,17 @@
 #pragma once
+
+// ============================================================================
+// 文件: include/infra/execution/rate_limiter.hpp
+// 模块: 执行控制组件：FIFO 令牌桶限速器
+// 职责: 按字节速率限制后台/低优先级 I/O，允许受控短时突发，并为多个等待请求提供 FIFO 公平顺序。
+// 设计要点:
+//   - BasicTokenBucket 将时钟注入，按 steady_clock 流逝时间补充令牌，无需后台补充线程。
+//   - 桶容量约等于 100ms 配额且至少 4KiB；超出桶容量的大请求分段消费，避免永久等待。
+//   - RateLimiter 用等待链表保证 FIFO；TryAcquire 不得越过已有阻塞等待者。
+//   - Acquire 取消时不返还已扣减令牌，避免已经发放/消费的配额被重复使用。
+// 线程安全与生命周期: BasicTokenBucket 是单线程状态对象；RateLimiter 的公开操作由内部互斥锁保护。stop_token 取消等待，但不会回滚已消费的令牌。
+// ============================================================================
+
 #include "infra/core/error.hpp"
 
 #include <algorithm>
@@ -14,9 +27,8 @@
 
 namespace infra::execution {
 
-// Single-threaded token-bucket state. Clock is injected so refill/burst arithmetic
-// can be tested deterministically without sleeping. Callers must supply monotonic
-// time points. Rate is bytes per second; zero means unlimited.
+// 单线程令牌桶状态机。Clock 注入便于用虚拟时间确定性测试补充/突发计算，无需真实 sleep。
+// 调用方必须提供单调递增时间点；rate 单位为字节/秒，0 表示不限速。
 template <class Clock = std::chrono::steady_clock>
 class BasicTokenBucket final {
 public:
@@ -29,6 +41,8 @@ public:
         SetRate(bytes_per_second, now);
     }
 
+    // 调整速率前先按旧速率补充令牌，再设置新速率和桶容量；保留已有令牌但裁剪到新容量。
+    // 桶容量约为 100ms 配额，至少 4KiB，以允许一次常见小块写入通过。
     void SetRate(std::uint64_t bytes_per_second, TimePoint now) noexcept {
         Refill(now);
         rate_ = bytes_per_second;
@@ -42,7 +56,8 @@ public:
         return burst_capacity_;
     }
 
-    // All-or-nothing non-blocking reservation.
+    // 非阻塞、全有或全无地预留令牌；额度不足时不消费部分令牌。
+    // 非阻塞、全有或全无地预留配额；令牌不足返回 false，不消耗部分令牌。
     [[nodiscard]] bool TryAcquire(std::uint64_t bytes, TimePoint now) noexcept {
         if (bytes == 0 || rate_ == 0) return true;
         Refill(now);
@@ -52,7 +67,8 @@ public:
         return true;
     }
 
-    // Consumes whatever whole-byte budget is currently available, up to maximum.
+    // 消费当前已经补充且可用的整数字节令牌，最多返回 maximum；适合大请求按桶容量分段推进。
+    // 消费当前已经补充的整数字节令牌，最多返回 maximum；适合大请求分段推进。
     [[nodiscard]] std::uint64_t ConsumeAvailable(
         std::uint64_t maximum, TimePoint now) noexcept {
         if (maximum == 0) return 0;
@@ -64,8 +80,8 @@ public:
         return granted;
     }
 
-    // Estimated duration until min(requested, burst capacity) tokens are available.
-    // A small floor avoids sub-microsecond busy wakeups at extremely high rates.
+    // 估算获得 min(requested, burst_capacity) 个令牌所需的等待时间。
+    // 最小等待粒度用于避免极高速率下反复执行亚微秒级唤醒，造成无意义忙循环。
     [[nodiscard]] std::chrono::duration<double> TimeUntilAvailable(
         std::uint64_t requested, TimePoint now) noexcept {
         if (requested == 0 || rate_ == 0) return std::chrono::duration<double>::zero();
@@ -82,6 +98,8 @@ public:
     }
 
 private:
+    // 按 elapsed_seconds * rate 线性补充，并在 burst_capacity 处封顶；倒退/相同时间不补充。
+    // 令牌使用 double 保存分数部分，实际授权时只发放整数字节，避免高频小间隔丢失累计配额。
     void Refill(TimePoint now) noexcept {
         if (rate_ == 0 || now <= last_refill_) return;
         const double elapsed =
@@ -99,10 +117,9 @@ private:
     TimePoint last_refill_{};
 };
 
-// Thread-safe, FIFO rate limiter for background byte streams.
-// Acquire may consume budget in burst-sized portions. Cancellation after a partial
-// grant does not refund already-consumed tokens. SetRate wakes queued callers.
-// TryAcquire never jumps ahead of an existing blocking waiter.
+// 线程安全的 FIFO 字节限速器，适合后台文件写入、压缩或批处理速率整形。
+// Acquire 可按桶容量分段取得配额；取消时不退还已消费的令牌，避免配额被重复使用。
+// 已经进入 waiters_ 的阻塞请求具有优先顺序，TryAcquire 不会越过队列中的等待者。
 class RateLimiter final {
 public:
     explicit RateLimiter(std::uint64_t bytes_per_second = 0) noexcept
@@ -111,6 +128,9 @@ public:
     RateLimiter(const RateLimiter&) = delete;
     RateLimiter& operator=(const RateLimiter&) = delete;
 
+    // 阻塞申请 bytes 字节配额。请求按 FIFO 排队，队首可持续分段消费令牌，直到满足完整请求。
+    // stop_token 可取消等待；取消会删除等待节点并通知后继，但此前已经扣减的令牌不回滚。
+    // generation_ 用于避免 SetRate/队列变化发生在等待开始前而造成丢失唤醒。
     [[nodiscard]] Status Acquire(
         std::uint64_t bytes, std::stop_token stop = {}) {
         if (bytes == 0) return {};
@@ -177,6 +197,7 @@ public:
         }
     }
 
+    // 立即申请完整配额；只要已有阻塞等待者就返回 false，保护 FIFO 公平性。
     [[nodiscard]] bool TryAcquire(std::uint64_t bytes) {
         if (bytes == 0) return true;
         std::lock_guard lock(mutex_);
@@ -184,6 +205,7 @@ public:
         return bucket_.TryAcquire(bytes, Clock::now());
     }
 
+    // 运行期调整速率并递增 generation，随后唤醒所有等待者，让队首按新速率重新计算等待时间。
     void SetRate(std::uint64_t bytes_per_second) {
         {
             std::lock_guard lock(mutex_);

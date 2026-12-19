@@ -1,5 +1,17 @@
 #pragma once
 
+// ============================================================================
+// 文件: include/infra/encoding/byte_codec.hpp
+// 模块: 编码组件：定宽整数、Varint 与长度前缀字段
+// 职责: 提供与宿主机布局无关的字节序列化/反序列化原语，供文件格式、协议和通用记录编码复用。
+// 设计要点:
+//   - 定宽整数显式采用小端；Varint 使用无符号 Base-128 表示，不序列化 C++ 对象内存布局。
+//   - ByteReader 采用事务式读取：先在局部游标解析并验证，完全成功后才推进正式游标和写出结果。
+//   - ByteWriter 支持输入视图别名自身存储：扩容前先暂存自引用数据，避免 vector 扩容使源 span 悬空。
+// 线程安全与生命周期: Writer/Reader 各自持有或借用独立状态，不提供内部线程同步；Reader 的返回 span 借用原始输入，必须保证输入生命周期。
+// ============================================================================
+
+
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -10,15 +22,16 @@
 
 namespace infra::encoding {
 
-// Append-only byte encoder for protocol-neutral integer and byte fields.
-// The format is explicit: fixed-width integers are little-endian; varints
-// use the unsigned base-128 representation. No host-layout serialization.
+// 只追加式字节编码器，面向与领域无关的整数和字节字段。
+// 格式明确：定宽整数采用 little-endian，变长整数采用无符号 Base-128；禁止直接序列化宿主机对象布局。
 class ByteWriter final {
 public:
     using Storage = std::vector<std::byte>;
 
-    // Supports appending spans borrowed from this writer, including View().
-    // Staging copies and capacity reservations complete before logical mutation.
+    // 支持追加指向本 Writer 自身存储的 span（包括 View() 返回的视图）。
+    // 先完成自引用数据暂存与容量预留，再修改逻辑长度，避免扩容使源 span 失效或分配失败造成半写入。
+    // 追加原始字节。若 bytes 指向本 Writer 已有存储，先复制到临时缓冲，再 reserve/append，
+    // 防止 vector 扩容使输入 span 失效；容量检查成功后才改变逻辑字节序列。
     void WriteBytes(std::span<const std::byte> bytes) {
         if (bytes.empty()) return;
         Storage staged;
@@ -30,10 +43,11 @@ public:
         AppendBytesUnchecked(bytes);
     }
 
-    // Writes a canonical varint32 byte count followed by the bytes. Returns
-    // false without modifying the writer if the field cannot be represented.
-    // The complete field is reserved before either prefix or payload is written.
-    // Self-referential input spans are supported.
+    // 写入规范 Varint32 长度前缀及其数据。若数据长度无法用 uint32_t 表示，返回 false 且 Writer 保持不变。
+    // 在写入长度前缀或 payload 之前一次性预留完整字段空间；输入 span 可以引用 Writer 自身存储。
+    // 编码“Varint32 长度 + 数据”。长度超出 uint32_t 时返回 false 且不修改 Writer；
+    // 容量溢出会抛 length_error。先验证总长度并一次 Reserve，避免只写入前缀或半段 payload。
+    // 输入允许引用本 Writer 自身存储，使用前会暂存以规避扩容后悬空。
     bool WriteLengthPrefixedBytes(std::span<const std::byte> bytes) {
         if (bytes.size() > (std::numeric_limits<std::uint32_t>::max)()) return false;
         Storage staged;
@@ -52,29 +66,35 @@ public:
         return true;
     }
 
+    // 按最低有效字节优先写入固定 2 字节；输出结果不依赖 CPU 本身的端序。
     void WriteU16LE(std::uint16_t value) {
         EnsureAdditionalCapacity(2);
         for (unsigned i = 0; i < 2; ++i)
             bytes_.push_back(static_cast<std::byte>((value >> (8 * i)) & 0xffu));
     }
 
+    // 按最低有效字节优先写入固定 4 字节；不写入编译器填充字节。
     void WriteU32LE(std::uint32_t value) {
         EnsureAdditionalCapacity(4);
         for (unsigned i = 0; i < 4; ++i)
             bytes_.push_back(static_cast<std::byte>((value >> (8 * i)) & 0xffu));
     }
 
+    // 按最低有效字节优先写入固定 8 字节。
     void WriteU64LE(std::uint64_t value) {
         EnsureAdditionalCapacity(8);
         for (unsigned i = 0; i < 8; ++i)
             bytes_.push_back(static_cast<std::byte>((value >> (8 * i)) & 0xffu));
     }
 
+    // 使用 7 bit/字节编码；最高位为 1 表示后续还有字节，最后一个字节最高位为 0。
+    // 输出采用最短编码，因此同一个整数只有一种规范表示。
     void WriteVarint32(std::uint32_t value) {
         EnsureAdditionalCapacity(Varint32Size(value));
         AppendVarint32Unchecked(value);
     }
 
+    // uint64_t 的无符号 Base-128 最多占 10 字节。
     void WriteVarint64(std::uint64_t value) {
         EnsureAdditionalCapacity(Varint64Size(value));
         AppendVarint64Unchecked(value);
@@ -137,8 +157,8 @@ private:
     Storage bytes_;
 };
 
-// Bounds-checked decoder. A failed read leaves both the cursor and output
-// argument unchanged. Returned byte spans borrow the original input.
+// 带边界检查的解码器。任一读取失败都保持游标和输出参数不变（事务式读取）；
+// 成功返回的字节 span 借用原始 input，不能超过 input 的生命周期。
 class ByteReader final {
 public:
     explicit ByteReader(std::span<const std::byte> input) noexcept : input_(input) {}
@@ -155,9 +175,10 @@ public:
         return true;
     }
 
-    // Reads a varint32 length and its byte payload atomically. Oversized,
-    // truncated, malformed, or non-canonical fields leave cursor and output
-    // unchanged. The returned span borrows the reader's input.
+    // 原子式读取 Varint32 长度和对应字节字段。长度超限、输入截断、编码畸形或非最短编码都会使
+    // 正式游标和输出参数保持不变；成功返回的 span 借用 Reader 原始输入，不能超出输入生命周期。
+    // 先用局部 probe 解码长度并验证 max_size/剩余输入，再一次提交游标和输出 span。
+    // 因此截断、超限或 Varint 非规范编码均不会让正式 Reader 前进一部分。
     bool ReadLengthPrefixedBytes(std::size_t max_size,
                                  std::span<const std::byte>* value) noexcept {
         if (value == nullptr) return false;
@@ -205,6 +226,7 @@ public:
         return true;
     }
 
+    // 最多读取 5 字节，并拒绝溢出、截断和非最短编码；使用局部 cursor 保证失败不消费输入。
     bool ReadVarint32(std::uint32_t* value) noexcept {
         if (value == nullptr) return false;
         std::uint32_t result = 0;
@@ -224,6 +246,7 @@ public:
         return false;
     }
 
+    // 最多读取 10 字节；第 10 字节仅允许最低位有效，拒绝 uint64_t 溢出和 overlong 编码。
     bool ReadVarint64(std::uint64_t* value) noexcept {
         if (value == nullptr) return false;
         std::uint64_t result = 0;

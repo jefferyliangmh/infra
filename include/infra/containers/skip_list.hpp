@@ -1,5 +1,17 @@
 #pragma once
 
+// ============================================================================
+// 文件: include/infra/containers/skip_list.hpp
+// 模块: 容器组件：通用 PMR 跳表
+// 职责: 提供按 Compare 排序的内存有序表，支持并发查找、串行修改和有序快照。
+// 设计要点:
+//   - 多层前向链表以随机层高降低平均查找步数，预期查找/插入/删除复杂度为 O(log N)。
+//   - Find/Snapshot 使用共享锁，Insert/Erase/Clear 使用独占锁；这不是无锁跳表。
+//   - 节点通过 PMR allocator 分配；resource 必须长于容器，且本容器单独串行化资源分配/释放。
+// 线程安全与生命周期: 比较器及在锁内调用的 Key/Value 代码不得重入容器；资源回调也不得重入。读写锁负责结构一致性，不承诺 lock-free/wait-free。
+// ============================================================================
+
+
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -14,17 +26,11 @@
 
 namespace infra::containers {
 
-// A generic ordered skip list. Readers share a lock and mutations are serialized.
-// Compare must provide a strict weak ordering; its const call operator must be
-// safe for concurrent calls because Find/Snapshot may run under shared locks.
-// Compare runs while a list lock is held and must not re-enter this list;
-// exceptions propagate before structural mutation is committed. Key/Value
-// operations invoked while a list lock is held must also not re-enter the list.
-// The memory_resource must outlive the list; this list serializes its own
-// allocate/deallocate calls to support unsynchronized resources. Resource
-// callbacks must not re-enter this list, and other users of the same resource
-// must provide their own synchronization. This deliberately makes no lock-free
-// or wait-free guarantee.
+// 通用有序跳表。Find/Snapshot 使用共享锁；Insert/Erase/Clear 使用独占锁，因此允许并发读，写操作串行。
+// Compare 必须满足严格弱序，且 const 调用可并发；比较器在列表锁内运行，不得重入本表。
+// 比较器、Key/Value 的构造/复制/析构以及 memory_resource 回调均不得重入本表，否则会死锁。
+// memory_resource 必须比 SkipList 活得更久；本表单独串行化对 resource 的分配/释放，
+// 但同一 resource 被其他对象共享时，外部仍须负责同步。本容器不承诺 lock-free/wait-free。
 template <class Key, class Value, class Compare = std::less<Key>,
           std::size_t MaxHeight = 16>
 class SkipList final {
@@ -50,7 +56,7 @@ public:
                       Compare compare = Compare{})
         : allocator_(CheckedResource(resource)), compare_(std::move(compare)) {}
 
-    // Destruction requires exclusive ownership of the object; no lock is needed.
+    // 析构要求调用方已确保没有线程继续访问容器；对象销毁阶段不再尝试取得内部锁。
     ~SkipList() { DestroyChain(head_[0]); }
 
     SkipList(const SkipList&) = delete;
@@ -58,7 +64,9 @@ public:
     SkipList(SkipList&&) = delete;
     SkipList& operator=(SkipList&&) = delete;
 
-    // Returns false if an equivalent key already exists.
+    // 插入一个 Key/Value；若 Compare 判定存在等价 Key（双方均不小于对方），返回 false。
+    // 原理：从最高层向下找各层前驱，先完整构造新节点，再逐层改链；构造抛异常时不发布节点。
+    // 并发：独占锁保护查找前驱、随机层高和指针链接；节点构造及比较器调用期间也持锁。
     bool Insert(Key key, Value value) {
         std::unique_lock lock(mutex_);
         std::array<Node*, MaxHeight> predecessors{};
@@ -86,11 +94,12 @@ public:
         return true;
     }
 
+    // 查找等价 Key 并返回 Value 的副本；不存在返回 nullopt。共享锁允许多个读线程并行查找。
+    // 跳表从最高层向下跳过小于目标的节点，最底层确认等价性，期望查找复杂度 O(log N)。
     [[nodiscard]] std::optional<Value> Find(const Key& key) const {
         std::shared_lock lock(mutex_);
         Node* current = nullptr;
-        // Traverse from the highest level down; a missing head link simply
-        // means this level is empty.
+        // 从最高层向下遍历；若当前层的 head 没有后继，说明该层为空，继续降低层级即可。
         for (std::size_t level = MaxHeight; level-- > 0;) {
             Node* next = current ? current->next[level] : head_[level];
             while (next && compare_(next->key, key)) {
@@ -103,6 +112,8 @@ public:
         return std::nullopt;
     }
 
+    // 删除等价 Key。先在独占锁内改写所有前驱链接并摘下节点，再解锁后析构 Key/Value，
+    // 避免用户析构逻辑在持有容器锁时执行；不存在时返回 false。
     bool Erase(const Key& key) {
         Node* retired = nullptr;
         {
@@ -120,11 +131,13 @@ public:
             --size_;
             retired = target;
         }
-        // User Key/Value destructors run only after the list lock is released.
+        // Key/Value 的用户析构函数仅在列表锁释放后运行，避免析构逻辑重入容器造成死锁。
         DestroyNode(retired);
         return true;
     }
 
+    // 原子地把整条底层链从结构中摘除并把 size 置零；节点链的实际析构在锁外完成。
+    // 调用后其他线程可看到空表，而旧节点只由本次 Clear 的局部链表持有。
     void Clear() {
         Node* retired = nullptr;
         {
@@ -143,7 +156,8 @@ public:
 
     [[nodiscard]] bool Empty() const { return Size() == 0; }
 
-    // Returns a stable, ordered copy; iteration never exposes internal nodes.
+    // 返回按 Compare 顺序排列的独立副本；调用方不会得到内部 Node 指针或迭代器。
+    // 复制期间持共享锁，因此快照内部顺序和值来自同一个结构状态；复制异常向调用方传播。
     [[nodiscard]] std::vector<std::pair<Key, Value>> Snapshot() const {
         std::shared_lock lock(mutex_);
         std::vector<std::pair<Key, Value>> result;
@@ -188,8 +202,10 @@ private:
         }
     }
 
+    // 通过可复现的 xorshift32 生成几何分布层高；最低层必有节点，更高层概率逐级下降。
+    // 该状态只在 Insert 的独占锁内访问，固定种子便于测试复现，不影响持久化字节格式。
     [[nodiscard]] std::size_t RandomHeight() noexcept {
-        // Xorshift32; accessed only while holding the exclusive lock.
+        // xorshift32 伪随机数更新；仅在 Insert 的独占锁内访问，避免随机状态发生数据竞争。
         std::uint32_t x = random_state_;
         x ^= x << 13;
         x ^= x >> 17;
@@ -217,8 +233,8 @@ private:
     }
 
     mutable std::shared_mutex mutex_;
-    // Erase/Clear destroy nodes after releasing mutex_; allocation may proceed
-    // concurrently, so serialize the underlying resource independently.
+    // Erase/Clear 在释放结构互斥量后才销毁节点；Allocate 可能与节点销毁并行，因此对底层 memory_resource
+    // 另用 resource_mutex_ 串行化分配/释放，支持 unsynchronized_pool_resource 等非并发资源。
     mutable std::mutex resource_mutex_;
     Allocator allocator_;
     Compare compare_;

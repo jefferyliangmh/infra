@@ -1,5 +1,18 @@
 #pragma once
 
+// ============================================================================
+// 文件: include/infra/io/async_io_service.hpp
+// 模块: I/O 组件：跨平台线程池异步文件服务
+// 职责: 在 Linux/Windows 上提供统一异步调用外观，将同步文件操作提交给有界 ThreadPool 执行。
+// 设计要点:
+//   - 这是 blocking-I/O offload，不等同于 io_uring/IOCP 内核异步；平台实现语义一致。
+//   - 请求捕获 shared_ptr 文件句柄和拥有型 Buffer，防止工作线程执行期间资源提前释放。
+//   - Cancel 只在 worker 执行任务前的检查点生效；进入系统调用后不可强制中断。
+//   - Shutdown 以 drain 模式排空已接受任务，再释放 worker。
+// 线程安全与生命周期: 多个线程可并发提交；底层 IWritableFile 的同句柄并发语义由接口实现决定。销毁服务前须停止生产者；请求句柄析构不会取消已接受工作。
+// ============================================================================
+
+
 #include "infra/concurrency/thread_pool.hpp"
 #include "infra/core/buffer.hpp"
 #include "infra/io/file.hpp"
@@ -24,11 +37,8 @@ struct AsyncIoOptions final {
     std::size_t queue_capacity{1024};
 };
 
-// Move-only completion handle. Cancel requests cancellation while work is queued; once the worker's
-// pre-dispatch cancellation check has passed, the operation is committed to run
-// to completion and its actual result is reported. Destroying a request handle
-// does not cancel accepted work; the service drains it during shutdown.
-// Get() consumes the result once.
+// 只移动的完成句柄。Cancel 只在 worker 执行前的取消检查点生效；检查点通过后，任务将运行到结束并报告实际结果。
+// 销毁请求句柄不会取消已经接受的任务；服务 Shutdown 时会排空这些任务。Get() 只能消费一次。
 template <class T>
 class AsyncIoRequest final {
 public:
@@ -67,12 +77,10 @@ private:
     std::stop_source cancellation_;
 };
 
-// Portable asynchronous facade for the synchronous file-handle contracts.
-// Operations are executed on a bounded ThreadPool on both Linux and Windows.
-// File handles and write buffers are owned by accepted requests. Reads return an
-// owned Buffer, so no caller-provided span can outlive its storage. This is
-// blocking-I/O offload, not io_uring/IOCP kernel completion; cancellation is checked immediately before dispatch and cannot interrupt an OS
-// call in flight.
+// 跨平台异步门面，复用同步文件句柄接口；Linux 与 Windows 均通过有界 ThreadPool 执行任务。
+// 已接受请求拥有文件句柄和写入 Buffer；读取结果返回拥有型 Buffer，不会让调用方传入的 span 悬空。
+// 该实现是 blocking-I/O offload，并非 io_uring/IOCP 内核完成模型；取消只在 worker 派发前检查，
+// 一旦进入 OS 调用就不能中断。需要内核完成事件语义时使用独立的 NativeAsyncIoService。
 class AsyncIoService final {
 public:
     explicit AsyncIoService(AsyncIoOptions options = {})
@@ -83,6 +91,8 @@ public:
     AsyncIoService(AsyncIoService&&) = delete;
     AsyncIoService& operator=(AsyncIoService&&) = delete;
 
+    // 异步按偏移读取。请求捕获 file shared_ptr；读缓冲由任务内部创建并在完成时交给请求结果。
+    // 返回 Buffer 的长度等于实际读取量，EOF 返回空 Buffer；短读由调用方按业务需要继续读取。
     [[nodiscard]] Result<AsyncIoRequest<Buffer>> ReadAt(
         std::shared_ptr<const IReadableFile> file,
         std::uint64_t offset, std::size_t length) {
@@ -99,6 +109,8 @@ public:
             });
     }
 
+    // 异步按偏移写入。data 按值传入并移动进任务闭包，调用方提交成功后即可释放原变量。
+    // 底层 IWritableFile::WriteAt 的失败通过 Get() 返回；已写入前缀是否保留由文件接口契约决定。
     [[nodiscard]] Result<AsyncIoRequest<void>> WriteAt(
         std::shared_ptr<IWritableFile> file,
         std::uint64_t offset, Buffer data) {
@@ -109,6 +121,7 @@ public:
             });
     }
 
+    // 异步追加。追加偏移协调和多句柄行为由具体 IWritableFile 实现决定。
     [[nodiscard]] Result<AsyncIoRequest<void>> Append(
         std::shared_ptr<IWritableFile> file, Buffer data) {
         if (!file) return Fail(Errc::invalid_argument, "Append requires a file handle");
@@ -126,6 +139,7 @@ public:
         });
     }
 
+    // 异步执行底层 Sync；Get() 成功只表示 OS 同步请求成功，不代表设备固件/硬件绝无掉电风险。
     [[nodiscard]] Result<AsyncIoRequest<void>> Sync(
         std::shared_ptr<IWritableFile> file) {
         if (!file) return Fail(Errc::invalid_argument, "Sync requires a file handle");
@@ -134,7 +148,8 @@ public:
         });
     }
 
-    // Shutdown drains all accepted requests. New requests are rejected afterward.
+    // 停止接收新任务并等待已接受任务结束；任务捕获的文件句柄/Buffer 在其完成之前保持存活。
+    // 关闭后新提交返回 closed；不得从本线程池 worker 内执行会 join 自身的 Shutdown。
     [[nodiscard]] Status Shutdown() {
         return pool_.Shutdown(ShutdownMode::drain);
     }
