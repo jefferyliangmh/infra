@@ -1,10 +1,12 @@
 #include "infra/io/native_async_io_service.hpp"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <barrier>
 #include <charconv>
 #include <chrono>
+#include <ctime>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -37,6 +39,7 @@ using Service = infra::io::NativeAsyncIoService;
 using Options = infra::io::NativeAsyncIoOptions;
 
 constexpr std::size_t kQueueDepth = 64;
+constexpr std::array<std::size_t, 4> kQueueDepthSweep{32, 64, 128, 256};
 constexpr std::size_t kRegisteredBufferSize = 64u * 1024u;
 constexpr std::size_t kPayloadSizes[] = {4096, 64u * 1024u};
 
@@ -97,9 +100,21 @@ double P95(const std::vector<double>& sorted) {
     return sorted[std::max<std::size_t>(1, rank) - 1];
 }
 
+double MedianAvailable(const std::vector<double>& values) {
+    std::vector<double> available;
+    available.reserve(values.size());
+    for (const double value : values)
+        if (value >= 0.0) available.push_back(value);
+    if (available.empty()) return -1.0;
+    std::sort(available.begin(), available.end());
+    return Median(available);
+}
+
 void PrintSummary(std::string_view workload, std::string_view mode,
                   std::size_t payload_bytes, std::size_t operations,
-                  const std::vector<double>& samples, std::uint64_t checksum) {
+                  const std::vector<double>& samples,
+                  const std::vector<double>& process_cpu_samples,
+                  std::uint64_t checksum) {
     auto sorted = samples;
     std::sort(sorted.begin(), sorted.end());
     const double median = Median(sorted);
@@ -107,39 +122,57 @@ void PrintSummary(std::string_view workload, std::string_view mode,
     const double operations_per_second = median > 0.0 ? 1.0e9 / median : 0.0;
     const double mib_per_second = operations_per_second *
         static_cast<double>(payload_bytes) / (1024.0 * 1024.0);
+    const double process_cpu_pct = MedianAvailable(process_cpu_samples);
 
     std::cout << workload << ',' << mode << ',' << payload_bytes << ','
               << operations << ',' << samples.size() << ','
               << std::fixed << std::setprecision(2) << median << ',' << p95 << ','
               << std::setprecision(0) << operations_per_second << ','
               << std::setprecision(2) << mib_per_second << ','
-              << checksum << '\n';
+              << process_cpu_pct << ',' << checksum << '\n';
 
     if (g_raw_samples) {
         for (std::size_t round = 0; round < samples.size(); ++round) {
+            const double cpu_pct = round < process_cpu_samples.size()
+                ? process_cpu_samples[round] : -1.0;
             g_raw_samples << workload << ',' << mode << ',' << payload_bytes << ','
                           << round << ',' << std::fixed << std::setprecision(2)
-                          << samples[round] << '\n';
+                          << samples[round] << ',' << cpu_pct << '\n';
         }
     }
 }
 
 struct Sample final {
     double ns_per_operation{0.0};
+    double process_cpu_pct{-1.0};
     std::uint64_t checksum{0};
 };
 
+double ProcessCpuPercent(
+    std::clock_t cpu_begin, std::clock_t cpu_end, double wall_ns) noexcept {
+    if (cpu_begin == static_cast<std::clock_t>(-1) ||
+        cpu_end == static_cast<std::clock_t>(-1) ||
+        cpu_end < cpu_begin || wall_ns <= 0.0)
+        return -1.0;
+    const double cpu_ns =
+        static_cast<double>(cpu_end - cpu_begin) * 1.0e9 /
+        static_cast<double>(CLOCKS_PER_SEC);
+    return cpu_ns * 100.0 / wall_ns;
+}
+
 Sample RunWriteSample(Service& service,
                       const std::shared_ptr<infra::io::NativeAsyncFile>& file,
-                      std::size_t payload_size, std::size_t round) {
+                      std::size_t payload_size, std::size_t round,
+                      std::size_t queue_depth) {
     using Request = infra::io::NativeAsyncIoRequest<std::size_t>;
-    const std::size_t depth = (std::min)(kQueueDepth, g_operations);
+    const std::size_t depth = (std::min)(queue_depth, g_operations);
     std::vector<Request> requests;
     std::vector<infra::Buffer> payloads;
     requests.reserve(depth);
     payloads.reserve(depth);
 
     double elapsed_ns = 0.0;
+    double cpu_elapsed_ns = 0.0;
     std::uint64_t checksum = 0;
     for (std::size_t base = 0; base < g_operations; base += depth) {
         const auto count = (std::min)(depth, g_operations - base);
@@ -148,6 +181,7 @@ Sample RunWriteSample(Service& service,
         for (std::size_t index = 0; index < count; ++index)
             payloads.push_back(MakePayload(payload_size, base + index, round));
 
+        const auto cpu_begin = std::clock();
         const auto begin = Clock::now();
         for (std::size_t index = 0; index < count; ++index) {
             const auto offset = static_cast<std::uint64_t>(
@@ -172,17 +206,25 @@ Sample RunWriteSample(Service& service,
             checksum += *result;
         }
         const auto end = Clock::now();
-        elapsed_ns += std::chrono::duration<double, std::nano>(end - begin).count();
+        const double batch_ns =
+            std::chrono::duration<double, std::nano>(end - begin).count();
+        elapsed_ns += batch_ns;
+        cpu_elapsed_ns += ProcessCpuPercent(
+            cpu_begin, std::clock(), batch_ns) * batch_ns / 100.0;
     }
 
-    return {elapsed_ns / static_cast<double>(g_operations), checksum};
+    return {
+        elapsed_ns / static_cast<double>(g_operations),
+        elapsed_ns > 0.0 ? cpu_elapsed_ns * 100.0 / elapsed_ns : -1.0,
+        checksum};
 }
 
 Sample RunReadSample(Service& service,
                      const std::shared_ptr<infra::io::NativeAsyncFile>& file,
-                     std::size_t payload_size, std::size_t round) {
+                     std::size_t payload_size, std::size_t round,
+                     std::size_t queue_depth) {
     using Request = infra::io::NativeAsyncIoRequest<infra::Buffer>;
-    const std::size_t depth = (std::min)(kQueueDepth, g_operations);
+    const std::size_t depth = (std::min)(queue_depth, g_operations);
     std::vector<Request> requests;
     std::vector<infra::Buffer> buffers;
     requests.reserve(depth);
@@ -195,6 +237,7 @@ Sample RunReadSample(Service& service,
         requests.clear();
         buffers.clear();
 
+        const auto cpu_begin = std::clock();
         const auto begin = Clock::now();
         for (std::size_t index = 0; index < count; ++index) {
             const auto offset = static_cast<std::uint64_t>(
@@ -216,13 +259,20 @@ Sample RunReadSample(Service& service,
             buffers.emplace_back(std::move(*result));
         }
         const auto end = Clock::now();
-        elapsed_ns += std::chrono::duration<double, std::nano>(end - begin).count();
+        const double batch_ns =
+            std::chrono::duration<double, std::nano>(end - begin).count();
+        elapsed_ns += batch_ns;
+        cpu_elapsed_ns += ProcessCpuPercent(
+            cpu_begin, std::clock(), batch_ns) * batch_ns / 100.0;
 
         for (std::size_t index = 0; index < buffers.size(); ++index)
             VerifyPayload(buffers[index], payload_size, base + index, round, &checksum);
     }
 
-    return {elapsed_ns / static_cast<double>(g_operations), checksum};
+    return {
+        elapsed_ns / static_cast<double>(g_operations),
+        elapsed_ns > 0.0 ? cpu_elapsed_ns * 100.0 / elapsed_ns : -1.0,
+        checksum};
 }
 
 std::filesystem::path MakeTemporaryPath(std::string_view suffix) {
@@ -237,8 +287,8 @@ bool IsOptionalFeatureError(const infra::Error& error) noexcept {
            error.code == infra::Errc::permission_denied;
 }
 
-bool RunFileMode(std::string_view mode, const Options& options,
-                 bool optional_feature) {
+bool RunFileMode(std::string_view mode, std::size_t queue_depth,
+                 const Options& options, bool optional_feature) {
     auto created = Service::Create(options);
     if (!created) {
         if (optional_feature && IsOptionalFeatureError(created.error())) {
@@ -263,27 +313,33 @@ bool RunFileMode(std::string_view mode, const Options& options,
     for (const auto payload_size : kPayloadSizes) {
         std::vector<double> write_samples;
         std::vector<double> read_samples;
+        std::vector<double> write_cpu_samples;
+        std::vector<double> read_cpu_samples;
         write_samples.reserve(g_rounds);
         read_samples.reserve(g_rounds);
+        write_cpu_samples.reserve(g_rounds);
+        read_cpu_samples.reserve(g_rounds);
         std::uint64_t write_checksum = 0;
         std::uint64_t read_checksum = 0;
 
         for (std::size_t round = 0; round < g_rounds; ++round) {
             const auto write = RunWriteSample(
-                *service, file, payload_size, round);
+                *service, file, payload_size, round, queue_depth);
             write_samples.push_back(write.ns_per_operation);
+            write_cpu_samples.push_back(write.process_cpu_pct);
             write_checksum += write.checksum;
 
             const auto read = RunReadSample(
-                *service, file, payload_size, round);
+                *service, file, payload_size, round, queue_depth);
             read_samples.push_back(read.ns_per_operation);
+            read_cpu_samples.push_back(read.process_cpu_pct);
             read_checksum += read.checksum;
         }
 
         PrintSummary("file_write", mode, payload_size, g_operations,
-                     write_samples, write_checksum);
+                     write_samples, write_cpu_samples, write_checksum);
         PrintSummary("file_read", mode, payload_size, g_operations,
-                     read_samples, read_checksum);
+                     read_samples, read_cpu_samples, read_checksum);
     }
 
     const auto shutdown = service->Shutdown();
@@ -403,7 +459,7 @@ void RunRegularReceiveBenchmark() {
         samples.push_back(elapsed);
     }
 
-    PrintSummary("socket_receive", "recv", total_bytes, 1, samples, checksum);
+    PrintSummary("socket_receive", "recv", total_bytes, 1, samples, {}, checksum);
 }
 
 void RunMultishotBenchmark(Service& service) {
@@ -512,7 +568,7 @@ void RunMultishotBenchmark(Service& service) {
     }
 
     PrintSummary("socket_receive", "multishot", total_bytes, 1,
-                 samples, checksum);
+                 samples, {}, checksum);
 }
 
 struct TcpPair final {
@@ -706,7 +762,7 @@ bool RunTcpSendBenchmark(std::string_view mode, Service* service,
         samples.push_back(elapsed);
     }
 
-    PrintSummary("socket_send", mode, total_bytes, 1, samples, checksum);
+    PrintSummary("socket_send", mode, total_bytes, 1, samples, {}, checksum);
     return true;
 }
 
@@ -787,7 +843,7 @@ int main(int argc, char** argv) {
             std::cerr << "failed to open raw sample file: " << raw_samples_path << '\n';
             return 2;
         }
-        g_raw_samples << "workload,mode,payload_bytes,round,ns_op\n";
+        g_raw_samples << "workload,mode,payload_bytes,round,ns_op,process_cpu_pct\n";
     }
 
 #if defined(__clang__)
@@ -811,77 +867,69 @@ int main(int argc, char** argv) {
     std::cout << "# compiler=" << compiler
               << ",cxx=23,architecture=" << architecture
               << ",hardware_threads=" << std::thread::hardware_concurrency()
-              << ",clock=steady_clock,queue_depth=" << kQueueDepth
+              << ",clock=steady_clock,queue_depth_sweep=32/64/128/256"
               << ",rounds=" << g_rounds << ",operations=" << g_operations << '\n';
 #if defined(__linux__)
-    std::cout << "# parallel_file_depth=" << kQueueDepth
-              << ",socket_path=loopback_or_socketpair\n";
+    std::cout << "# socket_queue_depth=128,socket_path=loopback_or_socketpair"
+              << ",cpu_metric=process_clock_excludes_io_uring_kernel_sqpoll_thread\n";
 #else
-    std::cout << "# completion_threads=2,IOCP_batch_sizes=1/8/32/128/256\n";
+    std::cout << "# completion_threads=2,IOCP_batch_sizes=1/8/32/128/256"
+              << ",cpu_metric=process_clock\n";
 #endif
     std::cout << "workload,mode,payload_bytes,operations,rounds,median_ns_op,"
-                 "p95_ns_op,operations_per_second,mib_per_second,checksum\n";
+                 "p95_ns_op,operations_per_second,mib_per_second,process_cpu_pct,checksum\n";
 
     try {
 #if defined(__linux__)
         struct Mode final {
             std::string_view name;
-            Options options;
+            bool registered_buffers;
+            bool fixed_files;
+            bool sqpoll;
             bool optional;
         };
-        std::vector<Mode> modes;
-        {
-            Options options{};
-            options.queue_depth = kQueueDepth;
-            options.completion_threads = 1;
-            modes.push_back({"io_uring_plain", options, false});
-        }
-        {
-            Options options{};
-            options.queue_depth = kQueueDepth;
-            options.completion_threads = 1;
-            options.registered_buffer_count = kQueueDepth;
-            options.registered_buffer_size = kRegisteredBufferSize;
-            modes.push_back({"registered_buffers", options, true});
-        }
-        {
-            Options options{};
-            options.queue_depth = kQueueDepth;
-            options.completion_threads = 1;
-            options.registered_file_count = 16;
-            modes.push_back({"fixed_files", options, true});
-        }
-        {
-            Options options{};
-            options.queue_depth = kQueueDepth;
-            options.completion_threads = 1;
-            options.registered_buffer_count = kQueueDepth;
-            options.registered_buffer_size = kRegisteredBufferSize;
-            options.registered_file_count = 16;
-            modes.push_back({"registered_buffers_fixed_files", options, true});
-        }
-        {
-            Options options{};
-            options.queue_depth = kQueueDepth;
-            options.completion_threads = 1;
-            options.registered_file_count = 16;
-            options.sqpoll = true;
-            options.sqpoll_idle_ms = 1000;
-            modes.push_back({"sqpoll_fixed_files", options, true});
-        }
+        constexpr std::array<Mode, 5> modes{{
+            {"io_uring_plain", false, false, false, false},
+            {"registered_buffers", true, false, false, true},
+            {"fixed_files", false, true, false, true},
+            {"registered_buffers_fixed_files", true, true, false, true},
+            {"sqpoll_fixed_files", false, true, true, true},
+        }};
 
-        for (const auto& mode : modes)
-            (void)RunFileMode(mode.name, mode.options, mode.optional);
+        for (const std::size_t queue_depth : kQueueDepthSweep) {
+            for (const auto& mode : modes) {
+                Options options{};
+                options.queue_depth = queue_depth;
+                options.completion_threads = 1;
+                if (mode.registered_buffers) {
+                    options.registered_buffer_count = queue_depth;
+                    options.registered_buffer_size = kRegisteredBufferSize;
+                }
+                if (mode.fixed_files) options.registered_file_count = 16;
+                if (mode.sqpoll) {
+                    options.sqpoll = true;
+                    options.sqpoll_idle_ms = 1000;
+                }
+                const std::string mode_name =
+                    std::string(mode.name) + "_q" + std::to_string(queue_depth);
+                (void)RunFileMode(
+                    mode_name, queue_depth, options, mode.optional);
+            }
+        }
 
         RunLinuxSocketBenchmarks();
 #else
-        for (const std::size_t batch_size : {1u, 8u, 32u, 128u, 256u}) {
-            Options options{};
-            options.queue_depth = kQueueDepth;
-            options.completion_threads = 2;
-            options.completion_batch_size = batch_size;
-            (void)RunFileMode(
-                "iocp_batch_" + std::to_string(batch_size), options, false);
+        for (const std::size_t queue_depth : kQueueDepthSweep) {
+            for (const std::size_t batch_size : {1u, 8u, 32u, 128u, 256u}) {
+                Options options{};
+                options.queue_depth = queue_depth;
+                options.completion_threads = 2;
+                options.completion_batch_size = batch_size;
+                const std::string mode_name =
+                    "iocp_batch_" + std::to_string(batch_size) +
+                    "_q" + std::to_string(queue_depth);
+                (void)RunFileMode(mode_name, queue_depth, options, false);
+            }
         }
 #endif
         return 0;

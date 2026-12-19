@@ -26,7 +26,7 @@ of those features.
 
 ## Measurement method
 
-The runner uses a bounded pipeline (queue depth 64 for file I/O). Dataset setup,
+The runner uses a bounded pipeline (queue depths 32/64/128/256 for file I/O). Dataset setup,
 temporary file creation, and write-payload generation are outside the timed
 interval. The timed interval includes request submission and terminal completion
 waits. Read payload comparison happens after timing. Socket benchmarks use a concurrent sender or receiver as appropriate; normal
@@ -65,3 +65,15 @@ submission and the terminal completion dispatch path.
 Do not infer that a faster result on one hosted runner guarantees a production
 workload win. Any follow-on tuning requires repeated measurements on target
 hardware, including tail latency and CPU utilization.
+
+
+## Queue-depth and CPU-repeat pass
+
+The repeat-test matrix sweeps queue depths 32, 64, 128 and 256 across Linux
+io_uring resource/SQPOLL modes and Windows IOCP batch sizes. The CI run uses
+512 operations per round and 21 rounds. File summaries and raw samples include
+process CPU utilization calculated from the process CPU clock divided by
+measured wall time; values can exceed 100% when multiple process threads
+execute concurrently. This metric includes userspace process threads, but
+does not account for the kernel SQPOLL worker thread, so it must not be used
+alone to claim SQPOLL has no extra CPU cost.
