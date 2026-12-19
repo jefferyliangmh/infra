@@ -212,7 +212,8 @@ public:
         const std::shared_ptr<NativeAsyncFile>& file, Buffer data);
 
     // Flush is a no-op completion because writes are issued directly to the OS.
-    // Sync requests durable file-data/metadata synchronization.
+    // Sync submits a non-cancellable durability operation (fsync /
+    // FlushFileBuffers); Get() reports the backend's actual synchronization result.
     [[nodiscard]] Result<NativeAsyncIoRequest<void>> Flush(
         const std::shared_ptr<NativeAsyncFile>& file);
     [[nodiscard]] Result<NativeAsyncIoRequest<void>> Sync(

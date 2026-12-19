@@ -642,11 +642,10 @@ private:
         pending_changed_.notify_all();
 
         if (operation->kind == OperationKind::sync || key == kSyncKey) {
-            if (operation->cancel_requested.load(std::memory_order_acquire)) {
-                operation->sync_completion.set_value(
-                    Fail(Errc::cancelled, "IOCP sync cancelled before execution"));
-            } else if (!failure.has_value() &&
-                       ::FlushFileBuffers(operation->file->Handle())) {
+            // Sync has no cancellation callback: always report the actual
+            // FlushFileBuffers result for the submitted durability operation.
+            if (!failure.has_value() &&
+                ::FlushFileBuffers(operation->file->Handle())) {
                 operation->sync_completion.set_value(Status{});
             } else {
                 const DWORD saved = failure.has_value()

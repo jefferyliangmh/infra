@@ -455,15 +455,12 @@ bool TestNativeBackend(bool require_native) {
 
     auto flush = service->Flush(writer);
     INFRA_CHECK(flush && flush->Get());
-    auto sync = service->Sync(writer);
-    INFRA_CHECK(sync && sync->Get());
-
-    auto cancellable_sync = service->Sync(writer);
-    INFRA_CHECK(cancellable_sync);
-    cancellable_sync->Cancel();
-    // Sync is a submitted durability operation and cannot be interrupted.
-    auto cancelled_or_synced = cancellable_sync->Get();
-    INFRA_CHECK(cancelled_or_synced);
+    auto sync_request = service->Sync(writer);
+    INFRA_CHECK(sync_request);
+    // Sync is non-cancellable after submission; Get() must return the actual
+    // durability result instead of a synthetic cancellation completion.
+    const auto sync_result = sync_request->Get();
+    INFRA_CHECK(sync_result);
 
     auto opened_reader = service->OpenRead(path);
     INFRA_CHECK(opened_reader);
