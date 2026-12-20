@@ -7,6 +7,11 @@ on:
     tags:
       - 'v*'
   workflow_dispatch:
+    inputs:
+      release_tag:
+        description: Existing pushed version tag to package and publish
+        required: true
+        type: string
 
 permissions:
   contents: write
@@ -29,24 +34,28 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ github.sha }}
+          ref: ${{ inputs.release_tag || github.sha }}
       - name: Install Linux io_uring dependency
         if: runner.os != 'Windows'
         run: |
           sudo apt-get update
           sudo apt-get install --no-install-recommends -y liburing-dev pkg-config
       - name: Verify tag matches project version (Unix)
-        if: runner.os != 'Windows' && startsWith(github.ref, 'refs/tags/')
+        if: runner.os != 'Windows' && (startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch')
         shell: bash
+        env:
+          RELEASE_TAG: ${{ inputs.release_tag || github.ref_name }}
         run: |
           version=$(sed -n 's/^project(infra VERSION \([^ ]*\).*/\1/p' CMakeLists.txt)
-          test "$GITHUB_REF_NAME" = "v$version"
+          test "$RELEASE_TAG" = "v$version"
       - name: Verify tag matches project version (Windows)
-        if: runner.os == 'Windows' && startsWith(github.ref, 'refs/tags/')
+        if: runner.os == 'Windows' && (startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch')
         shell: pwsh
+        env:
+          RELEASE_TAG: ${{ inputs.release_tag || github.ref_name }}
         run: |
           $match = Select-String -Path CMakeLists.txt -Pattern '^project\(infra VERSION ([^ ]+)'
-          if (-not $match -or $env:GITHUB_REF_NAME -ne "v$($match.Matches[0].Groups[1].Value)") { throw "Tag does not match CMake project version" }
+          if (-not $match -or $env:RELEASE_TAG -ne "v$($match.Matches[0].Groups[1].Value)") { throw "Tag does not match CMake project version" }
       - name: Configure Release build (Unix)
         if: runner.os != 'Windows'
         run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DINFRA_BUILD_TESTS=ON -DINFRA_BUILD_EXAMPLES=ON
@@ -75,7 +84,8 @@ jobs:
         run: |
           mkdir -p dist
           epoch=$(git log -1 --format=%ct)
-          package_version="${GITHUB_REF_NAME//\//-}"
+          release_tag="${{ inputs.release_tag || github.ref_name }}"
+          package_version="${release_tag//\//-}"
           archive="infra-$package_version-linux-${{ matrix.package_arch }}.tar.gz"
           tar --sort=name --mtime="@$epoch" --owner=0 --group=0 --numeric-owner -czf "dist/$archive" -C install-prefix .
           (cd dist && sha256sum "$archive" > "SHA256SUMS-linux-${{ matrix.package_arch }}.txt")
@@ -84,7 +94,8 @@ jobs:
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force dist | Out-Null
-          $packageVersion = $env:GITHUB_REF_NAME -replace '[^A-Za-z0-9._-]', '-'
+          $releaseTag = "${{ inputs.release_tag || github.ref_name }}"
+          $packageVersion = $releaseTag -replace '[^A-Za-z0-9._-]', '-'
           $archive = "infra-$packageVersion-windows-${{ matrix.package_arch }}.zip"
           Compress-Archive -Path install-prefix/* -DestinationPath "dist/$archive"
           $hash = (Get-FileHash "dist/$archive" -Algorithm SHA256).Hash.ToLower()
@@ -99,9 +110,12 @@ jobs:
   publish:
     name: Publish GitHub Release
     needs: package
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
+    if: (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')) || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.release_tag || github.sha }}
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           path: dist
@@ -109,4 +123,10 @@ jobs:
       - name: Create release and attach packages
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "$GITHUB_REF_NAME" dist/* --title "$GITHUB_REF_NAME" --generate-notes
+        run: |
+          release_tag="${{ inputs.release_tag || github.ref_name }}"
+          if gh release view "$release_tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$release_tag" dist/* --repo "$GITHUB_REPOSITORY" --clobber
+          else
+            gh release create "$release_tag" dist/* --repo "$GITHUB_REPOSITORY" --title "$release_tag" --generate-notes
+          fi
