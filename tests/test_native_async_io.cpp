@@ -162,6 +162,10 @@ void TestRegisteredResources(bool require_native) {
     INFRA_CHECK(std::equal(
         payload.View().begin(), payload.View().end(),
         read_result->View().begin()));
+    INFRA_CHECK(!read->Valid());
+    const auto repeated_read = read->Get();
+    INFRA_CHECK(!repeated_read &&
+                repeated_read.error().code == infra::Errc::invalid_argument);
 
     INFRA_CHECK(service->Shutdown());
     reader.reset();

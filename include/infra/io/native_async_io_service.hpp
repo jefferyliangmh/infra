@@ -65,6 +65,7 @@ struct NativeAsyncIoOptions final {
 // 只移动的完成句柄。它只负责观察结果和发出取消请求，不拥有后端 pending operation 的最终生命周期。
 // 即使句柄被销毁/覆盖，后端仍须持有请求状态、文件/Socket 状态和 Buffer，直到原始 I/O 终态完成；
 // 对 SEND_ZC，还必须等待可能出现的通知 CQE，才能确认内核不再引用用户缓冲区。
+// 同一句柄的 Valid/Wait/WaitFor/Get 和移动操作需要单线程串行访问；Cancel 可独立发出 best-effort 请求。
 // Cancel 仅表示“请求取消”，不承诺请求一定取消；需确定完成时必须 Wait/Get。
 template <class T>
 class NativeAsyncIoRequest final {
