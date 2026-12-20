@@ -2,7 +2,6 @@
 #include "test_support.hpp"
 
 #include <atomic>
-#include <atomic>
 #include <cstdint>
 #include <iostream>
 #include <mutex>

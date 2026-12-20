@@ -93,7 +93,7 @@ public:
                               "trace sink raised a non-standard exception");
             }
             if (!result && !has_error) {
-                first_error = result.error();
+                    first_error = std::move(result.error());
                 has_error = true;
             }
         }

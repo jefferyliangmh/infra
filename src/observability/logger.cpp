@@ -79,8 +79,10 @@ Result<std::shared_ptr<FileLogSink>> FileLogSink::Open(
 
 #ifdef _WIN32
     std::FILE* file = nullptr;
-    if (_wfopen_s(&file, path.c_str(), L"ab") != 0 || file == nullptr) {
-        const int saved = errno;
+    const auto open_error = _wfopen_s(&file, path.c_str(), L"ab");
+    if (open_error != 0 || file == nullptr) {
+        // _wfopen_s 已返回 errno_t；优先使用该返回值，避免依赖 errno 是否被运行库同步更新。
+        const int saved = open_error != 0 ? static_cast<int>(open_error) : errno;
         return Fail(
             Errc::io_error,
             "failed to open log file",
@@ -187,7 +189,7 @@ Status Logger::Log(LogLevel level, std::string_view message) const {
         }
 
         if (!result && !has_error) {
-            first_error = result.error();
+            first_error = std::move(result.error());
             has_error = true;
         }
     }
@@ -212,7 +214,7 @@ Status Logger::Flush() const {
         }
 
         if (!result && !has_error) {
-            first_error = result.error();
+            first_error = std::move(result.error());
             has_error = true;
         }
     }
