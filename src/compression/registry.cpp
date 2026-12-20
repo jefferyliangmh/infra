@@ -13,6 +13,7 @@
 #include "infra/compression/registry.hpp"
 
 #include <mutex>
+#include <exception>
 #include <utility>
 
 namespace infra::compression {
@@ -93,7 +94,18 @@ std::expected<CompressedBlock, Error> Registry::Compress(
     if (codec_id == "none")
         return CompressedBlock{"none", Bytes(input.begin(), input.end())};
 
-    auto encoded = codec->Compress(input);
+    // 插件实现属于扩展边界；即使其签名返回 CodecResult，也不能假设第三方代码不会抛异常。
+    // 将标准/非标准异常统一转成稳定 codec_failure，避免异常穿透 Registry 的 expected 错误通道。
+    auto encoded = [&]() -> CodecResult {
+        try {
+            return codec->Compress(input);
+        } catch (const std::exception& exception) {
+            return std::unexpected(Error{ErrorCode::codec_failure, exception.what()});
+        } catch (...) {
+            return std::unexpected(Error{
+                ErrorCode::codec_failure, "codec compression raised a non-standard exception"});
+        }
+    }();
     if (!encoded) return std::unexpected(encoded.error());
     if (encoded->size() >= input.size())
         return CompressedBlock{"none", Bytes(input.begin(), input.end())};
@@ -113,7 +125,17 @@ std::expected<Bytes, Error> Registry::Decompress(
     if (!codec)
         return std::unexpected(Error{ErrorCode::codec_not_found,
                                      "payload codec is not registered"});
-    auto decoded = codec->Decompress(input, expected_size, max_output_size);
+    // 与压缩路径一样，隔离 Codec 插件异常；错误码保持在压缩模块自己的稳定枚举中。
+    auto decoded = [&]() -> CodecResult {
+        try {
+            return codec->Decompress(input, expected_size, max_output_size);
+        } catch (const std::exception& exception) {
+            return std::unexpected(Error{ErrorCode::codec_failure, exception.what()});
+        } catch (...) {
+            return std::unexpected(Error{
+                ErrorCode::codec_failure, "codec decompression raised a non-standard exception"});
+        }
+    }();
     if (!decoded) return std::unexpected(decoded.error());
     if (decoded->size() > max_output_size)
         return std::unexpected(Error{ErrorCode::output_limit_exceeded,

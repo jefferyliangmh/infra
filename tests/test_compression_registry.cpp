@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <memory>
 #include <span>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <utility>
@@ -30,6 +31,22 @@ public:
         std::optional<std::size_t>,
         std::size_t max_output_size) const override {
         return infra::compression::Bytes(max_output_size + 1, std::byte{0});
+    }
+};
+
+class ThrowingCodec final : public infra::compression::Codec {
+public:
+    [[nodiscard]] std::string_view Id() const noexcept override { return "throwing"; }
+
+    [[nodiscard]] infra::compression::CodecResult Compress(
+        std::span<const std::byte>) const override {
+        throw std::runtime_error("codec compression threw");
+    }
+
+    [[nodiscard]] infra::compression::CodecResult Decompress(
+        std::span<const std::byte>, std::optional<std::size_t>,
+        std::size_t) const override {
+        throw 42;
     }
 };
 
@@ -174,6 +191,19 @@ int main() {
         "oversized", std::span<const std::byte>{}, std::nullopt, 8);
     CHECK(!rejected_oversized);
     CHECK(rejected_oversized.error().code == ErrorCode::output_limit_exceeded);
+
+    auto throwing_codec = std::make_shared<ThrowingCodec>();
+    CHECK(registry.Register(throwing_codec));
+    auto throwing_compress = registry.Compress("throwing", noise);
+    CHECK(!throwing_compress &&
+          throwing_compress.error().code == ErrorCode::codec_failure &&
+          throwing_compress.error().message == "codec compression threw");
+    auto throwing_decompress = registry.Decompress(
+        "throwing", noise, std::nullopt, 1024);
+    CHECK(!throwing_decompress &&
+          throwing_decompress.error().code == ErrorCode::codec_failure &&
+          throwing_decompress.error().message ==
+              "codec decompression raised a non-standard exception");
 
     auto codec = std::make_shared<PairCodec>();
     CHECK(registry.Register(codec));
