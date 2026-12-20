@@ -492,7 +492,14 @@ private:
                         "Windows returned a negative native async file size");
         }
 
+        if (::CreateIoCompletionPort(handle, port_, kFileKey, 0) == nullptr) {
+            const DWORD saved = ::GetLastError();
+            (void)::CloseHandle(handle);
+            return WinError("CreateIoCompletionPort associate file", saved);
+        }
+
         if (truncate_after_validation) {
+            // IOCP 关联成功后才截断；若关联失败，已有文件保持不变。
             FILE_END_OF_FILE_INFO end_of_file{};
             end_of_file.EndOfFile.QuadPart = 0;
             if (!::SetFileInformationByHandle(
@@ -502,12 +509,6 @@ private:
                 return WinError("truncate validated native async file", saved);
             }
             size.QuadPart = 0;
-        }
-
-        if (::CreateIoCompletionPort(handle, port_, kFileKey, 0) == nullptr) {
-            const DWORD saved = ::GetLastError();
-            (void)::CloseHandle(handle);
-            return WinError("CreateIoCompletionPort associate file", saved);
         }
 
         try {

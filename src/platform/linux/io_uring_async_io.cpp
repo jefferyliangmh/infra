@@ -452,19 +452,21 @@ public:
             return Fail(Errc::invalid_argument,
                         "native async write requires a regular file");
         }
-        if (mode == WriteMode::truncate) {
-            // 只有确认是 regular file 后才截断，避免拒绝 FIFO/设备之前先产生副作用。
-            if (::ftruncate(descriptor, 0) != 0) {
-                const int saved = errno;
-                (void)::close(descriptor);
-                return LinuxError("ftruncate native async writable file", saved);
-            }
-            info.st_size = 0;
-        }
+        // 先取得固定文件槽位，再做截断；资源表已满时 OpenWrite 失败不能改变已有文件内容。
         const auto fixed_slot = RegisterFixedFileLocked(descriptor);
         if (!fixed_slot) {
             (void)::close(descriptor);
             return std::unexpected(fixed_slot.error());
+        }
+        if (mode == WriteMode::truncate) {
+            // 只有确认是 regular file 且成功取得后端资源槽位后才截断。
+            if (::ftruncate(descriptor, 0) != 0) {
+                const int saved = errno;
+                if (*fixed_slot >= 0) ReleaseFixedFileLocked(*fixed_slot);
+                (void)::close(descriptor);
+                return LinuxError("ftruncate native async writable file", saved);
+            }
+            info.st_size = 0;
         }
         try {
             return std::shared_ptr<NativeAsyncFileState>(

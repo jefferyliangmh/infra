@@ -431,6 +431,52 @@ bool TestNativeBackend(bool require_native) {
     auto service = std::move(*created);
 
 #if defined(__linux__)
+    // 固定文件表满时，OpenWrite(truncate) 必须在改动文件内容前失败。
+    infra::io::NativeAsyncIoOptions fixed_options{};
+    fixed_options.queue_depth = 8;
+    fixed_options.completion_threads = 1;
+    fixed_options.registered_file_count = 1;
+    auto fixed_service_result =
+        infra::io::NativeAsyncIoService::Create(fixed_options);
+    INFRA_CHECK(fixed_service_result);
+    auto fixed_service = std::move(*fixed_service_result);
+    const auto fixed_path = std::filesystem::temp_directory_path() /
+        ("infra-native-fixed-full-" +
+         std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) +
+         ".bin");
+    auto fixed_seed_result =
+        fixed_service->OpenWrite(fixed_path, infra::io::WriteMode::truncate);
+    INFRA_CHECK(fixed_seed_result);
+    auto fixed_writer = std::move(*fixed_seed_result);
+    auto fixed_write = fixed_service->WriteAt(
+        fixed_writer, 0, MakeBuffer({0x46, 0x49, 0x58, 0x45}));
+    INFRA_CHECK(fixed_write);
+    auto fixed_written = fixed_write->Get();
+    INFRA_CHECK(fixed_written && *fixed_written == 4);
+    auto fixed_sync = fixed_service->Sync(fixed_writer);
+    INFRA_CHECK(fixed_sync && fixed_sync->Get());
+    fixed_writer.reset();
+
+    auto fixed_reader_result = fixed_service->OpenRead(fixed_path);
+    INFRA_CHECK(fixed_reader_result);
+    auto fixed_reader = std::move(*fixed_reader_result);
+    const auto fixed_full_write =
+        fixed_service->OpenWrite(fixed_path, infra::io::WriteMode::truncate);
+    INFRA_CHECK(!fixed_full_write &&
+                fixed_full_write.error().code == infra::Errc::queue_full);
+    auto fixed_preserved_read =
+        fixed_service->ReadAt(fixed_reader, 0, 4);
+    INFRA_CHECK(fixed_preserved_read);
+    auto fixed_preserved_bytes = fixed_preserved_read->Get();
+    INFRA_CHECK(fixed_preserved_bytes && fixed_preserved_bytes->Size() == 4);
+    INFRA_CHECK(fixed_preserved_bytes->View()[0] == std::byte{0x46} &&
+                fixed_preserved_bytes->View()[1] == std::byte{0x49} &&
+                fixed_preserved_bytes->View()[2] == std::byte{0x58} &&
+                fixed_preserved_bytes->View()[3] == std::byte{0x45});
+    fixed_reader.reset();
+    INFRA_CHECK(fixed_service->Shutdown());
+    INFRA_CHECK(std::filesystem::remove(fixed_path));
+
     // O_NONBLOCK 必须让 FIFO 在 fstat 拒绝前不会等待 reader/writer 对端。
     const auto fifo_path = std::filesystem::temp_directory_path() /
         ("infra-native-async-" +
