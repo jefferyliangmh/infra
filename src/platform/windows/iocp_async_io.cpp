@@ -610,13 +610,18 @@ private:
         std::shared_ptr<Operation> operation;
         std::optional<Error> failure;
         bool terminal = false;
+        bool sync_operation = false;
         {
             std::lock_guard lock(mutex_);
             const auto found = pending_.find(overlapped);
             if (found == pending_.end()) return;
             operation = found->second;
 
-            if (operation->kind == OperationKind::write &&
+            if (operation->kind == OperationKind::sync) {
+                // kSyncKey packet only dispatches the work. Keep the operation
+                // admitted until FlushFileBuffers has actually returned.
+                sync_operation = true;
+            } else if (operation->kind == OperationKind::write &&
                 operation->append_full_write && succeeded) {
                 const auto remaining = operation->length - operation->completed;
                 if (bytes == 0) {
@@ -684,24 +689,36 @@ private:
             }
         }
 
-        if (!terminal) return;
-        pending_changed_.notify_all();
-
-        // Sync 内部包到达仅表示 worker 已取到调度任务；FlushFileBuffers 才是真正耐久性调用。
-        // 同步 API 在 worker 线程运行，结果通过 sync_completion 交回用户；Sync 不提供取消句柄。
-        if (operation->kind == OperationKind::sync || key == kSyncKey) {
-            // Sync 没有取消回调：必须始终报告此次已提交耐久性操作的真实 FlushFileBuffers 结果。
-            if (!failure.has_value() &&
-                ::FlushFileBuffers(operation->file->Handle())) {
-                operation->sync_completion.set_value(Status{});
+        if (sync_operation) {
+            // FlushFileBuffers can block, so run it without mutex_. Keep pending_
+            // and in_flight_ intact until its real durability result is available.
+            Status sync_result;
+            if (::FlushFileBuffers(operation->file->Handle())) {
+                sync_result = Status{};
             } else {
-                const DWORD saved = failure.has_value()
-                    ? completion_error : ::GetLastError();
-                operation->sync_completion.set_value(
-                    WinError("FlushFileBuffers native async sync", saved));
+                const DWORD saved = ::GetLastError();
+                sync_result = WinError(
+                    "FlushFileBuffers native async sync", saved);
             }
+
+            // Publish the result before releasing the admission slot. Shutdown
+            // waits for pending_ to become empty and therefore cannot overtake
+            // the actual flush or its completion publication.
+            operation->sync_completion.set_value(std::move(sync_result));
+            {
+                std::lock_guard lock(mutex_);
+                const auto found = pending_.find(overlapped);
+                if (found != pending_.end() && found->second == operation) {
+                    pending_.erase(found);
+                    in_flight_.fetch_sub(1, std::memory_order_relaxed);
+                }
+            }
+            pending_changed_.notify_all();
             return;
         }
+
+        if (!terminal) return;
+        pending_changed_.notify_all();
 
         if (failure.has_value()) {
             if (operation->kind == OperationKind::read) {
