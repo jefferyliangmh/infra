@@ -6,6 +6,7 @@
 // 职责: 在 Linux/Windows 上提供统一异步调用外观，将同步文件操作提交给有界 ThreadPool 执行。
 // 设计要点:
 //   - 这是 blocking-I/O offload，不等同于 io_uring/IOCP 内核异步；平台实现语义一致。
+//   - 有界队列按 FIFO 取出任务，但多个 worker 并发执行，实际文件操作完成/取得句柄锁的顺序不保证等于提交顺序。
 //   - 请求捕获 shared_ptr 文件句柄和拥有型 Buffer，防止工作线程执行期间资源提前释放。
 //   - Cancel 只在 worker 执行任务前的检查点生效；进入系统调用后不可强制中断。
 //   - Shutdown 以 drain 模式排空已接受任务，再释放 worker。
@@ -122,6 +123,8 @@ public:
     }
 
     // 异步追加。追加偏移协调和多句柄行为由具体 IWritableFile 实现决定。
+    // 多个 Append 并发提交时，worker 调度和句柄互斥量竞争可能改变实际追加顺序；
+    // 若业务要求严格遵循提交顺序，必须等待前一个请求 Get() 完成后再提交下一个。
     [[nodiscard]] Result<AsyncIoRequest<void>> Append(
         std::shared_ptr<IWritableFile> file, Buffer data) {
         if (!file) return Fail(Errc::invalid_argument, "Append requires a file handle");
@@ -140,6 +143,8 @@ public:
     }
 
     // 异步执行底层 Sync；Get() 成功只表示 OS 同步请求成功，不代表设备固件/硬件绝无掉电风险。
+    // ThreadPool 不会自动把先前提交的 WriteAt/Append 排在该 Sync 之前；需要建立持久化屏障时，
+    // 调用方必须先等待所有需要纳入屏障的写请求完成，再提交 Sync。
     [[nodiscard]] Result<AsyncIoRequest<void>> Sync(
         std::shared_ptr<IWritableFile> file) {
         if (!file) return Fail(Errc::invalid_argument, "Sync requires a file handle");
