@@ -445,25 +445,30 @@ bool TestNativeBackend(bool require_native) {
         ("infra-native-fixed-full-" +
          std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) +
          ".bin");
-    {
-        std::ofstream seed(fixed_path, std::ios::binary | std::ios::trunc);
-        INFRA_CHECK(seed.good());
-        seed.write("FIXE", 4);
-        seed.close();
-        INFRA_CHECK(seed.good());
-    }
+    auto fixed_seed_result =
+        fixed_service->OpenWrite(fixed_path, infra::io::WriteMode::truncate);
+    INFRA_CHECK(fixed_seed_result);
+    auto fixed_writer = std::move(*fixed_seed_result);
+    auto fixed_write = fixed_service->WriteAt(
+        fixed_writer, 0, MakeBuffer({0x46, 0x49, 0x58, 0x45}));
+    INFRA_CHECK(fixed_write);
+    auto fixed_written = fixed_write->Get();
+    INFRA_CHECK(fixed_written && *fixed_written == 4);
+    auto fixed_sync = fixed_service->Sync(fixed_writer);
+    INFRA_CHECK(fixed_sync && fixed_sync->Get());
+    fixed_writer.reset();
 
-    // 用一个现存只读句柄占满唯一固定文件槽位；被测 OpenWrite 的打开失败必须不截断目标文件。
+    // Get() 已观察到写入终态且 NativeAsyncFile 已释放后，唯一固定槽位必须立即可以重用。
     auto fixed_reader_result = fixed_service->OpenRead(fixed_path);
     INFRA_CHECK(fixed_reader_result);
     auto fixed_reader = std::move(*fixed_reader_result);
+
+    // 用只读句柄占满唯一固定文件槽位；OpenWrite(truncate) 失败不能改变文件内容。
     const auto fixed_full_write =
         fixed_service->OpenWrite(fixed_path, infra::io::WriteMode::truncate);
     INFRA_CHECK(!fixed_full_write &&
                 fixed_full_write.error().code == infra::Errc::queue_full);
 
-    // 独立通过标准文件流验证内容，避免把“前一个异步请求的内部 Operation 正在析构”
-    // 与“固定文件表满时不得产生截断副作用”这两个不同契约耦合在同一测试中。
     std::ifstream preserved(fixed_path, std::ios::binary);
     INFRA_CHECK(preserved.good());
     const std::string preserved_bytes(
@@ -471,6 +476,12 @@ bool TestNativeBackend(bool require_native) {
         std::istreambuf_iterator<char>());
     INFRA_CHECK(preserved_bytes == "FIXE");
     fixed_reader.reset();
+
+    // 释放只读句柄后再次打开成功，验证 fixed-file slot 被正确归还而非永久泄漏。
+    auto fixed_reopened_result =
+        fixed_service->OpenWrite(fixed_path, infra::io::WriteMode::append);
+    INFRA_CHECK(fixed_reopened_result);
+    fixed_reopened_result->reset();
     INFRA_CHECK(fixed_service->Shutdown());
     INFRA_CHECK(std::filesystem::remove(fixed_path));
 
