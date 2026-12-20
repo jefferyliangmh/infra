@@ -362,7 +362,7 @@ void TestOpenWriteAllocationFailuresAreNonDestructive() {
     auto reader=fs.OpenRead(existing);
     INFRA_CHECK(reader);
     INFRA_CHECK(ReadAll(**reader)=="preserve-existing-data");
-    reader.reset();
+    reader->reset();
 
     infra::io::detail::FailNextOpenAllocationForTesting(
         infra::io::detail::OpenAllocationPoint::writable_file_wrapper);

@@ -21,6 +21,7 @@
 #include <limits>
 #include <mutex>
 #include <memory>
+#include <new>
 #include <string>
 #include <sys/file.h>
 #include <sys/stat.h>

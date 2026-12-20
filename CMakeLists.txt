@@ -96,6 +96,8 @@ set_target_properties(infra_io PROPERTIES EXPORT_NAME io)
 target_include_directories(infra_io PUBLIC
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
     $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>)
+target_include_directories(infra_io PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/platform)
 target_link_libraries(infra_io PUBLIC infra::core Threads::Threads)
 target_compile_features(infra_io PUBLIC cxx_std_23)
 set_target_properties(infra_io PROPERTIES

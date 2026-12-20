@@ -25,6 +25,7 @@
 #include <cwchar>
 #include <limits>
 #include <mutex>
+#include <new>
 #include <string>
 #include <vector>
 
