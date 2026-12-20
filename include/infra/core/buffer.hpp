@@ -16,8 +16,9 @@
 
 namespace infra {
 
-// Buffer 拥有自己的字节存储。Resize/Reserve 可能触发重新分配，使此前取得的 View 失效；Clear 会使视图长度归零。
-// Buffer 本身不提供线程同步；共享只读视图时必须保证底层存储在整个使用期间不发生修改或扩容。
+// Buffer 拥有自己的字节存储。任何 Resize 都可能改变旧视图覆盖的元素范围；Reserve 若触发重新分配也会使旧视图失效。
+// Clear 会结束当前所有字节元素的生命周期并使旧视图失效，但不会修改已返回 span 对象自身的 size，也通常不释放 capacity。
+// Buffer 本身不提供线程同步；共享只读视图时必须保证底层存储及其元素生命周期在整个使用期间保持稳定。
 class Buffer final {
 public:
     Buffer() = default;
