@@ -100,22 +100,37 @@ public:
     // 构造/分配失败时 current_ 不变；旧状态只有在最后一个 Snapshot 释放后才析构。
     // 返回新版本号；版本号耗尽或内存/值构造失败时返回错误。
     [[nodiscard]] Result<std::uint64_t> Publish(T next_value) {
-        std::lock_guard lock(writer_mutex_);
-        if (version_ == std::numeric_limits<std::uint64_t>::max())
-            return Fail(Errc::resource_exhausted, "snapshot version exhausted");
-
-        const auto next_version = version_ + 1;
+        // 先在写者锁外完成分配和 T 的移动构造，避免分配器/用户类型代码在内部互斥量下运行。
+        std::shared_ptr<detail::SnapshotState<T>> staged;
         try {
-            auto next = std::make_shared<const detail::SnapshotState<T>>(
-                next_version, std::move(next_value));
-            current_.store(std::move(next), std::memory_order_release);
-            version_ = next_version;
-            return next_version;
+            staged = std::make_shared<detail::SnapshotState<T>>(
+                0, std::move(next_value));
         } catch (const std::bad_alloc&) {
             return Fail(Errc::out_of_memory, "snapshot allocation failed");
         } catch (...) {
             return Fail(Errc::construction_failed, "snapshot value construction failed");
         }
+
+        // 暂存旧版本的共享所有权，保证替换导致的最后一次释放发生在 writer_mutex_ 解锁之后。
+        std::shared_ptr<const detail::SnapshotState<T>> retired;
+        std::uint64_t next_version = 0;
+        {
+            std::lock_guard lock(writer_mutex_);
+            if (version_ == std::numeric_limits<std::uint64_t>::max())
+                return Fail(Errc::resource_exhausted, "snapshot version exhausted");
+
+            next_version = version_ + 1;
+            staged->version = next_version;
+            std::shared_ptr<const detail::SnapshotState<T>> published =
+                std::move(staged);
+            retired = current_.exchange(
+                std::move(published), std::memory_order_acq_rel);
+            version_ = next_version;
+        }
+
+        // 旧快照只在最后一个读者释放引用后析构；无读者时也必须在写者锁外触发析构。
+        retired.reset();
+        return next_version;
     }
 
     // 读取当前已发布版本号；这是并发观测值，不应将它用作跨对象事务锁。

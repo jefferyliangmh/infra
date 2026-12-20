@@ -11,9 +11,69 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace {
+struct ReentrantSnapshotState final {
+    void* store{nullptr};
+    std::atomic<bool> nested_publish_succeeded{false};
+    std::atomic<std::uint64_t> nested_version{0};
+};
+
+struct ReentrantSnapshotValue final {
+    std::shared_ptr<ReentrantSnapshotState> state;
+    bool publish_on_destroy{false};
+
+    ReentrantSnapshotValue(
+        std::shared_ptr<ReentrantSnapshotState> current_state,
+        bool reenter) noexcept
+        : state(std::move(current_state)), publish_on_destroy(reenter) {}
+
+    ReentrantSnapshotValue(ReentrantSnapshotValue&& other) noexcept
+        : state(std::move(other.state)),
+          publish_on_destroy(std::exchange(other.publish_on_destroy, false)) {}
+
+    ReentrantSnapshotValue& operator=(ReentrantSnapshotValue&& other) noexcept {
+        if (this == &other) return *this;
+        state = std::move(other.state);
+        publish_on_destroy = std::exchange(other.publish_on_destroy, false);
+        return *this;
+    }
+
+    ReentrantSnapshotValue(const ReentrantSnapshotValue&) = delete;
+    ReentrantSnapshotValue& operator=(const ReentrantSnapshotValue&) = delete;
+
+    ~ReentrantSnapshotValue() noexcept {
+        if (!publish_on_destroy || !state || state->store == nullptr) return;
+        publish_on_destroy = false;
+        using Store = infra::concurrency::SnapshotStore<ReentrantSnapshotValue>;
+        auto* store = static_cast<Store*>(state->store);
+        auto nested = store->Publish(ReentrantSnapshotValue{state, false});
+        state->nested_publish_succeeded.store(
+            nested.has_value(), std::memory_order_release);
+        if (nested) {
+            state->nested_version.store(*nested, std::memory_order_release);
+        }
+    }
+};
+
+void TestPublishedValueDestructorCanReenterWriter() {
+    using Store = infra::concurrency::SnapshotStore<ReentrantSnapshotValue>;
+    auto state = std::make_shared<ReentrantSnapshotState>();
+    Store store(ReentrantSnapshotValue{state, true});
+    state->store = &store;
+
+    // Replacing the initial value destroys it when no old Snapshot pins it.
+    // Its destructor publishes another value into the same Store. This must
+    // complete outside writer_mutex_ rather than deadlocking the publishing thread.
+    auto outer = store.Publish(ReentrantSnapshotValue{state, false});
+    INFRA_CHECK(outer && *outer == 2);
+    INFRA_CHECK(state->nested_publish_succeeded.load(std::memory_order_acquire));
+    INFRA_CHECK(state->nested_version.load(std::memory_order_acquire) == 3);
+    INFRA_CHECK(store.CurrentVersion() == 3);
+}
+
 void TestPinnedSnapshotSurvivesPublication() {
     using Value = std::shared_ptr<const std::string>;
     auto initial = std::make_shared<const std::string>("first");
@@ -114,6 +174,7 @@ void TestConcurrentWritersDoNotLoseVersions() {
 
 int main() {
     try {
+        TestPublishedValueDestructorCanReenterWriter();
         TestPinnedSnapshotSurvivesPublication();
         TestConcurrentReadersAndSingleWriter();
         TestConcurrentWritersDoNotLoseVersions();
