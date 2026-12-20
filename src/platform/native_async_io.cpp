@@ -124,6 +124,8 @@ Result<std::shared_ptr<NativeAsyncFile>> NativeAsyncIoService::OpenWrite(
     const std::filesystem::path& path, WriteMode mode) {
     if (path.empty())
         return Fail(Errc::invalid_argument, "native async write path is empty");
+    if (mode != WriteMode::truncate && mode != WriteMode::append)
+        return Fail(Errc::invalid_argument, "native async write mode is invalid");
     auto state = backend_->OpenWrite(path, mode);
     if (!state) return std::unexpected(state.error());
     try {
