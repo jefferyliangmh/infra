@@ -36,6 +36,8 @@
 - 每个 writer 句柄内部串行化 WriteAt、Append、Flush、Sync 和 Size。
 - Append 只保证同一句柄内的追加顺序；两个独立打开的 append writer 不承诺跨句柄原子追加。
 - OpenWrite(truncate) 会截断现有文件；OpenWrite(append) 保留数据并将逻辑追加偏移初始化为打开时长度。未知 `WriteMode` 枚举值返回 `Errc::invalid_argument`，不会打开或修改目标文件。
+- POSIX/Windows 同步 writer、Linux io_uring/Windows IOCP backend state 与公共异步文件 wrapper，均在文件创建/截断前准备所需的 C++ 所有权对象；这些对象分配失败不会创建新文件或清空旧文件。Linux fixed-file 容量也在 `O_CREAT` 前检查。
+- 该保证只覆盖库自身的 wrapper/control-block/backend-state 分配失败，不把文件系统操作伪装成事务：打开后发生的设备/文件系统错误，或截断之后的耐久性同步错误，仍可能留下平台定义的文件系统状态；调用方应检查并按业务恢复策略处理。
 - WriteAt/Append 会循环处理短写，直到全部写完或遇到错误。错误时可能已有前缀写入；接口不承诺回滚。
 - Flush 只排空组件用户态缓冲到 OS，不承诺稳定存储；当前 NativeFileSystem 不做额外用户态缓冲，因此 Flush 是 no-op。
 - Sync 请求同步文件数据和所需元数据（POSIX fsync / Windows FlushFileBuffers）。它是持久性请求，不承诺绕过设备固件不诚实的写缓存。
@@ -45,7 +47,7 @@
 
 - AtomicReplace 对同一文件系统/卷内文件执行原子可见性替换；跨设备操作失败，不复制回退。
 - 原子替换与掉电持久性是两件事。调用者需要在替换后显式 SyncDirectory；跨目录替换需要考虑源、目标两个父目录的持久化。
-- TruncateFile 在返回成功前同步文件长度元数据；调用者仍需处理系统同步失败。
+- TruncateFile 先执行平台截断，再请求 fsync/FlushFileBuffers。若截断成功而后续耐久性同步失败，函数会返回错误，但不会回滚已经改变的文件长度；错误返回不等于文件内容未变。
 - CreateHardLink 只建立第二个目录项，要求同卷/文件系统支持；不支持或跨卷失败应由上层明确回退复制。
 - RemoveFile 不递归，不接受目录。
 
@@ -60,9 +62,9 @@
 
 ## 7. 文件锁生命周期
 
-- AcquireExclusive 创建/打开 lock file 并非阻塞地获取整个文件的独占锁。
+- AcquireExclusive 先准备 RAII 锁对象，再创建/打开 lock file 并非阻塞地获取整个文件的独占锁；锁对象分配 OOM 不会创建新锁文件。
 - 已被其它持有者锁定时返回 Errc::busy；不会无限等待。
-- 锁对象拥有底层句柄。显式 Release 可观察解锁/关闭错误；析构提供 best-effort 兜底。
+- 锁对象拥有底层句柄。显式 Release 可观察解锁/关闭错误；析构提供 best-effort 兜底。FileLogSink 同样在打开日志文件前准备 Sink/shared ownership，避免 OOM 后留下新建日志文件。
 - lock file 本身不会自动删除，避免删除路径与等待进程打开同一 lock file 时产生锁对象分裂。
 - 锁对象的显式 Release/析构由单一所有者线程负责；不应并发释放同一个锁对象。
 

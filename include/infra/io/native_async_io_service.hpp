@@ -224,6 +224,8 @@ public:
     [[nodiscard]] Result<std::shared_ptr<NativeAsyncFile>> OpenRead(
         const std::filesystem::path& path);
     // 打开可写文件；truncate/append 语义与 WriteMode 一致。成功返回的句柄只能交给创建它的服务使用。
+    // 公共 NativeAsyncFile wrapper 与平台 backend state 应在后端创建/截断文件前分配完成；
+    // 这些所有权对象的 OOM 不得创建新文件或破坏既有文件。底层 OS 错误的副作用仍遵循平台契约。
     [[nodiscard]] Result<std::shared_ptr<NativeAsyncFile>> OpenWrite(
         const std::filesystem::path& path, WriteMode mode);
 

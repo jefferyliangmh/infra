@@ -29,6 +29,9 @@ public:
     [[nodiscard]] virtual Result<std::unique_ptr<IReadableFile>> OpenRead(
         const std::filesystem::path& path) = 0;
     // 打开可写句柄并应用 WriteMode；未知枚举值必须返回 invalid_argument，不得打开后才忽略。
+    // 实现应先准备返回句柄所需的 C++ 所有权对象，再执行文件创建/截断：
+    // wrapper/backend-state 的 OOM 不得留下新文件或清空既有文件。
+    // 这不是跨 OS 错误的事务保证：底层系统调用成功产生副作用后，后续 OS 错误仍可能需要调用方检查/恢复。
     [[nodiscard]] virtual Result<std::unique_ptr<IWritableFile>> OpenWrite(
         const std::filesystem::path& path, WriteMode mode) = 0;
 };

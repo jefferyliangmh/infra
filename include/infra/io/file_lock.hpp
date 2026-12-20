@@ -35,6 +35,8 @@ public:
     // 非阻塞获取独占锁。返回 Errc::busy 表示其他进程/线程已持有该锁，不会在接口内部无限等待。
     // 非阻塞获取独占锁；已被其他进程持有时返回 busy，不应在接口内部无限等待。
     // 成功返回的 RAII 对象持有底层文件句柄直到 Release/析构。
+    // 实现应在创建/打开 lock file 前准备 RAII 所有者；锁对象分配 OOM 不得新建锁文件。
+    // 锁冲突时 lock file 可以继续存在，这是稳定锁路径的设计要求，不代表取得了锁。
     [[nodiscard]] virtual Result<std::unique_ptr<IFileLock>> AcquireExclusive(
         const std::filesystem::path& lock_path) = 0;
 };

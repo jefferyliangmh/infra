@@ -69,6 +69,7 @@ private:
 class FileLogSink final : public ILogSink {
 public:
     // 打开追加日志文件并建立 Sink。返回 shared_ptr 便于多个 Logger 共享同一文件输出对象。
+    // Sink 对象和 shared_ptr 控制块会在 fopen/_wfopen 前准备完成；其 OOM 不会新建或改变日志文件。
     // 打开失败不会构造半有效 Sink，错误由调用方决定是否终止启动或改用其他 Sink。
     [[nodiscard]] static Result<std::shared_ptr<FileLogSink>> Open(
         const std::filesystem::path& path);
