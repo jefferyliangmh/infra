@@ -435,6 +435,35 @@ bool TestNativeBackend(bool require_native) {
              std::chrono::steady_clock::now().time_since_epoch().count()) +
          ".bin");
 
+    // 非法 WriteMode 必须在触碰目标路径之前拒绝，不能被后端默认为 append。
+    auto seed_writer_result = service->OpenWrite(path, infra::io::WriteMode::truncate);
+    INFRA_CHECK(seed_writer_result);
+    auto seed_writer = std::move(*seed_writer_result);
+    auto seed_write = service->WriteAt(seed_writer, 0, MakeBuffer({0x50, 0x52, 0x45, 0x53}));
+    INFRA_CHECK(seed_write);
+    auto seed_written = seed_write->Get();
+    INFRA_CHECK(seed_written && *seed_written == 4);
+    auto seed_sync = service->Sync(seed_writer);
+    INFRA_CHECK(seed_sync && seed_sync->Get());
+    seed_writer.reset();
+
+    auto invalid_mode = service->OpenWrite(
+        path, static_cast<infra::io::WriteMode>(99));
+    INFRA_CHECK(!invalid_mode &&
+                invalid_mode.error().code == infra::Errc::invalid_argument);
+    auto seed_reader_result = service->OpenRead(path);
+    INFRA_CHECK(seed_reader_result);
+    auto seed_reader = std::move(*seed_reader_result);
+    auto seed_read = service->ReadAt(seed_reader, 0, 4);
+    INFRA_CHECK(seed_read);
+    auto seed_bytes = seed_read->Get();
+    INFRA_CHECK(seed_bytes && seed_bytes->Size() == 4);
+    INFRA_CHECK(seed_bytes->View()[0] == std::byte{0x50} &&
+                seed_bytes->View()[1] == std::byte{0x52} &&
+                seed_bytes->View()[2] == std::byte{0x45} &&
+                seed_bytes->View()[3] == std::byte{0x53});
+    seed_reader.reset();
+
     auto opened_writer = service->OpenWrite(path, infra::io::WriteMode::truncate);
     INFRA_CHECK(opened_writer);
     auto writer = std::move(*opened_writer);
