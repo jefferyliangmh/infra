@@ -43,6 +43,10 @@ void TestArenaReset() {
 
     auto empty = arena.Allocate(0);
     INFRA_CHECK(empty && empty->empty());
+
+    auto empty_invalid_alignment = arena.Allocate(0, 0);
+    INFRA_CHECK(!empty_invalid_alignment &&
+                empty_invalid_alignment.error().code == infra::Errc::invalid_alignment);
 }
 } // namespace
 

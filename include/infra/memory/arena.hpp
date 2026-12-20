@@ -52,10 +52,12 @@ public:
     [[nodiscard]] Result<MutableByteView> Allocate(
         std::size_t bytes,
         std::size_t alignment = alignof(std::max_align_t)) {
-        if (bytes == 0) return MutableByteView{};
+        // 参数合法性与请求大小无关：即使 bytes == 0，也拒绝非法 alignment，
+        // 避免零长度调用意外绕过同一 API 的对齐约束。
         if (!std::has_single_bit(alignment)) {
             return Fail(Errc::invalid_alignment, "alignment must be a non-zero power of two");
         }
+        if (bytes == 0) return MutableByteView{};
         if (bytes > std::numeric_limits<std::size_t>::max() - (alignment - 1)) {
             return Fail(Errc::resource_exhausted, "allocation size overflow");
         }
