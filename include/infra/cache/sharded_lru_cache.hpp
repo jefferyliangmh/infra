@@ -26,8 +26,9 @@
 namespace infra::cache {
 
 // 按字节计费的分片 LRU 缓存。每个分片拥有硬性容量配额，未使用配额不会被其他分片借用。
-// Hash 与 KeyEqual 必须是稳定、可默认构造且可并发调用的函数对象；二者必须保持
-// hash/equal 约定，并且不得在回调期间重入本缓存。
+// Hash 与 KeyEqual 必须是稳定、可默认构造且可并发调用的函数对象；分片路由固定使用同一个 Hash 实例，
+// 各分片 map 则各自持有 Hash 副本。二者必须保持 hash/equal 约定，不得在回调期间重入本缓存。
+// Key 的复制、比较和析构可能在分片锁内执行，也不得重入；Value 的退休析构在相应锁释放后执行。
 template <class Key, class Value, class Hash = std::hash<Key>,
           class KeyEqual = std::equal_to<Key>>
 class ShardedLRUCache final {
@@ -273,7 +274,7 @@ public:
 
 private:
     [[nodiscard]] Shard& ShardFor(const Key& key) const {
-        return *shards_[Hash{}(key) % shards_.size()];
+        return *shards_[shard_hash_(key) % shards_.size()];
     }
 
     // unordered_map 的 rehash 会使所有迭代器失效，但不会移动节点对象。
@@ -299,6 +300,8 @@ private:
         shard.lru.erase(position);
     }
 
+    // 分片选择必须使用长期稳定的同一个 Hash 实例；每次临时 Hash{} 可能产生不同的实例盐值。
+    Hash shard_hash_{};
     std::vector<std::unique_ptr<Shard>> shards_;
 };
 

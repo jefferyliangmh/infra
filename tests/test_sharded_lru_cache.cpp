@@ -13,6 +13,15 @@
 namespace {
 using Cache = infra::cache::ShardedLRUCache<std::string, std::string>;
 
+struct PerInstanceSeedHash final {
+    inline static std::atomic<std::size_t> next_seed{0};
+    std::size_t seed{next_seed.fetch_add(1, std::memory_order_relaxed)};
+
+    std::size_t operator()(int key) const noexcept {
+        return static_cast<std::size_t>(key) + seed;
+    }
+};
+
 struct CopyFaultKey final {
     explicit CopyFaultKey(int input) noexcept : value(input) {}
     CopyFaultKey(const CopyFaultKey& other) : value(other.value) {
@@ -51,6 +60,19 @@ void TestLru() {
     INFRA_CHECK(*c.Lookup("a") == "A");
     INFRA_CHECK(c.Size() == 4 && c.TotalCharge() == 64);
 }
+void TestShardSelectionUsesStableHashInstance() {
+    using SaltedCache = infra::cache::ShardedLRUCache<int, std::string, PerInstanceSeedHash>;
+    PerInstanceSeedHash::next_seed.store(0, std::memory_order_relaxed);
+    SaltedCache cache(64, 2);
+
+    INFRA_CHECK(cache.Insert(7, Value("first"), 1));
+    INFRA_CHECK(cache.Lookup(7) != nullptr);
+    INFRA_CHECK(cache.Insert(7, Value("replacement"), 1));
+    INFRA_CHECK(cache.Size() == 1);
+    const auto value = cache.Lookup(7);
+    INFRA_CHECK(value && *value == "replacement");
+}
+
 void TestRehashKeepsEvictionIteratorsValid() {
     Cache cache(32, 1);
 
@@ -278,7 +300,8 @@ void TestConcurrentAccess() {
 }
 int main() {
     try {
-        TestLru(); TestRehashKeepsEvictionIteratorsValid();
+        TestLru(); TestShardSelectionUsesStableHashInstance();
+        TestRehashKeepsEvictionIteratorsValid();
         TestReplaceAndReject(); TestEraseLifetimeAndClear();
         TestValueDestructorsRunOutsideShardLocks();
         TestInsertFailureDoesNotEvictOrReplace();
