@@ -51,6 +51,33 @@ void TestLru() {
     INFRA_CHECK(*c.Lookup("a") == "A");
     INFRA_CHECK(c.Size() == 4 && c.TotalCharge() == 64);
 }
+void TestRehashKeepsEvictionIteratorsValid() {
+    Cache cache(32, 1);
+
+    // 超过多个 unordered_map load-factor 阈值，确保插入过程中发生多次 rehash。
+    for (int i = 0; i < 32; ++i) {
+        const auto key = "rehash-" + std::to_string(i);
+        INFRA_CHECK(cache.Insert(key, Value(key), 1));
+    }
+    INFRA_CHECK(cache.Size() == 32);
+
+    // 继续插入并反复触发 LRU 淘汰；每次都要通过 Entry 保存的 map iterator 删除。
+    for (int i = 32; i < 96; ++i) {
+        const auto key = "rehash-" + std::to_string(i);
+        INFRA_CHECK(cache.Insert(key, Value(key), 1));
+        INFRA_CHECK(cache.Size() == 32);
+        INFRA_CHECK(cache.TotalCharge() == 32);
+    }
+
+    for (int i = 0; i < 64; ++i)
+        INFRA_CHECK(!cache.Lookup("rehash-" + std::to_string(i)));
+    for (int i = 64; i < 96; ++i) {
+        const auto key = "rehash-" + std::to_string(i);
+        const auto value = cache.Lookup(key);
+        INFRA_CHECK(value && *value == key);
+    }
+}
+
 void TestReplaceAndReject() {
     Cache c(32, 1);
     INFRA_CHECK(c.Insert("same", Value("old"), 12));
@@ -251,7 +278,8 @@ void TestConcurrentAccess() {
 }
 int main() {
     try {
-        TestLru(); TestReplaceAndReject(); TestEraseLifetimeAndClear();
+        TestLru(); TestRehashKeepsEvictionIteratorsValid();
+        TestReplaceAndReject(); TestEraseLifetimeAndClear();
         TestValueDestructorsRunOutsideShardLocks();
         TestInsertFailureDoesNotEvictOrReplace();
         TestHashAndEqualFailuresAreAtomic();

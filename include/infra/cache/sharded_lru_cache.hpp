@@ -147,12 +147,33 @@ public:
         } else {
             // 如果此处键复制、Hash、KeyEqual 或容器分配失败，已有条目尚未淘汰，
             // 候选 LRU 节点仍由局部变量管理，异常退出后可安全回收。
-            const auto [it, inserted] =
-                shard.entries.emplace(key, std::move(candidate));
+            const auto previous_bucket_count = shard.entries.bucket_count();
+            EntryMap::iterator inserted_position;
+            bool inserted = false;
+            try {
+                const auto result =
+                    shard.entries.emplace(key, std::move(candidate));
+                inserted_position = result.first;
+                inserted = result.second;
+            } catch (...) {
+                // emplace 可能先完成 rehash、随后在 Key/Hash/节点构造中抛异常。
+                // 即使没有插入新条目，也必须修复 rehash 已使之失效的旧迭代器。
+                if (shard.entries.bucket_count() != previous_bucket_count)
+                    RefreshMapPositions(shard);
+                throw;
+            }
+
+            if (shard.entries.bucket_count() != previous_bucket_count) {
+                // unordered_map rehash 会使全部 iterator 失效；只在桶数组扩容时
+                // 扫描并重绑，正常插入路径不承担 O(n) 更新成本。
+                RefreshMapPositions(shard);
+            } else if (inserted) {
+                inserted_position->second->map_position = inserted_position;
+            }
             if (!inserted) return false;
 
-            Entry& target = *it->second;
-            target.map_position = it;
+            Entry& target = *inserted_position->second;
+            target.map_position = inserted_position;
             staged_position->entry = &target;
             shard.lru.splice(shard.lru.begin(), staged_lru, staged_position);
             target.lru_position = staged_position;
@@ -249,6 +270,13 @@ public:
 private:
     [[nodiscard]] Shard& ShardFor(const Key& key) const {
         return *shards_[Hash{}(key) % shards_.size()];
+    }
+
+    // unordered_map 的 rehash 会使所有迭代器失效，但不会移动节点对象。
+    // 每当插入改变 bucket_count 时，在分片锁内重建 Entry 保存的删除迭代器。
+    static void RefreshMapPositions(Shard& shard) noexcept {
+        for (auto it = shard.entries.begin(); it != shard.entries.end(); ++it)
+            it->second->map_position = it;
     }
 
     // 内部步骤：移除本分片 LRU 链表尾部节点（最近最少使用项）。先把 Value 句柄
