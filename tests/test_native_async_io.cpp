@@ -12,6 +12,7 @@
 #include <filesystem>
 #include <fstream>
 #include <initializer_list>
+#include <latch>
 #include <iostream>
 #include <limits>
 #include <memory>
@@ -392,9 +393,85 @@ void TestZeroCopySend(
     (void)::close(listener);
 }
 
+void TestFixedFileReleaseRacesShutdown(bool require_native) {
+    constexpr std::size_t handles_per_round = 24;
+    constexpr std::size_t rounds = 4;
+
+    for (std::size_t round = 0; round < rounds; ++round) {
+        infra::io::NativeAsyncIoOptions options{};
+        options.queue_depth = 64;
+        options.completion_threads = 2;
+        options.registered_file_count = handles_per_round;
+
+        auto created = infra::io::NativeAsyncIoService::Create(options);
+        if (!created) {
+            if (!require_native && IsOptionalKernelFeatureError(created.error())) {
+                std::cout << "advanced feature SKIP: fixed-file release/shutdown race: "
+                          << created.error().ToString() << '\n';
+                return;
+            }
+            throw std::runtime_error(
+                "fixed-file release/shutdown race service creation failed: " +
+                created.error().ToString());
+        }
+        auto service = std::move(*created);
+
+        std::vector<std::shared_ptr<infra::io::NativeAsyncFile>> files;
+        std::vector<std::filesystem::path> paths;
+        files.reserve(handles_per_round);
+        paths.reserve(handles_per_round);
+        const auto nonce =
+            std::chrono::steady_clock::now().time_since_epoch().count();
+        for (std::size_t index = 0; index < handles_per_round; ++index) {
+            const auto path = std::filesystem::temp_directory_path() /
+                ("infra-fixed-release-shutdown-" + std::to_string(nonce) + "-" +
+                 std::to_string(round) + "-" + std::to_string(index) + ".bin");
+            auto opened = service->OpenWrite(path, infra::io::WriteMode::append);
+            INFRA_CHECK(opened);
+            files.push_back(std::move(*opened));
+            paths.push_back(path);
+        }
+
+        // 同时释放全部 fixed-file 句柄并关闭后端。句柄析构会进入 ReleaseFixedFile；
+        // Shutdown 最终会 unregister fixed files 并销毁 ring。两条路径必须被同一把锁串行化。
+        std::latch ready(static_cast<std::ptrdiff_t>(handles_per_round + 1));
+        std::latch start(1);
+        std::vector<std::jthread> releasers;
+        releasers.reserve(handles_per_round);
+        for (auto& file : files) {
+            releasers.emplace_back(
+                [handle = std::move(file), &ready, &start]() mutable {
+                    ready.count_down();
+                    start.wait();
+                    handle.reset();
+                });
+        }
+
+        std::atomic<bool> shutdown_succeeded{false};
+        std::jthread shutdown_thread([&] {
+            ready.count_down();
+            start.wait();
+            shutdown_succeeded.store(
+                service->Shutdown().has_value(), std::memory_order_release);
+        });
+
+        ready.wait();
+        start.count_down();
+        for (auto& releaser : releasers) {
+            if (releaser.joinable()) releaser.join();
+        }
+        if (shutdown_thread.joinable()) shutdown_thread.join();
+
+        INFRA_CHECK(shutdown_succeeded.load(std::memory_order_acquire));
+        for (const auto& path : paths)
+            INFRA_CHECK(std::filesystem::remove(path));
+    }
+}
+
 void TestAdvancedLinuxIo(bool require_native) {
     TestRegisteredResources(require_native);
     TestSqpoll(require_native);
+    TestFixedFileReleaseRacesShutdown(require_native);
 
     infra::io::NativeAsyncIoOptions options{};
     options.queue_depth = 64;

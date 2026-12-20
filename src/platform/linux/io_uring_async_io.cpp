@@ -848,20 +848,24 @@ public:
 
         if (dispatcher_.joinable()) dispatcher_.join();
         Status cleanup_status{};
-        if (ring_initialized_) {
-            DestroyRegisteredBuffers();
-            if (fixed_files_registered_) {
-                const int result = ::io_uring_unregister_files(&ring_);
-                if (result < 0)
-                    cleanup_status = LinuxError("io_uring_unregister_files", -result);
-                fixed_files_registered_ = false;
-                registered_files_.clear();
-            }
-            ::io_uring_queue_exit(&ring_);
-            ring_initialized_ = false;
-        }
         {
+            // 文件/Socket 状态可能在 Shutdown 期间由应用线程释放；其析构会调用
+            // ReleaseFixedFile()，并访问同一个 ring 与 fixed-file 表。
+            // 因此最终注销注册资源和销毁 ring 必须与句柄析构路径使用同一把 mutex_ 串行化。
+            // 此时 admission 已关闭、pending_ 为空且 dispatcher 已 join，不会再有 SQE/CQE 访问 ring。
             std::lock_guard lock(mutex_);
+            if (ring_initialized_) {
+                DestroyRegisteredBuffers();
+                if (fixed_files_registered_) {
+                    const int result = ::io_uring_unregister_files(&ring_);
+                    if (result < 0)
+                        cleanup_status = LinuxError("io_uring_unregister_files", -result);
+                    fixed_files_registered_ = false;
+                    registered_files_.clear();
+                }
+                ::io_uring_queue_exit(&ring_);
+                ring_initialized_ = false;
+            }
             shutdown_complete_ = true;
         }
         return cleanup_status;
