@@ -107,6 +107,8 @@ PR #24 is intentionally left Draft and unmerged.
 
 ## 8. Validation evidence
 
+The workflows pin their third-party Actions by full commit SHA: `actions/checkout` v7.0.1, `actions/upload-artifact` v7.0.2, and `actions/download-artifact` v8.0.2. Any future Action update should be reviewed as a dependency change and pinned to the audited release commit.
+
 The P9 baseline `c9a81561c171d49c0e1c4afd1445449c46a53318` had successful final-SHA workflows for:
 
 - `infra-ci`: Linux GCC/Clang, Windows MSVC, ASan/UBSan, TSan, Clang-Tidy, required native io_uring job
@@ -125,7 +127,7 @@ The following cannot honestly be marked complete from a generic hosted CI run:
 1. Real power-loss recovery on each target filesystem/device; requires VM/device power interruption or equivalent storage fault injection.
 2. Long-duration production soak (hours) with the actual deployment kernel, filesystem, hardware, and business workload.
 3. Controlled ENOSPC/EIO, short writes, read-only remount, device removal, and resource exhaustion on representative deployment environments.
-4. Signed release provenance, SBOM, pinned third-party Action SHAs, and artifact-source audit.
+4. Signed release provenance, SBOM, and artifact-source audit.
 5. Business-specific throughput, P50/P95/P99, CPU, RSS, queue-depth, failure-rate, and recovery-time baselines.
 6. Configure a non-zero independent PR approval requirement appropriate to the repository's release policy.
 7. Administrator verification/correction of the release-branch ruleset pattern described above.
