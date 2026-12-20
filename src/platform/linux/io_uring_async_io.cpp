@@ -390,7 +390,8 @@ public:
         const std::filesystem::path& path) override {
         std::lock_guard lock(mutex_);
         if (stopping_) return Fail(Errc::closed, "io_uring service is shutting down");
-        const int descriptor = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+        // O_NONBLOCK 对普通文件无影响，但避免 FIFO 在 fstat 拒绝前等待 writer。
+        const int descriptor = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK);
         if (descriptor < 0) {
             const int saved = errno;
             return LinuxError("open native async read file", saved);
@@ -429,8 +430,11 @@ public:
         const std::filesystem::path& path, WriteMode mode) override {
         std::lock_guard lock(mutex_);
         if (stopping_) return Fail(Errc::closed, "io_uring service is shutting down");
-        int flags = O_CREAT | O_RDWR | O_CLOEXEC;
-        if (mode == WriteMode::truncate) flags |= O_TRUNC;
+        if (mode != WriteMode::truncate && mode != WriteMode::append)
+            return Fail(Errc::invalid_argument, "native async write mode is invalid");
+        // 非阻塞打开避免 FIFO 打开阶段挂起；特殊文件将在 fstat 后拒绝。
+        // 不使用 O_TRUNC：必须先确认 descriptor 指向 regular file，再执行 ftruncate。
+        const int flags = O_CREAT | O_RDWR | O_CLOEXEC | O_NONBLOCK;
         const int descriptor = ::open(path.c_str(), flags, 0644);
         if (descriptor < 0) {
             const int saved = errno;
@@ -447,6 +451,15 @@ public:
             (void)::close(descriptor);
             return Fail(Errc::invalid_argument,
                         "native async write requires a regular file");
+        }
+        if (mode == WriteMode::truncate) {
+            // 只有确认是 regular file 后才截断，避免拒绝 FIFO/设备之前先产生副作用。
+            if (::ftruncate(descriptor, 0) != 0) {
+                const int saved = errno;
+                (void)::close(descriptor);
+                return LinuxError("ftruncate native async writable file", saved);
+            }
+            info.st_size = 0;
         }
         const auto fixed_slot = RegisterFixedFileLocked(descriptor);
         if (!fixed_slot) {

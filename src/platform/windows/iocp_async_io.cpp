@@ -62,6 +62,29 @@ std::unexpected<Error> WinError(const char* operation, DWORD value) {
                 std::error_code(static_cast<int>(value), std::system_category()));
 }
 
+// IOCP 文件工厂只接受 regular disk file。必须在任何截断操作前检查 HANDLE 类型和目录属性。
+Status ValidateRegularFileHandle(HANDLE handle, const char* operation) {
+    ::SetLastError(ERROR_SUCCESS);
+    const DWORD type = ::GetFileType(handle);
+    if (type == FILE_TYPE_UNKNOWN) {
+        const DWORD saved = ::GetLastError();
+        if (saved != ERROR_SUCCESS) return WinError(operation, saved);
+        return Fail(Errc::invalid_argument, "native async path is not a regular disk file");
+    }
+    if (type != FILE_TYPE_DISK)
+        return Fail(Errc::invalid_argument, "native async path is not a regular disk file");
+
+    FILE_STANDARD_INFO info{};
+    if (!::GetFileInformationByHandleEx(
+            handle, FileStandardInfo, &info, sizeof(info))) {
+        const DWORD saved = ::GetLastError();
+        return WinError(operation, saved);
+    }
+    if (info.Directory)
+        return Fail(Errc::invalid_argument, "native async path is a directory");
+    return {};
+}
+
 template <class T>
 NativeAsyncIoRequest<T> ReadyRequest(Result<T> result) {
     std::promise<Result<T>> promise;
@@ -202,15 +225,17 @@ public:
     [[nodiscard]] Result<std::shared_ptr<NativeAsyncFileState>> OpenRead(
         const std::filesystem::path& path) override {
         return OpenFile(path, GENERIC_READ, OPEN_EXISTING,
-                        true, false, "CreateFileW native async read");
+                        true, false, false, "CreateFileW native async read");
     }
 
     [[nodiscard]] Result<std::shared_ptr<NativeAsyncFileState>> OpenWrite(
         const std::filesystem::path& path, WriteMode mode) override {
-        const DWORD disposition =
-            mode == WriteMode::truncate ? CREATE_ALWAYS : OPEN_ALWAYS;
-        return OpenFile(path, GENERIC_READ | GENERIC_WRITE, disposition,
-                        true, true, "CreateFileW native async write");
+        if (mode != WriteMode::truncate && mode != WriteMode::append)
+            return Fail(Errc::invalid_argument, "native async write mode is invalid");
+        // 统一先以 OPEN_ALWAYS 非破坏性打开；确认 HANDLE 为 regular disk file 后才截断。
+        return OpenFile(path, GENERIC_READ | GENERIC_WRITE, OPEN_ALWAYS,
+                        true, true, mode == WriteMode::truncate,
+                        "CreateFileW native async write");
     }
 
     // 创建拥有型读 Buffer 与稳定 OVERLAPPED；Submit 在调用 ReadFile 前先登记 Operation，
@@ -419,7 +444,7 @@ private:
                static_cast<std::uint64_t>(length) <= maximum - offset;
     }
 
-    // admission mutex 覆盖 CreateFileW 到 IOCP 关联全过程；防止 Shutdown 已关闭入口后仍发生 CREATE_ALWAYS 截断。
+    // admission mutex 覆盖 CreateFileW、类型验证、可选截断和 IOCP 关联全过程。
     // 文件 HANDLE 在被关联到 port 后，后续 ReadFile/WriteFile 使用同一 completion key。
     [[nodiscard]] Result<std::shared_ptr<NativeAsyncFileState>> OpenFile(
         const std::filesystem::path& path,
@@ -427,12 +452,13 @@ private:
         DWORD creation_disposition,
         bool readable,
         bool writable,
+        bool truncate_after_validation,
         const char* operation) {
         if (path.empty())
             return Fail(Errc::invalid_argument, "native async file path is empty");
 
-        // 在 CreateFileW 与 IOCP 关联的整个过程持有 admission mutex。尤其要防止
-        // Shutdown 已关闭请求入口后，CREATE_ALWAYS 仍截断目标路径。
+        // 在 CreateFileW 到 IOCP 关联的整个过程持有 admission mutex。
+        // Shutdown 一旦关闭 admission，就不能继续创建/截断新文件句柄。
         std::lock_guard lock(mutex_);
         if (stopping_ || shutdown_complete_ || port_ == nullptr)
             return Fail(Errc::closed, "IOCP service is shutting down");
@@ -447,6 +473,13 @@ private:
             return WinError(operation, saved);
         }
 
+        const Status regular_file =
+            ValidateRegularFileHandle(handle, "validate native async file handle");
+        if (!regular_file) {
+            (void)::CloseHandle(handle);
+            return std::unexpected(regular_file.error());
+        }
+
         LARGE_INTEGER size{};
         if (!::GetFileSizeEx(handle, &size)) {
             const DWORD saved = ::GetLastError();
@@ -457,6 +490,18 @@ private:
             (void)::CloseHandle(handle);
             return Fail(Errc::io_error,
                         "Windows returned a negative native async file size");
+        }
+
+        if (truncate_after_validation) {
+            FILE_END_OF_FILE_INFO end_of_file{};
+            end_of_file.EndOfFile.QuadPart = 0;
+            if (!::SetFileInformationByHandle(
+                    handle, FileEndOfFileInfo, &end_of_file, sizeof(end_of_file))) {
+                const DWORD saved = ::GetLastError();
+                (void)::CloseHandle(handle);
+                return WinError("truncate validated native async file", saved);
+            }
+            size.QuadPart = 0;
         }
 
         if (::CreateIoCompletionPort(handle, port_, kFileKey, 0) == nullptr) {

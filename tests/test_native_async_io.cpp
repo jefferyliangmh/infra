@@ -24,6 +24,7 @@
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #endif
 
@@ -428,6 +429,31 @@ bool TestNativeBackend(bool require_native) {
             created.error().ToString());
     }
     auto service = std::move(*created);
+
+#if defined(__linux__)
+    // O_NONBLOCK 必须让 FIFO 在 fstat 拒绝前不会等待 reader/writer 对端。
+    const auto fifo_path = std::filesystem::temp_directory_path() /
+        ("infra-native-async-" +
+         std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) +
+         ".fifo");
+    INFRA_CHECK(::mkfifo(fifo_path.c_str(), 0600) == 0);
+    const auto fifo_reader = service->OpenRead(fifo_path);
+    INFRA_CHECK(!fifo_reader &&
+                fifo_reader.error().code == infra::Errc::invalid_argument);
+    const auto fifo_writer = service->OpenWrite(
+        fifo_path, infra::io::WriteMode::truncate);
+    INFRA_CHECK(!fifo_writer &&
+                fifo_writer.error().code == infra::Errc::invalid_argument);
+    INFRA_CHECK(std::filesystem::remove(fifo_path));
+#elif defined(_WIN32)
+    const std::filesystem::path null_device{L"\\\\.\\NUL"};
+    const auto device_reader = service->OpenRead(null_device);
+    INFRA_CHECK(!device_reader &&
+                device_reader.error().code == infra::Errc::invalid_argument);
+    const auto device_writer = service->OpenWrite(
+        null_device, infra::io::WriteMode::truncate);
+    INFRA_CHECK(!device_writer);
+#endif
 
     const auto path = std::filesystem::temp_directory_path() /
         ("infra-native-async-" +
