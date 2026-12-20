@@ -599,11 +599,11 @@ bool TestNativeBackend(bool require_native) {
         reader, (std::numeric_limits<std::uint64_t>::max)(), 8);
     INFRA_CHECK(!invalid_range &&
                 invalid_range.error().code == infra::Errc::out_of_range);
-    auto empty_read = service->ReadAt(
+    auto zero_length_read = service->ReadAt(
         reader, (std::numeric_limits<std::uint64_t>::max)(), 0);
-    INFRA_CHECK(empty_read);
-    auto empty_read_result = empty_read->Get();
-    INFRA_CHECK(empty_read_result && empty_read_result->Size() == 0);
+    INFRA_CHECK(zero_length_read);
+    auto zero_length_read_result = zero_length_read->Get();
+    INFRA_CHECK(zero_length_read_result && zero_length_read_result->Size() == 0);
 
     auto empty_write = service->WriteAt(
         writer, (std::numeric_limits<std::uint64_t>::max)(), infra::Buffer{});
