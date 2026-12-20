@@ -220,7 +220,8 @@ public:
         std::uint64_t offset, std::size_t length) override {
         auto native = std::dynamic_pointer_cast<WindowsFileState>(std::move(file));
         if (!native) return Fail(Errc::invalid_argument, "invalid Windows async file");
-        if (!ValidRange(offset, length) || length > MAXDWORD)
+        if (length != 0 &&
+            (!ValidRange(offset, length) || length > MAXDWORD))
             return Fail(Errc::out_of_range, "IOCP read range exceeds supported size");
         const Status running = EnsureRunning();
         if (!running) return std::unexpected(running.error());
@@ -253,7 +254,8 @@ public:
         std::uint64_t offset, Buffer data) override {
         auto native = std::dynamic_pointer_cast<WindowsFileState>(std::move(file));
         if (!native) return Fail(Errc::invalid_argument, "invalid Windows async file");
-        if (!ValidRange(offset, data.Size()) || data.Size() > MAXDWORD)
+        if (!data.Empty() &&
+            (!ValidRange(offset, data.Size()) || data.Size() > MAXDWORD))
             return Fail(Errc::out_of_range, "IOCP write range exceeds supported size");
         const Status running = EnsureRunning();
         if (!running) return std::unexpected(running.error());

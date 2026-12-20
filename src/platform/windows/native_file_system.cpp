@@ -74,10 +74,11 @@ public:
     // 打开时记录的 size_ 是长度快照；如果文件随后变短，ReadFile 可能提前返回 0/短读。
     Result<std::size_t> ReadAt(
         std::uint64_t offset, MutableByteView destination) const override {
-        if (destination.empty() || offset >= size_) return std::size_t{0};
+        if (destination.empty()) return std::size_t{0};
         if (!ValidRange(offset, destination.size())) {
             return Fail(Errc::out_of_range, "read offset exceeds Windows file-offset range");
         }
+        if (offset >= size_) return std::size_t{0};
 
         const std::uint64_t remaining = size_ - offset;
         const std::size_t wanted = static_cast<std::size_t>(

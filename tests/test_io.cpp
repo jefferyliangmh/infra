@@ -119,6 +119,15 @@ void TestFileHandlesAndRandomAccess() {
     INFRA_CHECK(reader->Size() == 6);
     INFRA_CHECK(ReadAll(*reader) == "abXYef");
 
+    std::array<std::byte, 1> invalid_read_buffer{};
+    const auto invalid_read = reader->ReadAt(
+        (std::numeric_limits<std::uint64_t>::max)(), invalid_read_buffer);
+    INFRA_CHECK(!invalid_read &&
+                invalid_read.error().code == infra::Errc::out_of_range);
+    const auto empty_read = reader->ReadAt(
+        (std::numeric_limits<std::uint64_t>::max)(), infra::MutableByteView{});
+    INFRA_CHECK(empty_read && *empty_read == 0);
+
     std::array<std::byte, 8> eof_buffer{};
     auto eof_count = reader->ReadAt(6, eof_buffer);
     INFRA_CHECK(eof_count && *eof_count == 0);

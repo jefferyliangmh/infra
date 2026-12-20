@@ -95,10 +95,11 @@ public:
     // EINTR 表示系统调用被信号中断且尚未完成，此时用相同 offset/缓冲区重试。
     Result<std::size_t> ReadAt(
         std::uint64_t offset, MutableByteView destination) const override {
-        if (destination.empty() || offset >= size_) return std::size_t{0};
+        if (destination.empty()) return std::size_t{0};
         if (!ValidRange(offset, destination.size())) {
             return Fail(Errc::out_of_range, "read offset exceeds platform file-offset range");
         }
+        if (offset >= size_) return std::size_t{0};
 
         const std::uint64_t remaining = size_ - offset;
         const std::size_t wanted = static_cast<std::size_t>(

@@ -473,7 +473,8 @@ public:
         std::uint64_t offset, std::size_t length) override {
         auto native = std::dynamic_pointer_cast<LinuxFileState>(std::move(file));
         if (!native) return Fail(Errc::invalid_argument, "invalid Linux async file");
-        if (!ValidRange(offset, length) || length > UINT_MAX)
+        if (length != 0 &&
+            (!ValidRange(offset, length) || length > UINT_MAX))
             return Fail(Errc::out_of_range, "io_uring read range exceeds supported size");
         const Status running = EnsureRunning();
         if (!running) return std::unexpected(running.error());
@@ -506,7 +507,8 @@ public:
         std::uint64_t offset, Buffer data) override {
         auto native = std::dynamic_pointer_cast<LinuxFileState>(std::move(file));
         if (!native) return Fail(Errc::invalid_argument, "invalid Linux async file");
-        if (!ValidRange(offset, data.Size()) || data.Size() > UINT_MAX)
+        if (!data.Empty() &&
+            (!ValidRange(offset, data.Size()) || data.Size() > UINT_MAX))
             return Fail(Errc::out_of_range, "io_uring write range exceeds supported size");
         const Status running = EnsureRunning();
         if (!running) return std::unexpected(running.error());
