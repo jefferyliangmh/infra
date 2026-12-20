@@ -83,7 +83,9 @@ std::expected<void, Error> Registry::Register(std::shared_ptr<const Codec> codec
         if (codecs_.contains(id))
             return std::unexpected(Error{ErrorCode::duplicate_codec,
                                          "codec id is already registered"});
-        codecs_.emplace(std::move(id), std::move(codec));
+        // 复制 shared_ptr 而不是 move：即使 map 节点分配失败，函数参数仍持有插件对象，
+        // 直到 unique_lock 在函数返回时释放后才可能执行用户自定义 Codec 析构函数。
+        codecs_.emplace(std::move(id), codec);
         return {};
     } catch (const std::bad_alloc&) {
         return std::unexpected(Error{
