@@ -113,9 +113,13 @@ BloomFilter BloomFilterBuilder::Finish() && {
     const std::size_t bit_count = CheckedBitCount(hashes_.size(), bits_per_key_);
     std::vector<std::uint64_t> words(bit_count / 64, 0);
 
+    // 位数组分配成功后再移动哈希缓冲：若前面的尺寸检查或分配失败，Builder 原内容仍可重试。
+    auto hashes = std::move(hashes_);
+    hashes_.clear(); // 让已消费状态可观察为 NumKeys() == 0，而不依赖 moved-from vector 的未指定内容。
+
     // 双重哈希产生一组探测位置：每轮 position += delta；uint64_t 自然模 2^64 回绕，
     // 再对 bit_count 取模映射到位数组。BloomProbeDelta 保证步长非零，避免重复探测同一位。
-    for (const std::uint64_t hash : hashes_) {
+    for (const std::uint64_t hash : hashes) {
         std::uint64_t position = static_cast<std::uint32_t>(hash);
         const std::uint64_t delta = detail::BloomProbeDelta(hash);
         for (std::size_t i = 0; i < probe_count_; ++i) {

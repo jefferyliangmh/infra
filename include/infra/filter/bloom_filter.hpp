@@ -49,7 +49,7 @@ private:
 // 单写者构建器。先缓存各输入的哈希值，等 Finish() 确定最终位数组大小后统一置位；
 // 生成的 BloomFilter 不可变，可由多个读线程并发查询。
 // 单线程构建器。Add/AddHash 收集哈希值；Finish() 生成不可变 Filter 并转移构建结果。
-// Builder 不保证并发安全，Finish 后对象处于已移动状态，不应继续调用 Add。
+// Builder 不保证并发安全；成功 Finish 后 NumKeys() 为 0，对象仅保证可析构，不应继续调用 Add。
 class BloomFilterBuilder final {
 public:
     explicit BloomFilterBuilder(std::uint32_t bits_per_key = 10,
