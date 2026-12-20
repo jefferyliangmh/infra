@@ -115,16 +115,16 @@ PR #24 is intentionally left Draft and unmerged.
 
 All six files under `.github/workflows/` now pin their third-party Actions by full commit SHA: `actions/checkout` v7.0.1, `actions/upload-artifact` v7.0.2, and `actions/download-artifact` v8.0.2. Any future Action update should be reviewed as a dependency change and pinned to the audited release commit.
 
-The exact review-baseline commit `b69fbf942f17f6a27c7163ede40bb91d3939e386` has the following observed workflow evidence at the time this record was refreshed:
+The exact review-baseline commit `b69fbf942f17f6a27c7163ede40bb91d3939e386` has the following observed workflow evidence:
 
-- `infra-ci`: ASan/UBSan, TSan, and the required native io_uring integration job passed. Linux GCC, Linux Clang, Windows MSVC, and Clang-Tidy were still running.
-- `API Compatibility Gate`: Linux GCC and Linux Clang passed; Windows MSVC was still running.
+- `infra-ci`: ASan/UBSan, Linux Clang, and the required native io_uring integration job passed. Linux GCC, Windows MSVC, TSan, and Clang-Tidy were cancelled when the branch advanced; these jobs are not counted as passed.
+- `API Compatibility Gate`: Linux GCC and Linux Clang passed; Windows MSVC was cancelled when the branch advanced.
 - `infra-benchmarks`: Linux GCC and Windows IOCP batching benchmarks passed.
 - `infra-soak`: TSan and non-TSan concurrency soak passed.
 - `infra-fuzz`: all six fuzz targets passed.
-- `infra-release`: Linux x86_64 package passed; Windows x64 package was still running.
+- `infra-release`: Linux x86_64 and Windows x64 release packages passed; publishing a GitHub Release was skipped as configured.
 
-The workflow states above refer only to the exact code baseline named in Section 1. This documentation refresh is a separate commit and triggers its own CI/API/release workflows; it must not inherit the baseline's results.
+The workflow states above refer only to the exact code baseline named in Section 1. Cancelled required checks are not successful evidence. Later commits, including this documentation refresh, trigger new CI/API/release workflows and must be evaluated on their own exact commit SHA.
 
 ## 9. Remaining external production gates
 
