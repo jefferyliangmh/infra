@@ -234,8 +234,10 @@ public:
 
     // WriteAt 返回该内核操作实际写入字节数；短写由调用方按 offset + count 继续。
     // Append 会尝试写完整个 owning Buffer。提交成功即永久预留完整尾部区间；后续取消/失败或部分写入
-    // 不回滚 reservation，因此后续 Append 从预留区间之后开始，文件可能留下空洞。
-    // 多个 Append 的 reservation 区间互不重叠，但完成顺序可能与提交顺序不同；需要紧凑日志时必须自建 framing/恢复策略。
+    // 不回滚 reservation，因此同一 NativeAsyncFile 句柄上的后续 Append 从预留区间之后开始，文件可能留下空洞。
+    // 同一句柄内多个 Append 的 reservation 区间互不重叠，但完成顺序可能与提交顺序不同。
+    // 独立 OpenWrite 得到的不同句柄各自维护追加游标，不保证跨句柄原子追加或区间不重叠；需要跨句柄协调时由上层统一分配偏移。
+    // 需要紧凑日志时必须自建 framing/恢复策略。
     // 异步定位写；data 按值取得所有权，完成前由后端固定持有。调用方需检查返回字节数是否等于请求长度。
     [[nodiscard]] Result<NativeAsyncIoRequest<std::size_t>> WriteAt(
         const std::shared_ptr<NativeAsyncFile>& file,
