@@ -97,11 +97,21 @@ Result<std::shared_ptr<FileLogSink>> FileLogSink::Open(
     }
 #endif
 
+    // 先单独分配 Sink 对象。若对象本身分配失败，FILE* 仍由本函数负责关闭。
+    FileLogSink* raw_sink = nullptr;
     try {
-        return std::shared_ptr<FileLogSink>(new FileLogSink(file));
+        raw_sink = new FileLogSink(file);
     } catch (...) {
         (void)std::fclose(file);
-        return Fail(Errc::out_of_memory, "failed to allocate FileLogSink");
+        return Fail(Errc::out_of_memory, "failed to allocate FileLogSink object");
+    }
+
+    // shared_ptr 控制块分配若失败，构造函数会按标准自动 delete raw_sink，
+    // Sink 析构随之关闭 FILE*；此异常路径不能再次 fclose，否则会二次关闭同一流。
+    try {
+        return std::shared_ptr<FileLogSink>(raw_sink);
+    } catch (...) {
+        return Fail(Errc::out_of_memory, "failed to allocate FileLogSink shared ownership");
     }
 }
 
