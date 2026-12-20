@@ -50,7 +50,7 @@ public:
     Snapshot(Snapshot&&) noexcept = default;
     Snapshot& operator=(Snapshot&&) noexcept = default;
 
-    // 读取此快照的不可变值；默认构造的空 Snapshot 不应调用 Value/Version。
+    // 读取当前快照持有的不可变值；Snapshot 移动后源对象不再持有状态，不得对移动后的源对象调用 Value/Version。
     [[nodiscard]] const T& Value() const noexcept { return state_->value; }
     [[nodiscard]] const T& operator*() const noexcept { return Value(); }
     [[nodiscard]] const T* operator->() const noexcept { return &Value(); }
@@ -88,7 +88,7 @@ public:
     SnapshotStore(SnapshotStore&&) = delete;
     SnapshotStore& operator=(SnapshotStore&&) = delete;
 
-    // 获取当前快照。acquire 与 Publish 的 release store 配对，确保读者看到完整构造的 T。
+    // 获取当前快照。acquire load 与 Publish 的 acq_rel exchange 配对，确保读者看到完整构造并已发布的 T。
     // shared_ptr 引用计数同时解决旧版本回收，不需要读者显式登记临界区。
     [[nodiscard]] Snapshot<T> Read() const noexcept {
         return Snapshot<T>(current_.load(std::memory_order_acquire));
@@ -96,7 +96,7 @@ public:
 
     // 发布一个不可变新值并返回严格递增的版本号。
     // 若对象构造、内存分配或版本推进失败，当前已发布快照保持不变。
-    // 发布新值：先在写者互斥锁内分配下一版本并构造完整不可变状态，再 release 原子替换。
+    // 发布新值：先在写者锁外分配并移动构造候选状态；再在锁内分配严格递增版本并原子交换；旧状态在解锁后释放。
     // 构造/分配失败时 current_ 不变；旧状态只有在最后一个 Snapshot 释放后才析构。
     // 返回新版本号；版本号耗尽或内存/值构造失败时返回错误。
     [[nodiscard]] Result<std::uint64_t> Publish(T next_value) {

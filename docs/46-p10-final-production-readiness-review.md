@@ -4,7 +4,7 @@
 
 - Repository: `jefferyliangmh/infra`
 - Branch: `integration/p6-cross-platform-production`
-- Review baseline: `c9a81561c171d49c0e1c4afd1445449c46a53318`
+- Review baseline: `b69fbf942f17f6a27c7163ede40bb91d3939e386`
 - Language/build contract: C++23, CMake 3.25+
 - Supported matrix: Linux x86_64 (GCC and Clang), Windows x64 (MSVC)
 - Explicit exclusions: macOS, ARM/ARM64, and all modifications to the source repository `lsm-tree`
@@ -42,6 +42,9 @@ These checks are a source/package compatibility gate, not a binary ABI checker a
 - Multishot receive retains the provided-buffer ring and queued messages until terminal stream completion and buffer ownership transfer/recycling.
 - `Shutdown()` closes admission, drains accepted operations and terminal notifications, then stops the Linux dispatcher or Windows IOCP workers. The tests verify that accepted reads still yield a terminal result after Shutdown returns.
 - Sync is non-cancellable after submission; its actual fsync/FlushFileBuffers result remains authoritative.
+- Ordinary read/write and Sync completion paths release operation-owned file state before publishing the terminal future; IOCP Sync also releases its pending/in-flight admission slot before waking `Get()`.
+- Linux multishot cancellation submission failures retain the pending Operation and provided-buffer pool; later CQEs and Shutdown retry cancellation, and only the original terminal CQE authorizes pool release. Shutdown skips cancellations already submitted successfully.
+- SEND_ZC releases the payload and socket state only after both the data completion and any required notification completion have been consumed.
 
 The public native request and Shutdown comments now state the handle-drop and drain rules explicitly. Compile-time API assertions protect the relevant move/copy traits and signatures.
 
@@ -58,6 +61,7 @@ A successfully submitted native Append permanently reserves its full tail range.
 ## 4. Exception and error boundaries
 
 - Public asynchronous request `Get()` translates completion exceptions to `Errc::internal_error`; backend operation paths translate OS errors into `Result`/status values.
+- Codec plugin exceptions (standard and non-standard) are converted to the compression module's stable `codec_failure` result; logger and tracing sink exceptions are contained while later sinks are still visited.
 - Backend operation state and owned buffers are retained independently of the user-facing request handle until terminal completion.
 - Native service construction validates queue/worker/batch and registration limits before backend use; partial backend initialization is unwound on failure.
 - Linux-only socket APIs are conditionally declared only on Linux. Unsupported platform features return explicit errors rather than silently substituting different semantics.
@@ -87,6 +91,8 @@ The documented publication protocol is:
 4. Sync the destination parent directory; when source and destination parents differ, account for both directory entries.
 5. Treat `not_supported` as an explicit durability downgrade, not success.
 
+Synchronous POSIX/Windows and native async Linux/Windows file-size accounting now ignore zero-byte write completions: an unsuccessful first write does not treat its requested offset as file growth. A Linux integration test exercises the synchronous path with `RLIMIT_FSIZE=0` and verifies both the handle's logical size and the actual file length remain zero.
+
 The cross-platform child-process test terminates after staging/file Sync, after replacement, and after directory Sync, then reopens and checks the expected transaction-visible state. This proves process-exit/reopen behavior only. It does not prove power-loss durability.
 
 ## 7. Repository policy and CI gates
@@ -109,16 +115,16 @@ PR #24 is intentionally left Draft and unmerged.
 
 All six files under `.github/workflows/` now pin their third-party Actions by full commit SHA: `actions/checkout` v7.0.1, `actions/upload-artifact` v7.0.2, and `actions/download-artifact` v8.0.2. Any future Action update should be reviewed as a dependency change and pinned to the audited release commit.
 
-The P9 baseline `c9a81561c171d49c0e1c4afd1445449c46a53318` had successful final-SHA workflows for:
+The exact review-baseline commit `b69fbf942f17f6a27c7163ede40bb91d3939e386` has the following observed workflow evidence at the time this record was refreshed:
 
-- `infra-ci`: Linux GCC/Clang, Windows MSVC, ASan/UBSan, TSan, Clang-Tidy, required native io_uring job
-- `API Compatibility Gate`: Linux GCC, Linux Clang, Windows MSVC
-- `infra-benchmarks`: Linux native-I/O benchmarks and Windows IOCP batching benchmarks
-- `infra-soak`: TSan and non-TSan concurrency soak
-- `infra-fuzz`: all six fuzz targets
-- `infra-release`: Linux x86_64 and Windows x64 release packages
+- `infra-ci`: ASan/UBSan, TSan, and the required native io_uring integration job passed. Linux GCC, Linux Clang, Windows MSVC, and Clang-Tidy were still running.
+- `API Compatibility Gate`: Linux GCC and Linux Clang passed; Windows MSVC was still running.
+- `infra-benchmarks`: Linux GCC and Windows IOCP batching benchmarks passed.
+- `infra-soak`: TSan and non-TSan concurrency soak passed.
+- `infra-fuzz`: all six fuzz targets passed.
+- `infra-release`: Linux x86_64 package passed; Windows x64 package was still running.
 
-P10 adds a public-header comment clarification, compile-time API assertions, and this review record. The final P10 acceptance must be based on the exact final commit SHA; P9 workflow results are not evidence for a later SHA.
+The workflow states above refer only to the exact code baseline named in Section 1. This documentation refresh is a separate commit and triggers its own CI/API/release workflows; it must not inherit the baseline's results.
 
 ## 9. Remaining external production gates
 

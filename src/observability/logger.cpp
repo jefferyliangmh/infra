@@ -72,7 +72,7 @@ Status StderrLogSink::Flush() {
 }
 
 // 使用二进制追加模式，避免 Windows 文本模式对换行符进行转换；平台分支仅负责路径编码差异。
-// FILE* 创建成功后由 FileLogSink 接管；若 shared_ptr 分配失败，catch 会关闭句柄避免泄漏。
+// 对象分配失败时由工厂关闭 FILE*；对象构造成功后由 FileLogSink 负责关闭；若 shared_ptr 控制块分配失败，shared_ptr 构造函数会 delete raw_sink 并由对象析构关闭文件。
 Result<std::shared_ptr<FileLogSink>> FileLogSink::Open(
     const std::filesystem::path& path) {
     if (path.empty()) return Fail(Errc::invalid_argument, "log file path is empty");
