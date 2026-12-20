@@ -108,6 +108,23 @@ void TestReplaceAndReject() {
     INFRA_CHECK(c.Size() == 1 && c.TotalCharge() == 20);
     INFRA_CHECK(!c.Insert("large", Value("x"), 33));
     INFRA_CHECK(!c.Insert("null", {}, 1));
+
+    // The replacement target starts at the LRU tail. It must be excluded from
+    // the eviction-count preflight because replacement moves it to MRU before eviction.
+    Cache tail_replacement(32, 1);
+    INFRA_CHECK(tail_replacement.Insert("a", Value("old-a"), 8));
+    INFRA_CHECK(tail_replacement.Insert("b", Value("b"), 8));
+    INFRA_CHECK(tail_replacement.Insert("c", Value("c"), 8));
+    INFRA_CHECK(tail_replacement.Insert("d", Value("d"), 8));
+    INFRA_CHECK(tail_replacement.Insert("a", Value("new-a"), 24));
+    INFRA_CHECK(tail_replacement.Size() == 2);
+    INFRA_CHECK(tail_replacement.TotalCharge() == 32);
+    INFRA_CHECK(!tail_replacement.Lookup("b"));
+    INFRA_CHECK(!tail_replacement.Lookup("c"));
+    INFRA_CHECK(tail_replacement.Lookup("d") &&
+                *tail_replacement.Lookup("d") == "d");
+    INFRA_CHECK(tail_replacement.Lookup("a") &&
+                *tail_replacement.Lookup("a") == "new-a");
 }
 void TestEraseLifetimeAndClear() {
     Cache c(64, 2);

@@ -19,6 +19,7 @@
 #include <memory>
 #include <mutex>
 #include <stdexcept>
+#include <type_traits>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -28,10 +29,15 @@ namespace infra::cache {
 // 按字节计费的分片 LRU 缓存。每个分片拥有硬性容量配额，未使用配额不会被其他分片借用。
 // Hash 与 KeyEqual 必须是稳定、可默认构造且可并发调用的函数对象；分片路由固定使用同一个 Hash 实例，
 // 各分片 map 则各自持有 Hash 副本。二者必须保持 hash/equal 约定，不得在回调期间重入本缓存。
-// Key 的复制、比较和析构可能在分片锁内执行，也不得重入；Value 的退休析构在相应锁释放后执行。
+// Key 的复制、比较和析构可能在分片锁内执行，也不得重入；Key/Value 析构必须 noexcept；Value 的退休析构在相应锁释放后执行。
 template <class Key, class Value, class Hash = std::hash<Key>,
           class KeyEqual = std::equal_to<Key>>
 class ShardedLRUCache final {
+    static_assert(std::is_nothrow_destructible_v<Key>,
+                  "ShardedLRUCache keys must be nothrow destructible");
+    static_assert(std::is_nothrow_destructible_v<Value>,
+                  "ShardedLRUCache values must be nothrow destructible");
+
     struct Entry;
 
     struct LruNode final {
