@@ -126,12 +126,35 @@ public:
             candidate->value;
 
         std::vector<std::shared_ptr<const Value>> retired_values;
-        std::lock_guard lock(shard.mutex);
-        // 本次操作最多只能退休调用开始前已存在的条目。先预留完整退休列表容量，再修改索引和 LRU，
-        // 这样锁内追加退休句柄不会再分配，也不会在提交到一半时因分配失败中断。
-        retired_values.reserve(shard.entries.size());
-
+        std::unique_lock lock(shard.mutex);
         const auto existing = shard.entries.find(key);
+
+        // 只为本次确实会退休的 Value 预留空间，而不是按整个分片大小分配临时数组。
+        // 先模拟替换后的计费状态，并按 LRU 尾部计算所需淘汰数；目标条目在替换时会移到队首，
+        // 因此不能把它计入后续淘汰。reserve 仍发生在任何结构修改之前，失败时缓存保持不变。
+        const std::size_t previous_charge =
+            existing != shard.entries.end() ? existing->second->charge : 0;
+        const std::size_t charge_before_insert = shard.charge - previous_charge;
+        const std::size_t required_eviction_charge =
+            charge_before_insert > shard.capacity - charge
+                ? charge_before_insert - (shard.capacity - charge)
+                : 0;
+        std::size_t retirement_count =
+            existing != shard.entries.end() ? 1 : 0;
+        if (required_eviction_charge != 0) {
+            std::size_t freed_charge = 0;
+            for (auto position = shard.lru.rbegin();
+                 position != shard.lru.rend() &&
+                 freed_charge < required_eviction_charge;
+                 ++position) {
+                if (existing != shard.entries.end() &&
+                    position->entry == existing->second.get())
+                    continue;
+                freed_charge += position->entry->charge;
+                ++retirement_count;
+            }
+        }
+        retired_values.reserve(retirement_count);
         if (existing != shard.entries.end()) {
             Entry& target = *existing->second;
             const auto previous_charge = target.charge;
