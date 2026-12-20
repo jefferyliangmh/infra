@@ -18,6 +18,7 @@
 #define _WIN32_WINNT 0x0601
 #endif
 #include "native_async_io_backend.hpp"
+#include "open_failure_injection.hpp"
 
 #include <Windows.h>
 
@@ -104,6 +105,14 @@ public:
 
     ~WindowsFileState() override {
         if (handle_ != INVALID_HANDLE_VALUE) (void)::CloseHandle(handle_);
+    }
+    void AdoptHandle(HANDLE handle,std::uint64_t size) noexcept {
+        handle_=handle; size_.store(size,std::memory_order_relaxed);
+        append_offset_.store(size,std::memory_order_relaxed);
+    }
+    void SetLogicalSize(std::uint64_t size) noexcept {
+        size_.store(size,std::memory_order_relaxed);
+        append_offset_.store(size,std::memory_order_relaxed);
     }
 
     [[nodiscard]] std::uint64_t Size() const noexcept override {
@@ -455,80 +464,44 @@ private:
     // admission mutex 覆盖 CreateFileW、类型验证、可选截断和 IOCP 关联全过程。
     // 文件 HANDLE 在被关联到 port 后，后续 ReadFile/WriteFile 使用同一 completion key。
     [[nodiscard]] Result<std::shared_ptr<NativeAsyncFileState>> OpenFile(
-        const std::filesystem::path& path,
-        DWORD desired_access,
-        DWORD creation_disposition,
-        bool readable,
-        bool writable,
-        bool truncate_after_validation,
-        const char* operation) {
-        if (path.empty())
-            return Fail(Errc::invalid_argument, "native async file path is empty");
+        const std::filesystem::path& path, DWORD desired_access,
+        DWORD creation_disposition, bool readable, bool writable,
+        bool truncate_after_validation, const char* operation) {
+        if(path.empty()) return Fail(Errc::invalid_argument,"native async file path is empty");
+        std::shared_ptr<WindowsFileState> staged;
+        if(writable&&detail::ConsumeOpenAllocationFailure(detail::OpenAllocationPoint::native_async_file_state))
+            return Fail(Errc::out_of_memory,"injected native async file state allocation failure");
+        try { staged=std::make_shared<WindowsFileState>(INVALID_HANDLE_VALUE,0,readable,writable); }
+        catch(const std::bad_alloc&) { return Fail(Errc::out_of_memory,"IOCP native file state allocation failed"); }
 
-        // 在 CreateFileW 到 IOCP 关联的整个过程持有 admission mutex。
-        // Shutdown 一旦关闭 admission，就不能继续创建/截断新文件句柄。
         std::lock_guard lock(mutex_);
-        if (stopping_ || shutdown_complete_ || port_ == nullptr)
-            return Fail(Errc::closed, "IOCP service is shutting down");
+        if(stopping_||shutdown_complete_||port_==nullptr)
+            return Fail(Errc::closed,"IOCP service is shutting down");
+        HANDLE handle=::CreateFileW(path.c_str(),desired_access,
+            FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,nullptr,
+            creation_disposition,FILE_ATTRIBUTE_NORMAL|FILE_FLAG_OVERLAPPED,nullptr);
+        if(handle==INVALID_HANDLE_VALUE) { const DWORD e=::GetLastError(); return WinError(operation,e); }
+        staged->AdoptHandle(handle,0);
 
-        HANDLE handle = ::CreateFileW(
-            path.c_str(), desired_access,
-            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
-            creation_disposition,
-            FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED, nullptr);
-        if (handle == INVALID_HANDLE_VALUE) {
-            const DWORD saved = ::GetLastError();
-            return WinError(operation, saved);
-        }
-
-        const Status regular_file =
-            ValidateRegularFileHandle(handle, "validate native async file handle");
-        if (!regular_file) {
-            (void)::CloseHandle(handle);
-            return std::unexpected(regular_file.error());
-        }
-
+        const Status regular=ValidateRegularFileHandle(handle,"validate native async file handle");
+        if(!regular) return std::unexpected(regular.error());
         LARGE_INTEGER size{};
-        if (!::GetFileSizeEx(handle, &size)) {
-            const DWORD saved = ::GetLastError();
-            (void)::CloseHandle(handle);
-            return WinError("GetFileSizeEx native async file", saved);
-        }
-        if (size.QuadPart < 0) {
-            (void)::CloseHandle(handle);
-            return Fail(Errc::io_error,
-                        "Windows returned a negative native async file size");
-        }
+        if(!::GetFileSizeEx(handle,&size)) { const DWORD e=::GetLastError(); return WinError("GetFileSizeEx native async file",e); }
+        if(size.QuadPart<0) return Fail(Errc::io_error,"Windows returned a negative native async file size");
+        staged->SetLogicalSize(static_cast<std::uint64_t>(size.QuadPart));
 
-        if (::CreateIoCompletionPort(handle, port_, kFileKey, 0) == nullptr) {
-            const DWORD saved = ::GetLastError();
-            (void)::CloseHandle(handle);
-            return WinError("CreateIoCompletionPort associate file", saved);
+        if(::CreateIoCompletionPort(handle,port_,kFileKey,0)==nullptr) {
+            const DWORD e=::GetLastError(); return WinError("CreateIoCompletionPort associate file",e);
         }
-
-        if (truncate_after_validation) {
-            // IOCP 关联成功后才截断；若关联失败，已有文件保持不变。
+        if(truncate_after_validation) {
             FILE_END_OF_FILE_INFO end_of_file{};
-            end_of_file.EndOfFile.QuadPart = 0;
-            if (!::SetFileInformationByHandle(
-                    handle, FileEndOfFileInfo, &end_of_file, sizeof(end_of_file))) {
-                const DWORD saved = ::GetLastError();
-                (void)::CloseHandle(handle);
-                return WinError("truncate validated native async file", saved);
+            end_of_file.EndOfFile.QuadPart=0;
+            if(!::SetFileInformationByHandle(handle,FileEndOfFileInfo,&end_of_file,sizeof(end_of_file))) {
+                const DWORD e=::GetLastError(); return WinError("truncate validated native async file",e);
             }
-            size.QuadPart = 0;
+            staged->SetLogicalSize(0);
         }
-
-        try {
-            return std::shared_ptr<NativeAsyncFileState>(
-                std::make_shared<WindowsFileState>(
-                    handle, static_cast<std::uint64_t>(size.QuadPart),
-                    readable, writable));
-        } catch (const std::bad_alloc&) {
-            (void)::CloseHandle(handle);
-            return Fail(Errc::out_of_memory,
-                        "IOCP native file state allocation failed");
-        }
+        return std::static_pointer_cast<NativeAsyncFileState>(staged);
     }
 
     // Submit 的原子步骤：在锁内检查 admission/capacity，设置 OVERLAPPED offset，先登记 pending_，

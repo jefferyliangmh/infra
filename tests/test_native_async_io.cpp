@@ -1,5 +1,6 @@
 #include "infra/io/native_async_io_service.hpp"
 #include "test_support.hpp"
+#include "open_failure_injection.hpp"
 
 #include <algorithm>
 #include <array>
@@ -497,6 +498,55 @@ void TestAdvancedLinuxIo(bool require_native) {
 }
 #endif
 
+void TestNativeOpenWriteAllocationFailuresAreNonDestructive(
+    infra::io::NativeAsyncIoService& service) {
+    const auto nonce=std::chrono::steady_clock::now().time_since_epoch().count();
+    const auto existing=std::filesystem::temp_directory_path()/("infra-native-open-oom-existing-"+std::to_string(nonce)+".bin");
+    const auto missing_wrapper=std::filesystem::temp_directory_path()/("infra-native-open-oom-wrapper-"+std::to_string(nonce)+".bin");
+    const auto missing_state=std::filesystem::temp_directory_path()/("infra-native-open-oom-state-"+std::to_string(nonce)+".bin");
+    auto seed_result=service.OpenWrite(existing,infra::io::WriteMode::truncate);
+    INFRA_CHECK(seed_result);
+    auto seed=std::move(*seed_result);
+    auto write=service.WriteAt(seed,0,MakeBuffer({0x4b,0x45,0x45,0x50}));
+    INFRA_CHECK(write);
+    auto written=write->Get();
+    INFRA_CHECK(written&&*written==4);
+    auto sync=service.Sync(seed);
+    INFRA_CHECK(sync&&sync->Get());
+    seed.reset();
+
+    const auto verify=[&] {
+        std::ifstream input(existing,std::ios::binary);
+        INFRA_CHECK(input.good());
+        const std::string bytes((std::istreambuf_iterator<char>(input)),std::istreambuf_iterator<char>());
+        INFRA_CHECK(bytes=="KEEP");
+    };
+    infra::io::detail::FailNextOpenAllocationForTesting(
+        infra::io::detail::OpenAllocationPoint::native_async_file_wrapper);
+    const auto wrapper=service.OpenWrite(existing,infra::io::WriteMode::truncate);
+    INFRA_CHECK(!wrapper&&wrapper.error().code==infra::Errc::out_of_memory);
+    verify();
+
+    infra::io::detail::FailNextOpenAllocationForTesting(
+        infra::io::detail::OpenAllocationPoint::native_async_file_state);
+    const auto state=service.OpenWrite(existing,infra::io::WriteMode::truncate);
+    INFRA_CHECK(!state&&state.error().code==infra::Errc::out_of_memory);
+    verify();
+
+    infra::io::detail::FailNextOpenAllocationForTesting(
+        infra::io::detail::OpenAllocationPoint::native_async_file_wrapper);
+    const auto no_wrapper=service.OpenWrite(missing_wrapper,infra::io::WriteMode::append);
+    INFRA_CHECK(!no_wrapper&&no_wrapper.error().code==infra::Errc::out_of_memory);
+    INFRA_CHECK(!std::filesystem::exists(missing_wrapper));
+
+    infra::io::detail::FailNextOpenAllocationForTesting(
+        infra::io::detail::OpenAllocationPoint::native_async_file_state);
+    const auto no_state=service.OpenWrite(missing_state,infra::io::WriteMode::append);
+    INFRA_CHECK(!no_state&&no_state.error().code==infra::Errc::out_of_memory);
+    INFRA_CHECK(!std::filesystem::exists(missing_state));
+    INFRA_CHECK(std::filesystem::remove(existing));
+}
+
 bool TestNativeBackend(bool require_native) {
     infra::io::NativeAsyncIoOptions options{};
     options.queue_depth = 64;
@@ -516,6 +566,7 @@ bool TestNativeBackend(bool require_native) {
             created.error().ToString());
     }
     auto service = std::move(*created);
+    TestNativeOpenWriteAllocationFailuresAreNonDestructive(*service);
 
 #if defined(__linux__)
     // 固定文件表满时，OpenWrite(truncate) 必须在改动文件内容前失败。

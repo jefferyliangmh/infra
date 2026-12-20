@@ -1,6 +1,7 @@
 #include "infra/io/native_file_system.hpp"
 #include "infra/core/byte_view.hpp"
 #include "test_support.hpp"
+#include "open_failure_injection.hpp"
 
 #include <algorithm>
 #include <array>
@@ -342,6 +343,35 @@ void TestWindowsCharacterDeviceIsRejected() {
 }
 #endif
 
+void TestOpenWriteAllocationFailuresAreNonDestructive() {
+    TemporaryDirectory temporary;
+    infra::io::NativeFileSystem fs;
+    const auto existing=temporary.Path()/"existing-preserve.bin";
+    const auto missing=temporary.Path()/"must-not-be-created.bin";
+    auto seed_result=fs.OpenWrite(existing,infra::io::WriteMode::truncate);
+    INFRA_CHECK(seed_result);
+    auto seed=std::move(*seed_result);
+    INFRA_CHECK(seed->Append(infra::AsBytes("preserve-existing-data")));
+    INFRA_CHECK(seed->Sync());
+    seed.reset();
+
+    infra::io::detail::FailNextOpenAllocationForTesting(
+        infra::io::detail::OpenAllocationPoint::writable_file_wrapper);
+    const auto failed=fs.OpenWrite(existing,infra::io::WriteMode::truncate);
+    INFRA_CHECK(!failed&&failed.error().code==infra::Errc::out_of_memory);
+    auto reader=fs.OpenRead(existing);
+    INFRA_CHECK(reader);
+    INFRA_CHECK(ReadAll(**reader)=="preserve-existing-data");
+    reader.reset();
+
+    infra::io::detail::FailNextOpenAllocationForTesting(
+        infra::io::detail::OpenAllocationPoint::writable_file_wrapper);
+    const auto failed_create=fs.OpenWrite(missing,infra::io::WriteMode::append);
+    INFRA_CHECK(!failed_create&&failed_create.error().code==infra::Errc::out_of_memory);
+    const auto exists=fs.Exists(missing);
+    INFRA_CHECK(exists&&!*exists);
+}
+
 void TestInvalidWriteModeIsRejectedWithoutMutation() {
     TemporaryDirectory temporary;
     infra::io::NativeFileSystem file_system;
@@ -479,6 +509,7 @@ int main() {
         TestPathOperationsAndDirectoryDurability();
         TestMissingFilesAndErrorPropagation();
         TestInvalidWriteModeIsRejectedWithoutMutation();
+        TestOpenWriteAllocationFailuresAreNonDestructive();
 #if defined(_WIN32)
         TestWindowsCharacterDeviceIsRejected();
 #endif

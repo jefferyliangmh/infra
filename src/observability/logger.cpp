@@ -11,6 +11,7 @@
 // ============================================================================
 
 #include "infra/observability/logger.hpp"
+#include "../platform/open_failure_injection.hpp"
 
 #include <cerrno>
 #include <cstring>
@@ -75,46 +76,32 @@ Status StderrLogSink::Flush() {
 // 对象分配失败时由工厂关闭 FILE*；对象构造成功后由 FileLogSink 负责关闭；若 shared_ptr 控制块分配失败，shared_ptr 构造函数会 delete raw_sink 并由对象析构关闭文件。
 Result<std::shared_ptr<FileLogSink>> FileLogSink::Open(
     const std::filesystem::path& path) {
-    if (path.empty()) return Fail(Errc::invalid_argument, "log file path is empty");
+    if(path.empty()) return Fail(Errc::invalid_argument,"log file path is empty");
+    std::shared_ptr<FileLogSink> staged;
+    if(infra::io::detail::ConsumeOpenAllocationFailure(infra::io::detail::OpenAllocationPoint::file_log_sink))
+        return Fail(Errc::out_of_memory,"injected FileLogSink allocation failure");
+    try { staged=std::shared_ptr<FileLogSink>(new FileLogSink(nullptr)); }
+    catch(const std::bad_alloc&) { return Fail(Errc::out_of_memory,"failed to allocate FileLogSink state"); }
 
 #ifdef _WIN32
-    std::FILE* file = nullptr;
-    const auto open_error = _wfopen_s(&file, path.c_str(), L"ab");
-    if (open_error != 0 || file == nullptr) {
-        // _wfopen_s 已返回 errno_t；优先使用该返回值，避免依赖 errno 是否被运行库同步更新。
-        const int saved = open_error != 0 ? static_cast<int>(open_error) : errno;
-        return Fail(
-            Errc::io_error,
-            "failed to open log file",
-            std::error_code(saved, std::generic_category()));
+    std::FILE* file=nullptr;
+    const auto open_error=_wfopen_s(&file,path.c_str(),L"ab");
+    if(open_error!=0||file==nullptr) {
+        const int saved=open_error!=0?static_cast<int>(open_error):errno;
+        return Fail(Errc::io_error,"failed to open log file",
+                    std::error_code(saved,std::generic_category()));
     }
 #else
-    std::FILE* file = std::fopen(path.c_str(), "ab");
-    if (file == nullptr) {
-        const int saved = errno;
-        return Fail(
-            Errc::io_error,
-            "failed to open log file",
-            std::error_code(saved, std::generic_category()));
+    std::FILE* file=std::fopen(path.c_str(),"ab");
+    if(file==nullptr) {
+        const int saved=errno;
+        return Fail(Errc::io_error,"failed to open log file",
+                    std::error_code(saved,std::generic_category()));
     }
 #endif
-
-    // 先单独分配 Sink 对象。若对象本身分配失败，FILE* 仍由本函数负责关闭。
-    FileLogSink* raw_sink = nullptr;
-    try {
-        raw_sink = new FileLogSink(file);
-    } catch (...) {
-        (void)std::fclose(file);
-        return Fail(Errc::out_of_memory, "failed to allocate FileLogSink object");
-    }
-
-    // shared_ptr 控制块分配若失败，构造函数会按标准自动 delete raw_sink，
-    // Sink 析构随之关闭 FILE*；此异常路径不能再次 fclose，否则会二次关闭同一流。
-    try {
-        return std::shared_ptr<FileLogSink>(raw_sink);
-    } catch (...) {
-        return Fail(Errc::out_of_memory, "failed to allocate FileLogSink shared ownership");
-    }
+    // No C++ allocation remains after the file has been opened.
+    staged->file_=file;
+    return staged;
 }
 
 // 析构时先在实例锁内刷新并关闭 FILE*，与并发 Write/Flush 互斥。

@@ -14,6 +14,7 @@
 // ============================================================================
 
 #include "native_async_io_backend.hpp"
+#include "open_failure_injection.hpp"
 
 #include <liburing.h>
 
@@ -227,6 +228,11 @@ public:
           fixed_slot_(fixed_slot) {}
 
     ~LinuxFileState() override;
+    void AdoptNativeResources(int fd,std::uint64_t size,int slot) noexcept {
+        descriptor_=fd; fixed_slot_=slot;
+        size_.store(size,std::memory_order_relaxed);
+        append_offset_.store(size,std::memory_order_relaxed);
+    }
 
     [[nodiscard]] std::uint64_t Size() const noexcept override {
         return size_.load(std::memory_order_acquire);
@@ -390,97 +396,58 @@ public:
 
     [[nodiscard]] Result<std::shared_ptr<NativeAsyncFileState>> OpenRead(
         const std::filesystem::path& path) override {
+        std::shared_ptr<LinuxFileState> staged;
+        try { staged=std::make_shared<LinuxFileState>(-1,0,true,false,weak_from_this(),-1); }
+        catch(const std::bad_alloc&) { return Fail(Errc::out_of_memory,"native async file state allocation failed"); }
         std::lock_guard lock(mutex_);
-        if (stopping_) return Fail(Errc::closed, "io_uring service is shutting down");
-        // O_NONBLOCK 对普通文件无影响，但避免 FIFO 在 fstat 拒绝前等待 writer。
-        const int descriptor = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK);
-        if (descriptor < 0) {
-            const int saved = errno;
-            return LinuxError("open native async read file", saved);
+        if(stopping_) return Fail(Errc::closed,"io_uring service is shutting down");
+        const int fd=::open(path.c_str(),O_RDONLY|O_CLOEXEC|O_NONBLOCK);
+        if(fd<0) { const int e=errno; return LinuxError("open native async read file",e); }
+        struct stat info{};
+        if(::fstat(fd,&info)!=0) { const int e=errno; (void)::close(fd); return LinuxError("fstat native async read file",e); }
+        if(!S_ISREG(info.st_mode)||info.st_size<0) {
+            (void)::close(fd);
+            return Fail(Errc::invalid_argument,"native async read requires a regular file");
         }
-
-        struct stat info {};
-        if (::fstat(descriptor, &info) != 0) {
-            const int saved = errno;
-            (void)::close(descriptor);
-            return LinuxError("fstat native async read file", saved);
-        }
-        if (!S_ISREG(info.st_mode) || info.st_size < 0) {
-            (void)::close(descriptor);
-            return Fail(Errc::invalid_argument,
-                        "native async read requires a regular file");
-        }
-        const auto fixed_slot = RegisterFixedFileLocked(descriptor);
-        if (!fixed_slot) {
-            (void)::close(descriptor);
-            return std::unexpected(fixed_slot.error());
-        }
-        try {
-            return std::shared_ptr<NativeAsyncFileState>(
-                std::make_shared<LinuxFileState>(
-                    descriptor, static_cast<std::uint64_t>(info.st_size),
-                    true, false, weak_from_this(), *fixed_slot));
-        } catch (const std::bad_alloc&) {
-            if (*fixed_slot >= 0) ReleaseFixedFileLocked(*fixed_slot);
-            (void)::close(descriptor);
-            return Fail(Errc::out_of_memory,
-                        "native async file state allocation failed");
-        }
+        const auto slot=RegisterFixedFileLocked(fd);
+        if(!slot) { (void)::close(fd); return std::unexpected(slot.error()); }
+        staged->AdoptNativeResources(fd,static_cast<std::uint64_t>(info.st_size),*slot);
+        return std::static_pointer_cast<NativeAsyncFileState>(staged);
     }
 
     [[nodiscard]] Result<std::shared_ptr<NativeAsyncFileState>> OpenWrite(
         const std::filesystem::path& path, WriteMode mode) override {
-        std::lock_guard lock(mutex_);
-        if (stopping_) return Fail(Errc::closed, "io_uring service is shutting down");
-        if (mode != WriteMode::truncate && mode != WriteMode::append)
-            return Fail(Errc::invalid_argument, "native async write mode is invalid");
-        // 非阻塞打开避免 FIFO 打开阶段挂起；特殊文件将在 fstat 后拒绝。
-        // 不使用 O_TRUNC：必须先确认 descriptor 指向 regular file，再执行 ftruncate。
-        const int flags = O_CREAT | O_RDWR | O_CLOEXEC | O_NONBLOCK;
-        const int descriptor = ::open(path.c_str(), flags, 0644);
-        if (descriptor < 0) {
-            const int saved = errno;
-            return LinuxError("open native async write file", saved);
-        }
+        if(mode!=WriteMode::truncate&&mode!=WriteMode::append)
+            return Fail(Errc::invalid_argument,"native async write mode is invalid");
+        std::shared_ptr<LinuxFileState> staged;
+        if(detail::ConsumeOpenAllocationFailure(detail::OpenAllocationPoint::native_async_file_state))
+            return Fail(Errc::out_of_memory,"injected native async file state allocation failure");
+        try { staged=std::make_shared<LinuxFileState>(-1,0,true,true,weak_from_this(),-1); }
+        catch(const std::bad_alloc&) { return Fail(Errc::out_of_memory,"native async file state allocation failed"); }
 
-        struct stat info {};
-        if (::fstat(descriptor, &info) != 0) {
-            const int saved = errno;
-            (void)::close(descriptor);
-            return LinuxError("fstat native async writable file", saved);
+        std::lock_guard lock(mutex_);
+        if(stopping_) return Fail(Errc::closed,"io_uring service is shutting down");
+        const int fd=::open(path.c_str(),O_CREAT|O_RDWR|O_CLOEXEC|O_NONBLOCK,0644);
+        if(fd<0) { const int e=errno; return LinuxError("open native async write file",e); }
+        struct stat info{};
+        if(::fstat(fd,&info)!=0) { const int e=errno; (void)::close(fd); return LinuxError("fstat native async writable file",e); }
+        if(!S_ISREG(info.st_mode)||info.st_size<0) {
+            (void)::close(fd);
+            return Fail(Errc::invalid_argument,"native async write requires a regular file");
         }
-        if (!S_ISREG(info.st_mode) || info.st_size < 0) {
-            (void)::close(descriptor);
-            return Fail(Errc::invalid_argument,
-                        "native async write requires a regular file");
-        }
-        // 先取得固定文件槽位，再做截断；资源表已满时 OpenWrite 失败不能改变已有文件内容。
-        const auto fixed_slot = RegisterFixedFileLocked(descriptor);
-        if (!fixed_slot) {
-            (void)::close(descriptor);
-            return std::unexpected(fixed_slot.error());
-        }
-        if (mode == WriteMode::truncate) {
-            // 只有确认是 regular file 且成功取得后端资源槽位后才截断。
-            if (::ftruncate(descriptor, 0) != 0) {
-                const int saved = errno;
-                if (*fixed_slot >= 0) ReleaseFixedFileLocked(*fixed_slot);
-                (void)::close(descriptor);
-                return LinuxError("ftruncate native async writable file", saved);
+        const auto slot=RegisterFixedFileLocked(fd);
+        if(!slot) { (void)::close(fd); return std::unexpected(slot.error()); }
+        if(mode==WriteMode::truncate) {
+            if(::ftruncate(fd,0)!=0) {
+                const int e=errno;
+                if(*slot>=0) ReleaseFixedFileLocked(*slot);
+                (void)::close(fd);
+                return LinuxError("ftruncate native async writable file",e);
             }
-            info.st_size = 0;
+            info.st_size=0;
         }
-        try {
-            return std::shared_ptr<NativeAsyncFileState>(
-                std::make_shared<LinuxFileState>(
-                    descriptor, static_cast<std::uint64_t>(info.st_size),
-                    true, true, weak_from_this(), *fixed_slot));
-        } catch (const std::bad_alloc&) {
-            if (*fixed_slot >= 0) ReleaseFixedFileLocked(*fixed_slot);
-            (void)::close(descriptor);
-            return Fail(Errc::out_of_memory,
-                        "native async file state allocation failed");
-        }
+        staged->AdoptNativeResources(fd,static_cast<std::uint64_t>(info.st_size),*slot);
+        return std::static_pointer_cast<NativeAsyncFileState>(staged);
     }
 
     // 创建拥有型读请求并预先分配目标 Buffer。Submit 会先登记 Operation，再写入 SQE 并提交，

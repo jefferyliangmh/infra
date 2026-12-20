@@ -11,6 +11,7 @@
 // ============================================================================
 
 #include "infra/io/native_file_system.hpp"
+#include "open_failure_injection.hpp"
 
 #include <algorithm>
 #include <cerrno>
@@ -87,6 +88,9 @@ class PosixReadableFile final : public IReadableFile {
 public:
     PosixReadableFile(int descriptor, std::uint64_t size) noexcept
         : descriptor_(descriptor), size_(size) {}
+    void AdoptDescriptor(int descriptor, std::uint64_t size) noexcept {
+        descriptor_ = descriptor; size_ = size;
+    }
     ~PosixReadableFile() override {
         if (descriptor_ >= 0) (void)::close(descriptor_);
     }
@@ -126,8 +130,8 @@ public:
     std::uint64_t Size() const noexcept override { return size_; }
 
 private:
-    int descriptor_;
-    const std::uint64_t size_;
+    int descriptor_{-1};
+    std::uint64_t size_{0};
 };
 
 // POSIX 可写句柄。pwrite 避免共享 OS 文件游标竞争，但逻辑 size_/append_offset_ 仍是普通字段，
@@ -136,6 +140,12 @@ class PosixWritableFile final : public IWritableFile {
 public:
     PosixWritableFile(int descriptor, std::uint64_t size) noexcept
         : descriptor_(descriptor), size_(size), append_offset_(size) {}
+    void AdoptDescriptor(int descriptor, std::uint64_t size) noexcept {
+        descriptor_ = descriptor; size_ = size; append_offset_ = size;
+    }
+    void SetLogicalSize(std::uint64_t size) noexcept {
+        size_ = size; append_offset_ = size;
+    }
     ~PosixWritableFile() override {
         if (descriptor_ >= 0) (void)::close(descriptor_);
     }
@@ -212,10 +222,10 @@ private:
         append_offset_ = std::max(append_offset_, end);
     }
 
-    int descriptor_;
+    int descriptor_{-1};
     mutable std::mutex mutex_;
-    std::uint64_t size_;
-    std::uint64_t append_offset_;
+    std::uint64_t size_{0};
+    std::uint64_t append_offset_{0};
 };
 
 // flock 锁句柄 RAII。descriptor 本身也是锁对象生命周期的一部分，不能在 Unlock 前关闭或删除 lock file。
@@ -262,77 +272,46 @@ Result<std::uint64_t> StatFileSize(const std::filesystem::path& path) {
 Result<std::unique_ptr<IReadableFile>> NativeFileSystem::OpenRead(
     const std::filesystem::path& path) {
     if (path.empty()) return Fail(Errc::invalid_argument, "OpenRead path is empty");
-    // O_NONBLOCK 可避免在 fstat 拒绝非普通文件前，打开 FIFO 时因等待 writer 而挂起。
-    const int descriptor = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK);
-    if (descriptor < 0) {
-        const int saved = errno;
-        return PosixError("open read", path, saved);
-    }
-
-    struct stat info {};
-    if (::fstat(descriptor, &info) != 0) {
-        const int saved = errno;
-        (void)::close(descriptor);
-        return PosixError("fstat", path, saved);
-    }
-    if (!S_ISREG(info.st_mode) || info.st_size < 0) {
-        (void)::close(descriptor);
-        return Fail(Errc::invalid_argument, "OpenRead requires a regular file");
-    }
-    try {
-        return std::unique_ptr<IReadableFile>{
-            std::make_unique<PosixReadableFile>(
-                descriptor, static_cast<std::uint64_t>(info.st_size))};
-    } catch (...) {
-        (void)::close(descriptor);
-        throw;
-    }
+    std::unique_ptr<PosixReadableFile> staged;
+    try { staged=std::make_unique<PosixReadableFile>(-1,0); }
+    catch(const std::bad_alloc&) { return Fail(Errc::out_of_memory,"readable file wrapper allocation failed"); }
+    const int fd=::open(path.c_str(),O_RDONLY|O_CLOEXEC|O_NONBLOCK);
+    if(fd<0) { const int e=errno; return PosixError("open read",path,e); }
+    staged->AdoptDescriptor(fd,0);
+    struct stat info{};
+    if(::fstat(fd,&info)!=0) { const int e=errno; return PosixError("fstat",path,e); }
+    if(!S_ISREG(info.st_mode)||info.st_size<0)
+        return Fail(Errc::invalid_argument,"OpenRead requires a regular file");
+    staged->AdoptDescriptor(fd,static_cast<std::uint64_t>(info.st_size));
+    return std::unique_ptr<IReadableFile>{std::move(staged)};
 }
 
-// 先验证 WriteMode，防止未知枚举值导致意外截断/打开；open 成功后对 descriptor 做 fstat，
-// 确认真正打开的对象为 regular file，而不是 FIFO、设备节点或目录。
+// Allocate the writable owner before creating/opening the path; truncate occurs only after
+// every C++ allocation required for a successful return has already completed.
 Result<std::unique_ptr<IWritableFile>> NativeFileSystem::OpenWrite(
     const std::filesystem::path& path, WriteMode mode) {
-    if (path.empty()) return Fail(Errc::invalid_argument, "OpenWrite path is empty");
-    if (mode != WriteMode::truncate && mode != WriteMode::append) {
-        return Fail(Errc::invalid_argument, "OpenWrite mode is invalid");
-    }
-    // 非阻塞打开可避免 FIFO 等特殊路径在类型校验前等待另一端；普通文件的读写语义不受 O_NONBLOCK 影响。
-    // 不能在 fstat 验证前使用 O_TRUNC，否则特殊文件可能在随后被拒绝前已产生副作用。
-    const int flags = O_CREAT | O_RDWR | O_CLOEXEC | O_NONBLOCK;
-    const int descriptor = ::open(path.c_str(), flags, 0644);
-    if (descriptor < 0) {
-        const int saved = errno;
-        return PosixError("open write", path, saved);
-    }
+    if(path.empty()) return Fail(Errc::invalid_argument,"OpenWrite path is empty");
+    if(mode!=WriteMode::truncate&&mode!=WriteMode::append)
+        return Fail(Errc::invalid_argument,"OpenWrite mode is invalid");
+    std::unique_ptr<PosixWritableFile> staged;
+    if(detail::ConsumeOpenAllocationFailure(detail::OpenAllocationPoint::writable_file_wrapper))
+        return Fail(Errc::out_of_memory,"injected writable file wrapper allocation failure");
+    try { staged=std::make_unique<PosixWritableFile>(-1,0); }
+    catch(const std::bad_alloc&) { return Fail(Errc::out_of_memory,"writable file wrapper allocation failed"); }
 
-    struct stat info {};
-    if (::fstat(descriptor, &info) != 0) {
-        const int saved = errno;
-        (void)::close(descriptor);
-        return PosixError("fstat writable file", path, saved);
+    const int fd=::open(path.c_str(),O_CREAT|O_RDWR|O_CLOEXEC|O_NONBLOCK,0644);
+    if(fd<0) { const int e=errno; return PosixError("open write",path,e); }
+    staged->AdoptDescriptor(fd,0);
+    struct stat info{};
+    if(::fstat(fd,&info)!=0) { const int e=errno; return PosixError("fstat writable file",path,e); }
+    if(!S_ISREG(info.st_mode)||info.st_size<0)
+        return Fail(Errc::invalid_argument,"OpenWrite requires a regular file");
+    staged->SetLogicalSize(static_cast<std::uint64_t>(info.st_size));
+    if(mode==WriteMode::truncate) {
+        if(::ftruncate(fd,0)!=0) { const int e=errno; return PosixError("ftruncate after writable open",path,e); }
+        staged->SetLogicalSize(0);
     }
-    if (!S_ISREG(info.st_mode) || info.st_size < 0) {
-        (void)::close(descriptor);
-        return Fail(Errc::invalid_argument, "OpenWrite requires a regular file");
-    }
-    if (mode == WriteMode::truncate) {
-        // 只有确认 descriptor 指向 regular file 后才截断，避免拒绝特殊文件前先执行破坏性操作。
-        if (::ftruncate(descriptor, 0) != 0) {
-            const int saved = errno;
-            (void)::close(descriptor);
-            return PosixError("ftruncate after writable open", path, saved);
-        }
-        info.st_size = 0;
-    }
-    try {
-        return std::unique_ptr<IWritableFile>{
-            std::make_unique<PosixWritableFile>(
-                descriptor, static_cast<std::uint64_t>(info.st_size))};
-    } catch (...) {
-        (void)::close(descriptor);
-        throw;
-    }
+    return std::unique_ptr<IWritableFile>{std::move(staged)};
 }
 
 Result<bool> NativeFileSystem::Exists(const std::filesystem::path& path) const {

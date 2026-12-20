@@ -10,6 +10,7 @@
 // ============================================================================
 
 #include "infra/io/native_async_io_service.hpp"
+#include "open_failure_injection.hpp"
 #include "native_async_io_backend.hpp"
 
 #include <new>
@@ -108,32 +109,40 @@ NativeAsyncIoService::~NativeAsyncIoService() {
 
 Result<std::shared_ptr<NativeAsyncFile>> NativeAsyncIoService::OpenRead(
     const std::filesystem::path& path) {
-    if (path.empty())
-        return Fail(Errc::invalid_argument, "native async read path is empty");
-    auto state = backend_->OpenRead(path);
-    if (!state) return std::unexpected(state.error());
+    if(path.empty()) return Fail(Errc::invalid_argument,"native async read path is empty");
+    std::shared_ptr<NativeAsyncFile> staged;
     try {
-        return std::shared_ptr<NativeAsyncFile>(
-            new NativeAsyncFile(std::move(*state), backend_));
-    } catch (const std::bad_alloc&) {
-        return Fail(Errc::out_of_memory, "native async file allocation failed");
+        staged=std::shared_ptr<NativeAsyncFile>(new NativeAsyncFile(
+            std::shared_ptr<detail::NativeAsyncFileState>{},backend_));
+    } catch(const std::bad_alloc&) {
+        return Fail(Errc::out_of_memory,"native async file wrapper allocation failed");
     }
+    auto state=backend_->OpenRead(path);
+    if(!state) return std::unexpected(state.error());
+    staged->state_=std::move(*state);
+    return staged;
 }
 
 Result<std::shared_ptr<NativeAsyncFile>> NativeAsyncIoService::OpenWrite(
     const std::filesystem::path& path, WriteMode mode) {
-    if (path.empty())
-        return Fail(Errc::invalid_argument, "native async write path is empty");
-    if (mode != WriteMode::truncate && mode != WriteMode::append)
-        return Fail(Errc::invalid_argument, "native async write mode is invalid");
-    auto state = backend_->OpenWrite(path, mode);
-    if (!state) return std::unexpected(state.error());
+    if(path.empty()) return Fail(Errc::invalid_argument,"native async write path is empty");
+    if(mode!=WriteMode::truncate&&mode!=WriteMode::append)
+        return Fail(Errc::invalid_argument,"native async write mode is invalid");
+
+    // The public wrapper/control block must exist before the backend can create or truncate the file.
+    std::shared_ptr<NativeAsyncFile> staged;
+    if(detail::ConsumeOpenAllocationFailure(detail::OpenAllocationPoint::native_async_file_wrapper))
+        return Fail(Errc::out_of_memory,"injected native async file wrapper allocation failure");
     try {
-        return std::shared_ptr<NativeAsyncFile>(
-            new NativeAsyncFile(std::move(*state), backend_));
-    } catch (const std::bad_alloc&) {
-        return Fail(Errc::out_of_memory, "native async file allocation failed");
+        staged=std::shared_ptr<NativeAsyncFile>(new NativeAsyncFile(
+            std::shared_ptr<detail::NativeAsyncFileState>{},backend_));
+    } catch(const std::bad_alloc&) {
+        return Fail(Errc::out_of_memory,"native async file wrapper allocation failed");
     }
+    auto state=backend_->OpenWrite(path,mode);
+    if(!state) return std::unexpected(state.error());
+    staged->state_=std::move(*state);
+    return staged;
 }
 
 // 比较共享后端对象身份，而不是比较路径/文件描述符数值：不同服务可能复用相同 fd/HANDLE 数值，

@@ -44,6 +44,7 @@ enum class LogLevel : int {
 
 // Sink 接收借用的 message 视图，只在 Write 调用期间有效，不能保存 string_view 供稍后使用。
 // 同一个 Sink 的 Write/Flush 可能被多个线程并发调用，具体实现必须自行提供线程安全。
+// Write 失败可能发生在部分输出之后；错误返回不代表零字节副作用，调用方不应盲目重试整条记录。
 // Flush 仅刷新库/OS 流缓冲，不代表数据已进入稳定存储。
 class ILogSink {
 public:

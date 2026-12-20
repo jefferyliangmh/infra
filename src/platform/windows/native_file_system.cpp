@@ -12,6 +12,7 @@
 // ============================================================================
 
 #include "infra/io/native_file_system.hpp"
+#include "open_failure_injection.hpp"
 
 #include <Windows.h>
 
@@ -91,6 +92,7 @@ class WindowsReadableFile final : public IReadableFile {
 public:
     WindowsReadableFile(HANDLE handle, std::uint64_t size) noexcept
         : handle_(handle), size_(size) {}
+    void AdoptHandle(HANDLE handle, std::uint64_t size) noexcept { handle_=handle; size_=size; }
     ~WindowsReadableFile() override {
         if (handle_ != INVALID_HANDLE_VALUE) (void)::CloseHandle(handle_);
     }
@@ -136,7 +138,7 @@ public:
 
 private:
     HANDLE handle_{INVALID_HANDLE_VALUE};
-    const std::uint64_t size_;
+    std::uint64_t size_{0};
     mutable std::mutex mutex_;
 };
 
@@ -146,6 +148,8 @@ class WindowsWritableFile final : public IWritableFile {
 public:
     WindowsWritableFile(HANDLE handle, std::uint64_t size) noexcept
         : handle_(handle), size_(size), append_offset_(size) {}
+    void AdoptHandle(HANDLE handle,std::uint64_t size) noexcept { handle_=handle;size_=size;append_offset_=size; }
+    void SetLogicalSize(std::uint64_t size) noexcept { size_=size;append_offset_=size; }
     ~WindowsWritableFile() override {
         if (handle_ != INVALID_HANDLE_VALUE) (void)::CloseHandle(handle_);
     }
@@ -230,8 +234,8 @@ private:
 
     HANDLE handle_{INVALID_HANDLE_VALUE};
     mutable std::mutex mutex_;
-    std::uint64_t size_;
-    std::uint64_t append_offset_;
+    std::uint64_t size_{0};
+    std::uint64_t append_offset_{0};
 };
 
 // 基于 LockFileEx 的跨进程锁。OVERLAPPED 是锁请求/释放所使用的稳定状态，需与句柄一起保留。
@@ -284,93 +288,58 @@ std::wstring WildcardPath(const std::filesystem::path& directory) {
 // 共享标志允许其他句柄同时读/写/删除；具体读写一致性由文件系统及接口快照语义定义。
 Result<std::unique_ptr<IReadableFile>> NativeFileSystem::OpenRead(
     const std::filesystem::path& path) {
-    if (path.empty()) return Fail(Errc::invalid_argument, "OpenRead path is empty");
-    HANDLE handle = ::CreateFileW(path.c_str(), GENERIC_READ,
-        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
-        OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (handle == INVALID_HANDLE_VALUE) {
-        const DWORD saved = ::GetLastError();
-        return WindowsError("CreateFileW read", path, saved);
-    }
-
-    const Status regular_file =
-        ValidateRegularFileHandle(handle, "validate native read handle");
-    if (!regular_file) {
-        (void)::CloseHandle(handle);
-        return std::unexpected(regular_file.error());
-    }
-
+    if(path.empty()) return Fail(Errc::invalid_argument,"OpenRead path is empty");
+    std::unique_ptr<WindowsReadableFile> staged;
+    try { staged=std::make_unique<WindowsReadableFile>(INVALID_HANDLE_VALUE,0); }
+    catch(const std::bad_alloc&) { return Fail(Errc::out_of_memory,"readable file wrapper allocation failed"); }
+    HANDLE handle=::CreateFileW(path.c_str(),GENERIC_READ,
+        FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,nullptr,
+        OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,nullptr);
+    if(handle==INVALID_HANDLE_VALUE) { const DWORD e=::GetLastError(); return WindowsError("CreateFileW read",path,e); }
+    staged->AdoptHandle(handle,0);
+    const Status regular=ValidateRegularFileHandle(handle,"validate native read handle");
+    if(!regular) return std::unexpected(regular.error());
     LARGE_INTEGER size{};
-    if (!::GetFileSizeEx(handle, &size)) {
-        const DWORD saved = ::GetLastError();
-        (void)::CloseHandle(handle);
-        return WindowsError("GetFileSizeEx", path, saved);
-    }
-    if (size.QuadPart < 0) {
-        (void)::CloseHandle(handle);
-        return Fail(Errc::io_error, "Windows returned a negative file size");
-    }
-    try {
-        return std::unique_ptr<IReadableFile>{
-            std::make_unique<WindowsReadableFile>(handle, static_cast<std::uint64_t>(size.QuadPart))};
-    } catch (...) {
-        (void)::CloseHandle(handle);
-        throw;
-    }
+    if(!::GetFileSizeEx(handle,&size)) { const DWORD e=::GetLastError(); return WindowsError("GetFileSizeEx",path,e); }
+    if(size.QuadPart<0) return Fail(Errc::io_error,"Windows returned a negative file size");
+    staged->AdoptHandle(handle,static_cast<std::uint64_t>(size.QuadPart));
+    return std::unique_ptr<IReadableFile>{std::move(staged)};
 }
 
-// 先验证 WriteMode，再映射到 CREATE_ALWAYS/OPEN_ALWAYS；这样非法枚举值不会意外截断文件。
-// 打开后再 GetFileSizeEx，以实际 HANDLE 对象状态初始化 Size 与逻辑 Append offset。
 Result<std::unique_ptr<IWritableFile>> NativeFileSystem::OpenWrite(
     const std::filesystem::path& path, WriteMode mode) {
-    if (path.empty()) return Fail(Errc::invalid_argument, "OpenWrite path is empty");
-    if (mode != WriteMode::truncate && mode != WriteMode::append) {
-        return Fail(Errc::invalid_argument, "OpenWrite mode is invalid");
-    }
-    // 统一先以 OPEN_ALWAYS 非破坏性打开；确认是 regular disk file 后才按 mode 截断。
-    const DWORD creation = OPEN_ALWAYS;
-    HANDLE handle = ::CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE,
-        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
-        creation, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (handle == INVALID_HANDLE_VALUE) {
-        const DWORD saved = ::GetLastError();
-        return WindowsError("CreateFileW write", path, saved);
-    }
+    if(path.empty()) return Fail(Errc::invalid_argument,"OpenWrite path is empty");
+    if(mode!=WriteMode::truncate&&mode!=WriteMode::append)
+        return Fail(Errc::invalid_argument,"OpenWrite mode is invalid");
 
-    const Status regular_file =
-        ValidateRegularFileHandle(handle, "validate native writable handle");
-    if (!regular_file) {
-        (void)::CloseHandle(handle);
-        return std::unexpected(regular_file.error());
-    }
+    std::unique_ptr<WindowsWritableFile> staged;
+    if(detail::ConsumeOpenAllocationFailure(detail::OpenAllocationPoint::writable_file_wrapper))
+        return Fail(Errc::out_of_memory,"injected writable file wrapper allocation failure");
+    try { staged=std::make_unique<WindowsWritableFile>(INVALID_HANDLE_VALUE,0); }
+    catch(const std::bad_alloc&) { return Fail(Errc::out_of_memory,"writable file wrapper allocation failed"); }
 
+    HANDLE handle=::CreateFileW(path.c_str(),GENERIC_READ|GENERIC_WRITE,
+        FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,nullptr,
+        OPEN_ALWAYS,FILE_ATTRIBUTE_NORMAL,nullptr);
+    if(handle==INVALID_HANDLE_VALUE) { const DWORD e=::GetLastError(); return WindowsError("CreateFileW write",path,e); }
+    staged->AdoptHandle(handle,0);
+    const Status regular=ValidateRegularFileHandle(handle,"validate native writable handle");
+    if(!regular) return std::unexpected(regular.error());
     LARGE_INTEGER size{};
-    if (!::GetFileSizeEx(handle, &size)) {
-        const DWORD saved = ::GetLastError();
-        (void)::CloseHandle(handle);
-        return WindowsError("GetFileSizeEx writable", path, saved);
-    }
-    if (size.QuadPart < 0) {
-        (void)::CloseHandle(handle);
-        return Fail(Errc::io_error, "Windows returned a negative file size");
-    }
-    if (mode == WriteMode::truncate) {
+    if(!::GetFileSizeEx(handle,&size)) { const DWORD e=::GetLastError(); return WindowsError("GetFileSizeEx writable",path,e); }
+    if(size.QuadPart<0) return Fail(Errc::io_error,"Windows returned a negative file size");
+    staged->SetLogicalSize(static_cast<std::uint64_t>(size.QuadPart));
+    if(mode==WriteMode::truncate) {
         LARGE_INTEGER beginning{};
-        if (!::SetFilePointerEx(handle, beginning, nullptr, FILE_BEGIN) ||
-            !::SetEndOfFile(handle)) {
-            const DWORD saved = ::GetLastError();
-            (void)::CloseHandle(handle);
-            return WindowsError("truncate validated writable file", path, saved);
+        if(!::SetFilePointerEx(handle,beginning,nullptr,FILE_BEGIN)) {
+            const DWORD e=::GetLastError(); return WindowsError("SetFilePointerEx truncate",path,e);
         }
-        size.QuadPart = 0;
+        if(!::SetEndOfFile(handle)) {
+            const DWORD e=::GetLastError(); return WindowsError("SetEndOfFile truncate",path,e);
+        }
+        staged->SetLogicalSize(0);
     }
-    try {
-        return std::unique_ptr<IWritableFile>{
-            std::make_unique<WindowsWritableFile>(handle, static_cast<std::uint64_t>(size.QuadPart))};
-    } catch (...) {
-        (void)::CloseHandle(handle);
-        throw;
-    }
+    return std::unique_ptr<IWritableFile>{std::move(staged)};
 }
 
 Result<bool> NativeFileSystem::Exists(const std::filesystem::path& path) const {
@@ -431,11 +400,21 @@ Status NativeFileSystem::TruncateFile(
 
     LARGE_INTEGER position{};
     position.QuadPart = static_cast<LONGLONG>(size);
-    if (!::SetFilePointerEx(handle, position, nullptr, FILE_BEGIN) ||
-        !::SetEndOfFile(handle) || !::FlushFileBuffers(handle)) {
+    if (!::SetFilePointerEx(handle, position, nullptr, FILE_BEGIN)) {
         const DWORD saved = ::GetLastError();
         (void)::CloseHandle(handle);
-        return WindowsError("truncate and flush", path, saved);
+        return WindowsError("SetFilePointerEx truncate", path, saved);
+    }
+    if (!::SetEndOfFile(handle)) {
+        const DWORD saved = ::GetLastError();
+        (void)::CloseHandle(handle);
+        return WindowsError("SetEndOfFile truncate", path, saved);
+    }
+    // SetEndOfFile 已改变文件长度；FlushFileBuffers 失败只代表耐久性请求失败，不回滚长度。
+    if (!::FlushFileBuffers(handle)) {
+        const DWORD saved = ::GetLastError();
+        (void)::CloseHandle(handle);
+        return WindowsError("FlushFileBuffers after truncate", path, saved);
     }
     if (!::CloseHandle(handle)) {
         const DWORD saved = ::GetLastError();

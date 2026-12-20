@@ -1,6 +1,7 @@
 #include "infra/observability/logger.hpp"
 #include "infra/observability/metrics.hpp"
 #include "test_support.hpp"
+#include "open_failure_injection.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -151,6 +152,33 @@ void TestFileLogSink() {
     INFRA_CHECK(!FileLogSink::Open(temporary.Path() / "missing" / "out.log"));
 }
 
+void TestFileLogSinkAllocationFailureDoesNotCreateOrModifyFiles() {
+    using namespace infra::observability;
+    TemporaryFile temporary;
+    infra::io::detail::FailNextOpenAllocationForTesting(
+        infra::io::detail::OpenAllocationPoint::file_log_sink);
+    const auto failed_new=FileLogSink::Open(temporary.Path());
+    INFRA_CHECK(!failed_new&&failed_new.error().code==infra::Errc::out_of_memory);
+    INFRA_CHECK(!std::filesystem::exists(temporary.Path()));
+
+    auto opened=FileLogSink::Open(temporary.Path());
+    INFRA_CHECK(opened);
+    INFRA_CHECK((*opened)->Write(LogLevel::info,"existing-data"));
+    INFRA_CHECK((*opened)->Flush());
+    opened->reset();
+    std::ifstream before_file(temporary.Path(),std::ios::binary);
+    const std::string before((std::istreambuf_iterator<char>(before_file)),std::istreambuf_iterator<char>());
+    before_file.close();
+
+    infra::io::detail::FailNextOpenAllocationForTesting(
+        infra::io::detail::OpenAllocationPoint::file_log_sink);
+    const auto failed_existing=FileLogSink::Open(temporary.Path());
+    INFRA_CHECK(!failed_existing&&failed_existing.error().code==infra::Errc::out_of_memory);
+    std::ifstream after_file(temporary.Path(),std::ios::binary);
+    const std::string after((std::istreambuf_iterator<char>(after_file)),std::istreambuf_iterator<char>());
+    INFRA_CHECK(after==before);
+}
+
 void TestCounterAndGauge() {
     using namespace infra::observability;
     Counter counter;
@@ -224,6 +252,7 @@ int main() {
         TestLoggerLevelAndCallbackFanout();
         TestLoggerConcurrentCallsAndExceptionContainment();
         TestFileLogSink();
+        TestFileLogSinkAllocationFailureDoesNotCreateOrModifyFiles();
         TestCounterAndGauge();
         TestHistogramBuckets();
         TestHistogramConcurrentObserve();

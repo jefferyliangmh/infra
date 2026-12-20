@@ -32,8 +32,8 @@ public:
     [[nodiscard]] virtual Status RemoveFile(
         const std::filesystem::path& path) = 0;
 
-    // 截断成功返回前会同步文件长度元数据；调用方仍须处理同步失败，且目录项变化需要另行同步目录。
-    // 将文件长度调整为 size；失败时文件可能已发生平台定义的部分效果，调用方应重新检查状态。
+    // 截断系统调用成功后即已改变文件长度；后续 fsync/FlushFileBuffers 失败时函数返回错误，
+    // 但不会回滚已完成的截断，掉电持久性也未知。调用方应重新检查文件内容/长度并按事务策略恢复。
     [[nodiscard]] virtual Status TruncateFile(
         const std::filesystem::path& path, std::uint64_t size) = 0;
 
