@@ -116,6 +116,7 @@ void TestProductionComposition(){
     std::vector<std::thread> threads;
     for(int t=0;t<4;++t)threads.emplace_back([&,t]{
         for(int n=0;n<256;++n){
+            const auto read_started = std::chrono::steady_clock::now();
             auto id=static_cast<std::size_t>((n*71+t*17)%count);
             auto k=Key(id);
             std::vector<std::byte> found;
@@ -139,7 +140,13 @@ void TestProductionComposition(){
             encoding::ByteReader vr(value);std::uint16_t ver=0;std::uint64_t rid=0,balance=0;std::uint32_t status=0;std::span<const std::byte> region,note;
             const auto expected_region = "region-" + std::to_string(id % 8u);
             if(!vr.ReadU16LE(&ver)||!vr.ReadU64LE(&rid)||!vr.ReadU64LE(&balance)||!vr.ReadVarint32(&status)||!vr.ReadLengthPrefixedBytes(32,&region)||!vr.ReadLengthPrefixedBytes(128,&note)||!vr.Empty()||ver!=1||rid!=id||balance!=90000+id*31||status!=id%7||region.size()!=expected_region.size()||std::string_view(reinterpret_cast<const char*>(region.data()),region.size())!=expected_region||note.size()!=64||std::string_view(reinterpret_cast<const char*>(note.data()),note.size())!=std::string(64,'A'))failures.fetch_add(1);
-            else{reads.Increment();latency.Observe(n+1);}
+            else{
+                reads.Increment();
+                const auto elapsed = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                    std::chrono::steady_clock::now() - read_started).count();
+                latency.Observe(elapsed > 0
+                    ? static_cast<std::uint64_t>(elapsed) : std::uint64_t{0});
+            }
         }
     });
     for(auto& t:threads)t.join();INFRA_CHECK(span->End());INFRA_CHECK(failures.load()==0);INFRA_CHECK(reads.Value()==1024);INFRA_CHECK(latency.Snapshot().count==1024);INFRA_CHECK(sink->calls.load()==1);
