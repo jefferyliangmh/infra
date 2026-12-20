@@ -45,6 +45,7 @@ using CodecResult = std::expected<Bytes, Error>;
 
 // 算法插件接口。ID 在注册表内唯一且注册后保持稳定；Compress/Decompress 可能被多个线程
 // 并发调用，因此实现应提供 const 线程安全语义，且不得依赖调用方传入缓冲区的长期存活。
+// 插件应通过 CodecResult 返回算法错误；若实现意外抛出标准或非标准异常，Registry 会捕获并转换为 codec_failure。
 class Codec {
 public:
     virtual ~Codec() = default;
