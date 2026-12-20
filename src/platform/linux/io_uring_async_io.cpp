@@ -1821,6 +1821,11 @@ private:
         }
 
         if (operation->kind == OperationKind::send_zc && send_zc_terminal) {
+            // Both the data CQE and required notification CQE have been consumed.
+            // The kernel no longer references the payload or socket; release both
+            // before making the terminal result visible to NativeAsyncIoRequest::Get().
+            operation->socket.reset();
+            operation->buffer = Buffer{};
             if (operation->send_zc_failure.has_value()) {
                 operation->write_completion.set_value(
                     std::unexpected(*operation->send_zc_failure));
