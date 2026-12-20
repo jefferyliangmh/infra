@@ -752,6 +752,10 @@ private:
             // Publish the result before releasing the admission slot. Shutdown
             // waits for pending_ to become empty and therefore cannot overtake
             // the actual flush or its completion publication.
+            // The completed request no longer needs the file HANDLE. Release this
+            // last operation-owned reference before waking Get(), so native file
+            // slots/handles are reusable when the completion result is observed.
+            operation->file.reset();
             operation->sync_completion.set_value(std::move(sync_result));
             {
                 std::lock_guard lock(mutex_);
@@ -770,12 +774,14 @@ private:
 
         if (failure.has_value()) {
             if (operation->kind == OperationKind::read) {
+                operation->file.reset();
                 operation->read_completion.set_value(
                     std::unexpected(*failure));
             } else {
                 if (operation->append_full_write && operation->completed != 0)
                     operation->file->UpdateSize(
                         operation->offset, operation->completed);
+                operation->file.reset();
                 operation->write_completion.set_value(
                     std::unexpected(*failure));
             }
@@ -785,14 +791,17 @@ private:
         if (operation->kind == OperationKind::read) {
             if (!succeeded && completion_error == ERROR_HANDLE_EOF) {
                 operation->buffer.Resize(0);
+                operation->file.reset();
                 operation->read_completion.set_value(
                     std::move(operation->buffer));
             } else if (bytes > operation->length) {
+                operation->file.reset();
                 operation->read_completion.set_value(
                     Fail(Errc::internal_error,
                          "IOCP returned an oversized read completion"));
             } else {
                 operation->buffer.Resize(bytes);
+                operation->file.reset();
                 operation->read_completion.set_value(
                     std::move(operation->buffer));
             }
@@ -800,6 +809,7 @@ private:
             const auto written = operation->append_full_write
                 ? operation->completed : static_cast<std::size_t>(bytes);
             operation->file->UpdateSize(operation->offset, written);
+            operation->file.reset();
             operation->write_completion.set_value(written);
         }
     }

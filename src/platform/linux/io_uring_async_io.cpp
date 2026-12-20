@@ -1827,13 +1827,16 @@ private:
 
         if (failure.has_value()) {
             if (operation->kind == OperationKind::read) {
+                operation->file.reset();
                 operation->read_completion.set_value(std::unexpected(*failure));
             } else if (operation->kind == OperationKind::write) {
                 if (operation->append_full_write && operation->completed != 0)
                     operation->file->UpdateSize(
                         operation->offset, operation->completed);
+                operation->file.reset();
                 operation->write_completion.set_value(std::unexpected(*failure));
             } else {
+                operation->file.reset();
                 operation->sync_completion.set_value(std::unexpected(*failure));
             }
             return;
@@ -1843,12 +1846,14 @@ private:
         case OperationKind::read: {
             const auto bytes = static_cast<std::size_t>(result);
             if (bytes > operation->length) {
+                operation->file.reset();
                 operation->read_completion.set_value(
                     Fail(Errc::internal_error,
                          "io_uring returned an oversized read completion"));
                 break;
             }
             operation->buffer.Resize(bytes);
+            operation->file.reset();
             operation->read_completion.set_value(std::move(operation->buffer));
             break;
         }
@@ -1856,10 +1861,12 @@ private:
             const auto bytes = operation->append_full_write
                 ? operation->completed : static_cast<std::size_t>(result);
             operation->file->UpdateSize(operation->offset, bytes);
+            operation->file.reset();
             operation->write_completion.set_value(bytes);
             break;
         }
         case OperationKind::sync:
+            operation->file.reset();
             operation->sync_completion.set_value(Status{});
             break;
         case OperationKind::recv_multishot:
