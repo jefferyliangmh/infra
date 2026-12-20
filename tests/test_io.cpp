@@ -319,6 +319,21 @@ void TestConcurrentAppendPerHandle() {
     INFRA_CHECK(std::all_of(data.begin(), data.end(), [](char value) { return value == 'x'; }));
 }
 
+#if defined(_WIN32)
+void TestWindowsCharacterDeviceIsRejected() {
+    infra::io::NativeFileSystem file_system;
+    const std::filesystem::path null_device{L"\\\\.\\NUL"};
+
+    const auto reader = file_system.OpenRead(null_device);
+    INFRA_CHECK(!reader &&
+                reader.error().code == infra::Errc::invalid_argument);
+    const auto writer = file_system.OpenWrite(
+        null_device, infra::io::WriteMode::truncate);
+    INFRA_CHECK(!writer &&
+                writer.error().code == infra::Errc::invalid_argument);
+}
+#endif
+
 void TestInvalidWriteModeIsRejectedWithoutMutation() {
     TemporaryDirectory temporary;
     infra::io::NativeFileSystem file_system;
@@ -381,6 +396,9 @@ int main() {
         TestPathOperationsAndDirectoryDurability();
         TestMissingFilesAndErrorPropagation();
         TestInvalidWriteModeIsRejectedWithoutMutation();
+#if defined(_WIN32)
+        TestWindowsCharacterDeviceIsRejected();
+#endif
 #if defined(__linux__)
         TestFifoOpenDoesNotBlockAndIsRejected();
 #endif

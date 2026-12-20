@@ -53,6 +53,31 @@ std::unexpected<Error> WindowsError(
                 std::error_code(static_cast<int>(value), std::system_category()));
 }
 
+// 只允许 regular disk file。GetFileType 先排除 pipe/character handle，再用 FileStandardInfo 排除目录。
+// 所有检查都在 OPEN_ALWAYS 打开后、任何可能截断内容的操作之前完成。
+Status ValidateRegularFileHandle(HANDLE handle, const char* operation) {
+    ::SetLastError(ERROR_SUCCESS);
+    const DWORD type = ::GetFileType(handle);
+    if (type == FILE_TYPE_UNKNOWN) {
+        const DWORD saved = ::GetLastError();
+        if (saved != ERROR_SUCCESS)
+            return WindowsError(operation, saved);
+        return Fail(Errc::invalid_argument, "path is not a regular disk file");
+    }
+    if (type != FILE_TYPE_DISK)
+        return Fail(Errc::invalid_argument, "path is not a regular disk file");
+
+    FILE_STANDARD_INFO info{};
+    if (!::GetFileInformationByHandleEx(
+            handle, FileStandardInfo, &info, sizeof(info))) {
+        const DWORD saved = ::GetLastError();
+        return WindowsError(operation, saved);
+    }
+    if (info.Directory)
+        return Fail(Errc::invalid_argument, "path is a directory, not a regular file");
+    return {};
+}
+
 // Windows 文件 API 使用有符号 64 位 LONGLONG 表示偏移；用减法检查长度避免加法溢出。
 bool ValidRange(std::uint64_t offset, std::size_t length) noexcept {
     const auto maximum = static_cast<std::uint64_t>(
@@ -266,6 +291,13 @@ Result<std::unique_ptr<IReadableFile>> NativeFileSystem::OpenRead(
         return WindowsError("CreateFileW read", path, saved);
     }
 
+    const Status regular_file =
+        ValidateRegularFileHandle(handle, "validate native read handle");
+    if (!regular_file) {
+        (void)::CloseHandle(handle);
+        return std::unexpected(regular_file.error());
+    }
+
     LARGE_INTEGER size{};
     if (!::GetFileSizeEx(handle, &size)) {
         const DWORD saved = ::GetLastError();
@@ -293,13 +325,21 @@ Result<std::unique_ptr<IWritableFile>> NativeFileSystem::OpenWrite(
     if (mode != WriteMode::truncate && mode != WriteMode::append) {
         return Fail(Errc::invalid_argument, "OpenWrite mode is invalid");
     }
-    const DWORD creation = mode == WriteMode::truncate ? CREATE_ALWAYS : OPEN_ALWAYS;
+    // 统一先以 OPEN_ALWAYS 非破坏性打开；确认是 regular disk file 后才按 mode 截断。
+    const DWORD creation = OPEN_ALWAYS;
     HANDLE handle = ::CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE,
         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
         creation, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (handle == INVALID_HANDLE_VALUE) {
         const DWORD saved = ::GetLastError();
         return WindowsError("CreateFileW write", path, saved);
+    }
+
+    const Status regular_file =
+        ValidateRegularFileHandle(handle, "validate native writable handle");
+    if (!regular_file) {
+        (void)::CloseHandle(handle);
+        return std::unexpected(regular_file.error());
     }
 
     LARGE_INTEGER size{};
@@ -311,6 +351,16 @@ Result<std::unique_ptr<IWritableFile>> NativeFileSystem::OpenWrite(
     if (size.QuadPart < 0) {
         (void)::CloseHandle(handle);
         return Fail(Errc::io_error, "Windows returned a negative file size");
+    }
+    if (mode == WriteMode::truncate) {
+        LARGE_INTEGER beginning{};
+        if (!::SetFilePointerEx(handle, beginning, nullptr, FILE_BEGIN) ||
+            !::SetEndOfFile(handle)) {
+            const DWORD saved = ::GetLastError();
+            (void)::CloseHandle(handle);
+            return WindowsError("truncate validated writable file", path, saved);
+        }
+        size.QuadPart = 0;
     }
     try {
         return std::unique_ptr<IWritableFile>{
