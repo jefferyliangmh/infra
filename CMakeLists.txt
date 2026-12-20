@@ -178,6 +178,7 @@ set_target_properties(infra_cache PROPERTIES EXPORT_NAME cache)
 target_include_directories(infra_cache INTERFACE
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
     $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>)
+target_link_libraries(infra_cache INTERFACE Threads::Threads)
 target_compile_features(infra_cache INTERFACE cxx_std_23)
 
 add_library(infra_containers INTERFACE)
@@ -186,6 +187,7 @@ set_target_properties(infra_containers PROPERTIES EXPORT_NAME containers)
 target_include_directories(infra_containers INTERFACE
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
     $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>)
+target_link_libraries(infra_containers INTERFACE Threads::Threads)
 target_compile_features(infra_containers INTERFACE cxx_std_23)
 
 add_library(infra_encoding INTERFACE)
@@ -202,6 +204,7 @@ set_target_properties(infra_compression PROPERTIES EXPORT_NAME compression)
 target_include_directories(infra_compression PUBLIC
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
     $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>)
+target_link_libraries(infra_compression PUBLIC Threads::Threads)
 target_compile_features(infra_compression PUBLIC cxx_std_23)
 set_target_properties(infra_compression PROPERTIES
     CXX_STANDARD 23 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
