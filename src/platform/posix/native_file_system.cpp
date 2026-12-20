@@ -360,10 +360,24 @@ Status NativeFileSystem::TruncateFile(
     if (size > static_cast<std::uint64_t>((std::numeric_limits<off_t>::max)())) {
         return Fail(Errc::out_of_range, "truncate size exceeds platform file-offset range");
     }
-    const int descriptor = ::open(path.c_str(), O_WRONLY | O_CLOEXEC);
+    // 非阻塞打开，避免 FIFO 在等待 reader 时挂起；随后对实际 descriptor 做 fstat，
+    // 必须确认是普通文件后才执行 ftruncate，不能仅凭路径预检查决定是否修改内容。
+    const int descriptor = ::open(
+        path.c_str(), O_WRONLY | O_CLOEXEC | O_NONBLOCK);
     if (descriptor < 0) {
         const int saved = errno;
         return PosixError("open truncate", path, saved);
+    }
+    struct stat info {};
+    if (::fstat(descriptor, &info) != 0) {
+        const int saved = errno;
+        (void)::close(descriptor);
+        return PosixError("fstat truncate target", path, saved);
+    }
+    if (!S_ISREG(info.st_mode) || info.st_size < 0) {
+        (void)::close(descriptor);
+        return Fail(Errc::invalid_argument,
+                    "TruncateFile requires a regular file");
     }
     if (::ftruncate(descriptor, static_cast<off_t>(size)) != 0) {
         const int saved = errno;

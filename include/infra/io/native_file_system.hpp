@@ -44,6 +44,7 @@ public:
         const std::filesystem::path& path) const override;
     [[nodiscard]] Status RemoveFile(
         const std::filesystem::path& path) override;
+    // 仅允许截断普通文件；实现必须在修改长度前验证实际打开的文件对象类型。
     [[nodiscard]] Status TruncateFile(
         const std::filesystem::path& path, std::uint64_t size) override;
     // 同卷原子替换仅提供命名空间可见性原子性；要获得目录项持久化，调用方须在成功后 SyncDirectory。

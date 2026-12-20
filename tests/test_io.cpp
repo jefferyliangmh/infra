@@ -16,7 +16,9 @@
 #include <vector>
 
 #if defined(__linux__)
+#include <fcntl.h>
 #include <sys/stat.h>
+#include <unistd.h>
 #endif
 
 namespace {
@@ -331,6 +333,9 @@ void TestWindowsCharacterDeviceIsRejected() {
         null_device, infra::io::WriteMode::truncate);
     INFRA_CHECK(!writer &&
                 writer.error().code == infra::Errc::invalid_argument);
+    const auto truncate = file_system.TruncateFile(null_device, 0);
+    INFRA_CHECK(!truncate &&
+                truncate.error().code == infra::Errc::invalid_argument);
 }
 #endif
 
@@ -365,6 +370,19 @@ void TestFifoOpenDoesNotBlockAndIsRejected() {
     const auto write_result = file_system.OpenWrite(fifo, infra::io::WriteMode::truncate);
     INFRA_CHECK(!write_result);
     INFRA_CHECK(write_result.error().code == infra::Errc::invalid_argument);
+
+    // 没有 reader 时 O_WRONLY|O_NONBLOCK 必须立即失败，不能像普通阻塞 open 一样等待对端。
+    const auto truncate_without_reader = file_system.TruncateFile(fifo, 0);
+    INFRA_CHECK(!truncate_without_reader);
+
+    // 保持一个非阻塞 reader 打开，使 write-only open 成功抵达 fstat 类型检查路径。
+    const int fifo_reader = ::open(
+        fifo.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+    INFRA_CHECK(fifo_reader >= 0);
+    const auto truncate_fifo = file_system.TruncateFile(fifo, 0);
+    INFRA_CHECK(!truncate_fifo &&
+                truncate_fifo.error().code == infra::Errc::invalid_argument);
+    (void)::close(fifo_reader);
 }
 #endif
 

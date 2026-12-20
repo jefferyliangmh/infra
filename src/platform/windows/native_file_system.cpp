@@ -418,6 +418,15 @@ Status NativeFileSystem::TruncateFile(
         return WindowsError("CreateFileW truncate", path, saved);
     }
 
+    // 先验证打开后的 HANDLE 是普通磁盘文件，拒绝字符设备/管道/目录，
+    // 再执行任何可能改变文件长度的操作。
+    const Status regular_file =
+        ValidateRegularFileHandle(handle, "validate truncate handle");
+    if (!regular_file) {
+        (void)::CloseHandle(handle);
+        return std::unexpected(regular_file.error());
+    }
+
     LARGE_INTEGER position{};
     position.QuadPart = static_cast<LONGLONG>(size);
     if (!::SetFilePointerEx(handle, position, nullptr, FILE_BEGIN) ||
