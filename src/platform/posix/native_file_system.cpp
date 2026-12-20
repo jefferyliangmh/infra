@@ -295,8 +295,9 @@ Result<std::unique_ptr<IWritableFile>> NativeFileSystem::OpenWrite(
     if (mode != WriteMode::truncate && mode != WriteMode::append) {
         return Fail(Errc::invalid_argument, "OpenWrite mode is invalid");
     }
-    int flags = O_CREAT | O_RDWR | O_CLOEXEC;
-    if (mode == WriteMode::truncate) flags |= O_TRUNC;
+    // 非阻塞打开可避免 FIFO 等特殊路径在类型校验前等待另一端；普通文件的读写语义不受 O_NONBLOCK 影响。
+    // 不能在 fstat 验证前使用 O_TRUNC，否则特殊文件可能在随后被拒绝前已产生副作用。
+    const int flags = O_CREAT | O_RDWR | O_CLOEXEC | O_NONBLOCK;
     const int descriptor = ::open(path.c_str(), flags, 0644);
     if (descriptor < 0) {
         const int saved = errno;
@@ -312,6 +313,15 @@ Result<std::unique_ptr<IWritableFile>> NativeFileSystem::OpenWrite(
     if (!S_ISREG(info.st_mode) || info.st_size < 0) {
         (void)::close(descriptor);
         return Fail(Errc::invalid_argument, "OpenWrite requires a regular file");
+    }
+    if (mode == WriteMode::truncate) {
+        // 只有确认 descriptor 指向 regular file 后才截断，避免拒绝特殊文件前先执行破坏性操作。
+        if (::ftruncate(descriptor, 0) != 0) {
+            const int saved = errno;
+            (void)::close(descriptor);
+            return PosixError("ftruncate after writable open", path, saved);
+        }
+        info.st_size = 0;
     }
     try {
         return std::unique_ptr<IWritableFile>{

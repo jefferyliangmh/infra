@@ -346,6 +346,10 @@ void TestFifoOpenDoesNotBlockAndIsRejected() {
     const auto result = file_system.OpenRead(fifo);
     INFRA_CHECK(!result);
     INFRA_CHECK(result.error().code == infra::Errc::invalid_argument);
+
+    const auto write_result = file_system.OpenWrite(fifo, infra::io::WriteMode::truncate);
+    INFRA_CHECK(!write_result);
+    INFRA_CHECK(write_result.error().code == infra::Errc::invalid_argument);
 }
 #endif
 
