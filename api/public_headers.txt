@@ -1,0 +1,32 @@
+# Public header manifest for the installable infra API.
+# Paths are relative to include/ and must match include/infra/**/*.hpp.
+infra/cache/sharded_lru_cache.hpp
+infra/codec/crc32c.hpp
+infra/compression/registry.hpp
+infra/concurrency/epoch_domain.hpp
+infra/concurrency/mpsc_queue.hpp
+infra/concurrency/snapshot_store.hpp
+infra/concurrency/thread_pool.hpp
+infra/containers/skip_list.hpp
+infra/core/buffer.hpp
+infra/core/byte_view.hpp
+infra/core/error.hpp
+infra/encoding/byte_codec.hpp
+infra/encoding/prefix_block.hpp
+infra/execution/rate_limiter.hpp
+infra/filter/bloom_filter.hpp
+infra/hash/xxh64.hpp
+infra/io/async_io_service.hpp
+infra/io/directory_access.hpp
+infra/io/file.hpp
+infra/io/file_access.hpp
+infra/io/file_lock.hpp
+infra/io/file_operations.hpp
+infra/io/native_async_io_service.hpp
+infra/io/native_file_system.hpp
+infra/io/write_mode.hpp
+infra/memory/arena.hpp
+infra/observability/logger.hpp
+infra/observability/metrics.hpp
+infra/observability/trace_context.hpp
+infra/observability/tracing.hpp

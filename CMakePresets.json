@@ -1,0 +1,70 @@
+{
+  "version": 6,
+  "cmakeMinimumRequired": { "major": 3, "minor": 25, "patch": 0 },
+  "configurePresets": [
+    {
+      "name": "base",
+      "hidden": true,
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/out/build/${presetName}",
+      "cacheVariables": {
+        "INFRA_BUILD_TESTS": "ON",
+        "INFRA_BUILD_EXAMPLES": "ON",
+        "CMAKE_CXX_STANDARD": "23"
+      }
+    },
+    {
+      "name": "dev-gcc",
+      "inherits": "base",
+      "cacheVariables": { "CMAKE_CXX_COMPILER": "g++", "CMAKE_BUILD_TYPE": "Debug" }
+    },
+    {
+      "name": "dev-clang",
+      "inherits": "base",
+      "cacheVariables": { "CMAKE_CXX_COMPILER": "clang++", "CMAKE_BUILD_TYPE": "Debug" }
+    },
+    {
+      "name": "asan",
+      "inherits": "dev-gcc",
+      "cacheVariables": { "INFRA_ENABLE_ASAN_UBSAN": "ON" }
+    },
+    {
+      "name": "tsan",
+      "inherits": "dev-gcc",
+      "cacheVariables": { "INFRA_ENABLE_TSAN": "ON" }
+    },
+    {
+      "name": "analysis",
+      "inherits": "dev-clang",
+      "cacheVariables": {
+        "CMAKE_EXPORT_COMPILE_COMMANDS": "ON",
+        "INFRA_ENABLE_CLANG_TIDY": "ON"
+      }
+    },
+    {
+      "name": "benchmarks",
+      "inherits": "dev-gcc",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "INFRA_BUILD_TESTS": "OFF",
+        "INFRA_BUILD_EXAMPLES": "OFF",
+        "INFRA_BUILD_BENCHMARKS": "ON"
+      }
+    }
+  ],
+  "buildPresets": [
+    { "name": "dev-gcc", "configurePreset": "dev-gcc" },
+    { "name": "dev-clang", "configurePreset": "dev-clang" },
+    { "name": "asan", "configurePreset": "asan" },
+    { "name": "tsan", "configurePreset": "tsan" },
+    { "name": "analysis", "configurePreset": "analysis" },
+    { "name": "benchmarks", "configurePreset": "benchmarks" }
+  ],
+  "testPresets": [
+    { "name": "dev-gcc", "configurePreset": "dev-gcc", "output": { "outputOnFailure": true } },
+    { "name": "dev-clang", "configurePreset": "dev-clang", "output": { "outputOnFailure": true } },
+    { "name": "asan", "configurePreset": "asan", "output": { "outputOnFailure": true } },
+    { "name": "tsan", "configurePreset": "tsan", "output": { "outputOnFailure": true } },
+    { "name": "analysis", "configurePreset": "analysis", "output": { "outputOnFailure": true } }
+  ]
+}
