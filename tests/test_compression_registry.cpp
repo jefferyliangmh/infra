@@ -194,12 +194,13 @@ int main() {
 
     auto throwing_codec = std::make_shared<ThrowingCodec>();
     CHECK(registry.Register(throwing_codec));
-    auto throwing_compress = registry.Compress("throwing", noise);
+    auto throwing_compress = registry.Compress(
+        "throwing", std::span<const std::byte>{});
     CHECK(!throwing_compress &&
           throwing_compress.error().code == ErrorCode::codec_failure &&
           throwing_compress.error().message == "codec compression threw");
     auto throwing_decompress = registry.Decompress(
-        "throwing", noise, std::nullopt, 1024);
+        "throwing", std::span<const std::byte>{}, std::nullopt, 1024);
     CHECK(!throwing_decompress &&
           throwing_decompress.error().code == ErrorCode::codec_failure &&
           throwing_decompress.error().message ==
