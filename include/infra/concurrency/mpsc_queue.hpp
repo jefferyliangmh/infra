@@ -49,8 +49,14 @@ class BoundedMpscQueue final {
         std::atomic<std::uint64_t> sequence{0};
         alignas(T) std::byte storage[sizeof(T)];
 
+        // 仅提供原始未构造存储的地址，专供 placement construction 使用；此时不能调用 std::launder。
+        [[nodiscard]] T* Storage() noexcept {
+            return reinterpret_cast<T*>(storage);
+        }
+
+        // 只有 sequence 已发布或由唯一消费者确认对象存活后才调用，满足 std::launder 的对象生命周期前提。
         [[nodiscard]] T* Value() noexcept {
-            return std::launder(reinterpret_cast<T*>(storage));
+            return std::launder(Storage());
         }
     };
 
@@ -115,7 +121,7 @@ public:
             }
         }
 
-        std::construct_at(cell->Value(), std::forward<Args>(args)...);
+        std::construct_at(cell->Storage(), std::forward<Args>(args)...);
         cell->sequence.store(position + 1, std::memory_order_release);
         return {};
     }
