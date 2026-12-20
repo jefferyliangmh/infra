@@ -99,7 +99,9 @@ The GitHub repository currently exposes an active ruleset, ID `29976854`, with d
 - required Linux io_uring native integration
 - Linux GCC, Linux Clang, and Windows MSVC API compatibility jobs
 
-The required-check policy does not require the PR branch to be strictly up to date with its base. The ruleset API response also returns the ref include expression for the release-branch pattern as a combined literal string rather than separately normalized patterns. The default branch is covered by `~DEFAULT_BRANCH`; an administrator should verify the intended `releases/*` match in the GitHub Rulesets UI before relying on that rule for release branches. The available integration can read rulesets but cannot update them, so this report does not claim that the release-pattern expression was corrected.
+The required-check policy does not require the PR branch to be strictly up to date with its base. The ruleset also currently sets `required_approving_review_count` to 0, has no required reviewers, and does not require CODEOWNERS review; therefore it does not enforce independent approval before a PR is merged. A repository administrator should set an explicit approval threshold appropriate to the release policy.
+
+The ruleset API response also returns the ref include expression for the release-branch pattern as a combined literal string rather than separately normalized patterns. The default branch is covered by `~DEFAULT_BRANCH`; an administrator should verify the intended `releases/*` match in the GitHub Rulesets UI before relying on that rule for release branches. The available integration can read rulesets but cannot update them, so this report does not claim that the release-pattern expression was corrected.
 
 PR #24 is intentionally left Draft and unmerged.
 
@@ -125,7 +127,8 @@ The following cannot honestly be marked complete from a generic hosted CI run:
 3. Controlled ENOSPC/EIO, short writes, read-only remount, device removal, and resource exhaustion on representative deployment environments.
 4. Signed release provenance, SBOM, pinned third-party Action SHAs, and artifact-source audit.
 5. Business-specific throughput, P50/P95/P99, CPU, RSS, queue-depth, failure-rate, and recovery-time baselines.
-6. Administrator verification/correction of the release-branch ruleset pattern described above.
+6. Configure a non-zero independent PR approval requirement appropriate to the repository's release policy.
+7. Administrator verification/correction of the release-branch ruleset pattern described above.
 
 These are explicit deployment/repository administration gates, not missing code that can safely be simulated or falsely certified by this change.
 
