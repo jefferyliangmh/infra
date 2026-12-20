@@ -148,6 +148,9 @@ void TestRegisteredResources(bool require_native) {
     auto sync = service->Sync(writer);
     INFRA_CHECK(sync);
     INFRA_CHECK(sync->Get());
+    // A completed Sync must have released both its HANDLE reference and admission slot
+    // before Get() makes the terminal result observable.
+    INFRA_CHECK(service->InFlight() == 0);
 
     auto reader_result = service->OpenRead(path);
     INFRA_CHECK(reader_result);

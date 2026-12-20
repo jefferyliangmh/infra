@@ -755,14 +755,9 @@ private:
                     "FlushFileBuffers native async sync", saved);
             }
 
-            // Publish the result before releasing the admission slot. Shutdown
-            // waits for pending_ to become empty and therefore cannot overtake
-            // the actual flush or its completion publication.
             // The completed request no longer needs the file HANDLE. Release this
-            // last operation-owned reference before waking Get(), so native file
-            // slots/handles are reusable when the completion result is observed.
+            // last operation-owned reference before making the terminal result visible.
             operation->file.reset();
-            operation->sync_completion.set_value(std::move(sync_result));
             {
                 std::lock_guard lock(mutex_);
                 const auto found = pending_.find(overlapped);
@@ -771,6 +766,10 @@ private:
                     in_flight_.fetch_sub(1, std::memory_order_relaxed);
                 }
             }
+            // Get() may now return: the file HANDLE and admission slot are reusable.
+            // Shutdown joins every worker, so it cannot return while this handler is
+            // still publishing the completion result.
+            operation->sync_completion.set_value(std::move(sync_result));
             pending_changed_.notify_all();
             return;
         }
