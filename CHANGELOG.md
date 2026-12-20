@@ -6,6 +6,8 @@ project version and tagged as `vX.Y.Z`.
 
 ## [Unreleased]
 
+## [0.1.0] - 2026-12-20
+
 ### Added
 
 - Add the P10 final production-readiness review, including native async request ownership semantics and expanded compile-time API contract assertions.
