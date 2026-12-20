@@ -208,6 +208,7 @@ void TestRegisteredResources(bool require_native) {
         second_path, infra::io::WriteMode::truncate);
     INFRA_CHECK(!table_full &&
                 table_full.error().code == infra::Errc::queue_full);
+    INFRA_CHECK(!std::filesystem::exists(second_path));
     first_file.reset();
 
     auto reused_slot_result = slot_service->OpenWrite(

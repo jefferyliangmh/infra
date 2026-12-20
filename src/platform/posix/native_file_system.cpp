@@ -232,7 +232,9 @@ private:
 // flock 锁句柄 RAII。descriptor 本身也是锁对象生命周期的一部分，不能在 Unlock 前关闭或删除 lock file。
 class PosixFileLock final : public IFileLock {
 public:
+    PosixFileLock() noexcept = default;
     explicit PosixFileLock(int descriptor) noexcept : descriptor_(descriptor) {}
+    void AdoptDescriptor(int descriptor) noexcept { descriptor_ = descriptor; }
     ~PosixFileLock() override { try { (void)Release(); } catch (...) {} }
 
     Status Release() override {
@@ -252,7 +254,7 @@ public:
     }
 
 private:
-    int descriptor_;
+    int descriptor_{-1};
 };
 
 Result<std::uint64_t> StatFileSize(const std::filesystem::path& path) {
@@ -487,22 +489,29 @@ if (saved == EINVAL) return DirectorySyncResult::not_supported;
 Result<std::unique_ptr<IFileLock>> NativeFileSystem::AcquireExclusive(
     const std::filesystem::path& lock_path) {
     if (lock_path.empty()) return Fail(Errc::invalid_argument, "lock path is empty");
-    const int descriptor = ::open(lock_path.c_str(), O_CREAT | O_RDWR | O_CLOEXEC, 0644);
+    // 先分配 RAII 所有者，再创建锁文件；OOM 不应遗留一个新锁文件。
+    std::unique_ptr<PosixFileLock> staged_lock;
+    if (detail::ConsumeOpenAllocationFailure(
+            detail::OpenAllocationPoint::file_lock_wrapper))
+        return Fail(Errc::out_of_memory, "injected file lock wrapper allocation failure");
+    try {
+        staged_lock = std::make_unique<PosixFileLock>();
+    } catch (const std::bad_alloc&) {
+        return Fail(Errc::out_of_memory, "file lock wrapper allocation failed");
+    }
+
+    const int descriptor = ::open(
+        lock_path.c_str(), O_CREAT | O_RDWR | O_CLOEXEC, 0644);
     if (descriptor < 0) {
         const int saved = errno;
         return PosixError("open lock file", lock_path, saved);
     }
+    staged_lock->AdoptDescriptor(descriptor);
     if (::flock(descriptor, LOCK_EX | LOCK_NB) != 0) {
         const int saved = errno;
-        (void)::close(descriptor);
         return PosixError("flock acquire", lock_path, saved);
     }
-    try {
-        return std::unique_ptr<IFileLock>{std::make_unique<PosixFileLock>(descriptor)};
-    } catch (...) {
-        (void)::close(descriptor);
-        throw;
-    }
+    return std::unique_ptr<IFileLock>{std::move(staged_lock)};
 }
 
 } // namespace infra::io

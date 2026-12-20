@@ -242,7 +242,9 @@ private:
 // 基于 LockFileEx 的跨进程锁。OVERLAPPED 是锁请求/释放所使用的稳定状态，需与句柄一起保留。
 class WindowsFileLock final : public IFileLock {
 public:
+    WindowsFileLock() noexcept = default;
     explicit WindowsFileLock(HANDLE handle) noexcept : handle_(handle) {}
+    void AdoptHandle(HANDLE handle) noexcept { handle_ = handle; }
     ~WindowsFileLock() override { try { (void)Release(); } catch (...) {} }
 
     Status Lock() {
@@ -536,6 +538,17 @@ Result<DirectorySyncResult> NativeFileSystem::SyncDirectory(
 Result<std::unique_ptr<IFileLock>> NativeFileSystem::AcquireExclusive(
     const std::filesystem::path& lock_path) {
     if (lock_path.empty()) return Fail(Errc::invalid_argument, "lock path is empty");
+    // 先分配 RAII 所有者，再创建锁文件/申请 LockFileEx，避免 OOM 时留下新锁文件。
+    std::unique_ptr<WindowsFileLock> staged_lock;
+    if (detail::ConsumeOpenAllocationFailure(
+            detail::OpenAllocationPoint::file_lock_wrapper))
+        return Fail(Errc::out_of_memory, "injected file lock wrapper allocation failure");
+    try {
+        staged_lock = std::make_unique<WindowsFileLock>();
+    } catch (const std::bad_alloc&) {
+        return Fail(Errc::out_of_memory, "file lock wrapper allocation failed");
+    }
+
     HANDLE handle = ::CreateFileW(lock_path.c_str(), GENERIC_READ | GENERIC_WRITE,
         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
         OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
@@ -543,17 +556,11 @@ Result<std::unique_ptr<IFileLock>> NativeFileSystem::AcquireExclusive(
         const DWORD saved = ::GetLastError();
         return WindowsError("CreateFileW lock", lock_path, saved);
     }
+    staged_lock->AdoptHandle(handle);
 
-    std::unique_ptr<WindowsFileLock> lock;
-    try {
-        lock = std::make_unique<WindowsFileLock>(handle);
-    } catch (...) {
-        (void)::CloseHandle(handle);
-        throw;
-    }
-    const Status status = lock->Lock();
+    const Status status = staged_lock->Lock();
     if (!status) return std::unexpected(status.error());
-    return std::unique_ptr<IFileLock>{std::move(lock)};
+    return std::unique_ptr<IFileLock>{std::move(staged_lock)};
 }
 
 } // namespace infra::io

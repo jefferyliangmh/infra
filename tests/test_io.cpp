@@ -481,6 +481,19 @@ void TestFifoOpenDoesNotBlockAndIsRejected() {
 }
 #endif
 
+void TestFileLockAllocationFailureDoesNotCreateLockFile() {
+    TemporaryDirectory temporary;
+    infra::io::NativeFileSystem fs;
+    const auto lock_path = temporary.Path() / "LOCK-oom";
+
+    infra::io::detail::FailNextOpenAllocationForTesting(
+        infra::io::detail::OpenAllocationPoint::file_lock_wrapper);
+    const auto failed = fs.AcquireExclusive(lock_path);
+    INFRA_CHECK(!failed && failed.error().code == infra::Errc::out_of_memory);
+    const auto exists = fs.Exists(lock_path);
+    INFRA_CHECK(exists && !*exists);
+}
+
 void TestInterprocessLockContract() {
     TemporaryDirectory temporary;
     infra::io::NativeFileSystem file_system;
@@ -518,6 +531,7 @@ int main() {
         TestFifoOpenDoesNotBlockAndIsRejected();
 #endif
         TestConcurrentAppendPerHandle();
+        TestFileLockAllocationFailureDoesNotCreateLockFile();
         TestInterprocessLockContract();
         std::cout << "infra_io_tests: PASS\n";
         return 0;

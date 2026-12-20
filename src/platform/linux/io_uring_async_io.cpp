@@ -427,6 +427,12 @@ public:
 
         std::lock_guard lock(mutex_);
         if(stopping_) return Fail(Errc::closed,"io_uring service is shutting down");
+        // 固定文件表容量是提交前即可确定的条件；先检查，避免表满时 O_CREAT 留下空文件。
+        if (fixed_files_registered_ &&
+            std::find(registered_files_.begin(), registered_files_.end(), -1) ==
+                registered_files_.end()) {
+            return Fail(Errc::queue_full, "io_uring fixed-file table is full");
+        }
         const int fd=::open(path.c_str(),O_CREAT|O_RDWR|O_CLOEXEC|O_NONBLOCK,0644);
         if(fd<0) { const int e=errno; return LinuxError("open native async write file",e); }
         struct stat info{};
