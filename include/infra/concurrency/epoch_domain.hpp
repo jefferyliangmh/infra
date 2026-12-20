@@ -206,6 +206,7 @@ class EpochParticipant;
 
 // 读侧临界区的 RAII 令牌。Guard 不拥有 Participant，只保存其地址，因此 Participant
 // 必须比所有 Guard 活得更久；同一 Participant 可嵌套 Guard，只有最外层退出才宣布静默。
+// Guard 只能在 Participant 的所有者线程内移动和销毁；跨线程转移后退出会触发线程亲和检查并终止进程。
 class EpochGuard final {
 public:
     EpochGuard() noexcept = default;
@@ -228,7 +229,8 @@ private:
 };
 
 // 一个 Participant 固定绑定注册它的线程，不可跨线程共享或并发调用。每个读线程应单独注册；
-// 移动仅允许在未持有 Guard 时进行，违反时实现以 terminate 防止 Slot 状态被破坏。
+// 移动构造/赋值仅允许在原所有者线程内且双方都未持有 Guard 时进行。即使 depth 为 0，也不能把 Participant 移交给另一个线程；
+// 违规移动或在仍有 Guard 时销毁/覆盖 Participant 会 terminate，防止 Slot 被错误地提前宣布静默。
 class EpochParticipant final {
 public:
     EpochParticipant(const EpochParticipant&) = delete;
