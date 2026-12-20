@@ -21,6 +21,7 @@
 #include <optional>
 #include <shared_mutex>
 #include <stdexcept>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -28,13 +29,18 @@ namespace infra::containers {
 
 // 通用有序跳表。Find/Snapshot 使用共享锁；Insert/Erase/Clear 使用独占锁，因此允许并发读，写操作串行。
 // Compare 必须满足严格弱序，且 const 调用可并发；比较器在列表锁内运行，不得重入本表。
-// 比较器、Key/Value 的构造/复制/析构以及 memory_resource 回调均不得重入本表，否则会死锁。
+// 比较器、Key/Value 的构造/复制以及 memory_resource 回调均不得重入本表，否则会死锁；Key/Value 析构必须 noexcept。
+// 节点回收在 Erase/Clear 解锁后执行，容器析构时也会销毁所有元素；可抛析构会破坏 noexcept 回收路径。
 // memory_resource 必须比 SkipList 活得更久；本表单独串行化对 resource 的分配/释放，
 // 但同一 resource 被其他对象共享时，外部仍须负责同步。本容器不承诺 lock-free/wait-free。
 template <class Key, class Value, class Compare = std::less<Key>,
           std::size_t MaxHeight = 16>
 class SkipList final {
     static_assert(MaxHeight > 0);
+    static_assert(std::is_nothrow_destructible_v<Key>,
+                  "SkipList keys must be nothrow destructible");
+    static_assert(std::is_nothrow_destructible_v<Value>,
+                  "SkipList values must be nothrow destructible");
 
     struct Node {
         template <class K, class V>
