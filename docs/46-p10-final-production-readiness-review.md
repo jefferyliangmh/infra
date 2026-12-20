@@ -107,7 +107,7 @@ PR #24 is intentionally left Draft and unmerged.
 
 ## 8. Validation evidence
 
-The workflows pin their third-party Actions by full commit SHA: `actions/checkout` v7.0.1, `actions/upload-artifact` v7.0.2, and `actions/download-artifact` v8.0.2. Any future Action update should be reviewed as a dependency change and pinned to the audited release commit.
+All six files under `.github/workflows/` now pin their third-party Actions by full commit SHA: `actions/checkout` v7.0.1, `actions/upload-artifact` v7.0.2, and `actions/download-artifact` v8.0.2. Any future Action update should be reviewed as a dependency change and pinned to the audited release commit.
 
 The P9 baseline `c9a81561c171d49c0e1c4afd1445449c46a53318` had successful final-SHA workflows for:
 
