@@ -36,7 +36,7 @@ public:
     [[nodiscard]] std::uint64_t Value() const noexcept {
         return value_.load(std::memory_order_relaxed);
     }
-    // 清空所有桶及 count/sum；必须确保没有并发 Observe，否则本次重置可能丢失采样。
+    // 清零当前计数。必须确保没有并发 Increment，否则与 Reset 交错的增量可能被清零覆盖。
     void Reset() noexcept {
         value_.store(0, std::memory_order_relaxed);
     }
