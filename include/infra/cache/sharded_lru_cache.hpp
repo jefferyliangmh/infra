@@ -148,7 +148,7 @@ public:
             // 如果此处键复制、Hash、KeyEqual 或容器分配失败，已有条目尚未淘汰，
             // 候选 LRU 节点仍由局部变量管理，异常退出后可安全回收。
             const auto previous_bucket_count = shard.entries.bucket_count();
-            EntryMap::iterator inserted_position;
+            typename EntryMap::iterator inserted_position;
             bool inserted = false;
             try {
                 const auto result =
