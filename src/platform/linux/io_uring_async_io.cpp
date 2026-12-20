@@ -235,7 +235,9 @@ public:
     [[nodiscard]] bool CanWrite() const noexcept override { return writable_; }
 
     void UpdateSize(std::uint64_t offset, std::size_t written) noexcept {
-        if (written > (std::numeric_limits<std::uint64_t>::max)() - offset)
+        // A zero-byte completion has no committed prefix; its offset must not enlarge the logical file size.
+        if (written == 0 ||
+            written > (std::numeric_limits<std::uint64_t>::max)() - offset)
             return;
         const auto candidate = offset + static_cast<std::uint64_t>(written);
         AdvanceMaximum(size_, candidate);
