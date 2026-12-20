@@ -13,6 +13,7 @@
 #include "infra/compression/registry.hpp"
 
 #include <mutex>
+#include <new>
 #include <exception>
 #include <utility>
 
@@ -56,19 +57,32 @@ std::expected<void, Error> Registry::Register(std::shared_ptr<const Codec> codec
     if (!codec)
         return std::unexpected(Error{ErrorCode::invalid_argument,
                                      "codec and non-empty codec id are required"});
-    const std::string id(codec->Id());
+
+    std::string id;
+    try {
+        id.assign(codec->Id());
+    } catch (const std::bad_alloc&) {
+        return std::unexpected(Error{
+            ErrorCode::codec_failure, "codec registration ID allocation failed"});
+    }
     if (id.empty())
         return std::unexpected(Error{ErrorCode::invalid_argument,
                                      "codec and non-empty codec id are required"});
     if (id == "none")
         return std::unexpected(Error{ErrorCode::invalid_argument,
                                      "codec id 'none' is reserved"});
-    std::unique_lock lock(mutex_);
-    if (codecs_.contains(id))
-        return std::unexpected(Error{ErrorCode::duplicate_codec,
-                                     "codec id is already registered"});
-    codecs_.emplace(id, std::move(codec));
-    return {};
+
+    try {
+        std::unique_lock lock(mutex_);
+        if (codecs_.contains(id))
+            return std::unexpected(Error{ErrorCode::duplicate_codec,
+                                         "codec id is already registered"});
+        codecs_.emplace(std::move(id), std::move(codec));
+        return {};
+    } catch (const std::bad_alloc&) {
+        return std::unexpected(Error{
+            ErrorCode::codec_failure, "codec registration allocation failed"});
+    }
 }
 
 bool Registry::Contains(std::string_view codec_id) const {
@@ -79,7 +93,7 @@ bool Registry::Contains(std::string_view codec_id) const {
 // 算法执行不需要继续持有注册表锁，避免慢插件阻塞其他注册表访问。
 std::shared_ptr<const Codec> Registry::FindCodec(std::string_view codec_id) const {
     std::shared_lock lock(mutex_);
-    const auto it = codecs_.find(std::string(codec_id));
+    const auto it = codecs_.find(codec_id);
     return it == codecs_.end() ? nullptr : it->second;
 }
 
