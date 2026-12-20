@@ -111,8 +111,8 @@ private:
     int fixed_slot_{-1};
 };
 
-// 对应用层暴露的 multishot 队列状态。内核 buffer ID 与拥有型 Buffer 一一对应：
-// CQE 到达后先复制为 Buffer，再入队；只有 Next 将 Buffer 移交给调用方后才把槽位重新交给内核。
+// 对应用层暴露的 multishot 队列状态。CQE 到达后先把 provided buffer 复制成独立拥有型 Buffer，再入队；
+// Next 取出该副本时即可归还内核槽位，返回给应用的 Buffer 不再依赖 provided-buffer pool 的内存。
 class LinuxReadStreamState final
     : public NativeAsyncReadStreamState,
       public std::enable_shared_from_this<LinuxReadStreamState> {
@@ -158,8 +158,8 @@ public:
         finished_ = true;
         changed_.notify_all();
     }
-    // 队列在接收线程与应用消费者之间传递消息所有权。deque 分配可能失败，因此捕获异常并将流置为终态；
-    // 不能丢弃 buffer_id 后继续运行，否则对应 provided slot 永远无法安全回收。
+    // 队列保存的是从 provided buffer 复制出的拥有型 Buffer。deque 分配可能失败，因此捕获异常并终结应用流；
+    // 调用方仍必须取消活动 multishot，并保留 pool，直到原始终态 CQE 到达后才能释放内核缓冲区。
     [[nodiscard]] bool Enqueue(Buffer buffer, unsigned id) noexcept {
         try {
             std::lock_guard lock(mutex_);
@@ -890,32 +890,34 @@ public:
         }
     }
 
+    // 调用方持有 mutex_。循环提交到 SQ ring 中的全部待提交项，避免正值的短提交
+    // 被误认为 cancel SQE 已送入内核；SQPOLL 下 submit 返回值本身也不代表 kernel 已消费全部条目。
+    [[nodiscard]] Status SubmitPendingSqesLocked(const char* operation) {
+        while (::io_uring_sq_ready(&ring_) != 0) {
+            const int submitted = ::io_uring_submit(&ring_);
+            if (submitted == -EINTR) continue;
+            if (submitted < 0)
+                return LinuxError(operation, -submitted);
+            if (submitted == 0) std::this_thread::yield();
+        }
+        return {};
+    }
+
     // 调用方持有 mutex_。取消 CQE 只确认 cancel 请求本身，不代表原始 multishot 已停止；
     // pool 仍必须保留到原始 user_data 对应的终态 CQE。
     [[nodiscard]] Status SubmitMultishotCancelLocked(std::uint64_t id) {
         io_uring_sqe* sqe = ::io_uring_get_sqe(&ring_);
         while (sqe == nullptr) {
-            int submitted = 0;
-            do {
-                submitted = ::io_uring_submit(&ring_);
-                if (submitted == 0) std::this_thread::yield();
-            } while (submitted == 0 || submitted == -EINTR);
-            if (submitted < 0)
-                return LinuxError("submit pending SQEs before multishot cancellation",
-                                  -submitted);
+            const Status flushed = SubmitPendingSqesLocked(
+                "submit pending SQEs before multishot cancellation");
+            if (!flushed) return flushed;
             sqe = ::io_uring_get_sqe(&ring_);
+            if (sqe == nullptr) std::this_thread::yield();
         }
 
         ::io_uring_prep_cancel64(sqe, id, 0);
         sqe->user_data = id | kCancelBit;
-        int submitted = 0;
-        do {
-            submitted = ::io_uring_submit(&ring_);
-            if (submitted == 0) std::this_thread::yield();
-        } while (submitted == 0 || submitted == -EINTR);
-        if (submitted < 0)
-            return LinuxError("submit multishot cancellation", -submitted);
-        return {};
+        return SubmitPendingSqesLocked("submit multishot cancellation");
     }
 
     // Cancel 只提交针对原始 multishot user_data 的异步取消请求，不在这里注销 buffer ring。
@@ -1215,29 +1217,20 @@ private:
             if (operation->kind != OperationKind::recv_multishot) continue;
             io_uring_sqe* sqe = ::io_uring_get_sqe(&ring_);
             while (sqe == nullptr) {
-                int submitted = 0;
-                do {
-                    submitted = ::io_uring_submit(&ring_);
-                    if (submitted == 0) std::this_thread::yield();
-                } while (submitted == 0 || submitted == -EINTR);
-                if (submitted < 0)
-                    return LinuxError("submit pending SQEs before multishot shutdown cancellation",
-                                      -submitted);
+                const Status flushed = SubmitPendingSqesLocked(
+                    "submit pending SQEs before multishot shutdown cancellation");
+                if (!flushed) return flushed;
                 sqe = ::io_uring_get_sqe(&ring_);
+                if (sqe == nullptr) std::this_thread::yield();
             }
             ::io_uring_prep_cancel64(sqe, id, 0);
             sqe->user_data = id | kCancelBit;
             queued = true;
         }
         if (queued) {
-            int submitted = 0;
-            do {
-                submitted = ::io_uring_submit(&ring_);
-                if (submitted == 0) std::this_thread::yield();
-            } while (submitted == 0 || submitted == -EINTR);
-            if (submitted < 0)
-                return LinuxError("submit multishot shutdown cancellations",
-                                  -submitted);
+            const Status submitted = SubmitPendingSqesLocked(
+                "submit multishot shutdown cancellations");
+            if (!submitted) return submitted;
         }
         return {};
     }
