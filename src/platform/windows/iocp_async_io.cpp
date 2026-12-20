@@ -19,6 +19,7 @@
 #endif
 #include "native_async_io_backend.hpp"
 #include "open_failure_injection.hpp"
+#include "open_failure_injection.hpp"
 
 #include <Windows.h>
 
@@ -209,24 +210,22 @@ public:
             for (auto& batch : completion_batches_)
                 batch.resize(completion_batch_size_);
             workers_.reserve(completion_threads_);
-            for (std::size_t index = 0; index < completion_threads_; ++index)
+            for (std::size_t index = 0; index < completion_threads_; ++index) {
                 workers_.emplace_back([this, index] { Complete(index); });
+                // Test-only failpoint: exercise cleanup after at least one worker is live.
+                if (index == 0 && detail::ConsumeOpenAllocationFailure(
+                        detail::OpenAllocationPoint::iocp_worker_start_after_first)) {
+                    StopWorkersAfterInitializationFailure();
+                    return Fail(Errc::construction_failed,
+                                "injected IOCP worker startup failure");
+                }
+            }
         } catch (const std::system_error& error) {
-            for (std::size_t i = 0; i < workers_.size(); ++i)
-                (void)::PostQueuedCompletionStatus(port_, 0, kStopKey, nullptr);
-            for (auto& worker : workers_)
-                if (worker.joinable()) worker.join();
-            (void)::CloseHandle(port_);
-            port_ = nullptr;
+            StopWorkersAfterInitializationFailure();
             return Fail(Errc::construction_failed,
                         "failed to start IOCP completion workers", error.code());
         } catch (const std::bad_alloc&) {
-            for (std::size_t i = 0; i < workers_.size(); ++i)
-                (void)::PostQueuedCompletionStatus(port_, 0, kStopKey, nullptr);
-            for (auto& worker : workers_)
-                if (worker.joinable()) worker.join();
-            (void)::CloseHandle(port_);
-            port_ = nullptr;
+            StopWorkersAfterInitializationFailure();
             return Fail(Errc::out_of_memory,
                         "IOCP worker allocation failed");
         }
@@ -450,6 +449,41 @@ public:
     }
 
 private:
+    // 初始化失败时没有已接收的业务请求；停止已启动 worker、回收 port，并把 backend 置为
+    // 可安全再次 Shutdown/析构的终态。若 stop packet 无法投递，关闭 port 唤醒阻塞的 worker。
+    void StopWorkersAfterInitializationFailure() noexcept {
+        bool stop_packet_failed = false;
+        if (port_ != nullptr) {
+            for (std::size_t index = 0; index < workers_.size(); ++index) {
+                if (!::PostQueuedCompletionStatus(port_, 0, kStopKey, nullptr)) {
+                    stop_packet_failed = true;
+                    break;
+                }
+            }
+        } else {
+            stop_packet_failed = !workers_.empty();
+        }
+
+        if (stop_packet_failed && port_ != nullptr) {
+            (void)::CloseHandle(port_);
+            port_ = nullptr;
+        }
+
+        for (auto& worker : workers_)
+            if (worker.joinable()) worker.join();
+        workers_.clear();
+
+        if (port_ != nullptr) {
+            (void)::CloseHandle(port_);
+            port_ = nullptr;
+        }
+        {
+            std::lock_guard lock(mutex_);
+            stopping_ = true;
+            shutdown_complete_ = true;
+        }
+    }
+
     static constexpr ULONG_PTR kFileKey = 1;
     static constexpr ULONG_PTR kSyncKey = 2;
     static constexpr ULONG_PTR kStopKey = 3;

@@ -24,6 +24,7 @@
 | POSIX/Windows `AcquireExclusive` | 创建/打开锁文件并尝试 OS 锁后才分配 RAII 锁 wrapper | 先分配锁对象，再 open/CreateFileW 并获取锁 |
 | Linux fixed-file 容量满 | O_CREAT 后才发现 fixed-file 表没有空槽 | 在 O_CREAT 前检查容量，避免 queue_full 失败留下新空文件 |
 
+Windows IOCP 部分 worker 启动失败时，统一清理函数会停止/唤醒并 join 已启动 worker、清空已 join 的线程对象、关闭 port 并标记 backend 为已清理；新增启动首个 worker 后注入失败的 Windows 回归测试，确保 backend 析构再次调用 Shutdown 不会向失效 port 投递。
 以上路径都保留了失败时的 fd/HANDLE RAII 关闭。Linux multishot provided-buffer pool 的初始化也经过检查：先 reserve 元数据容量，再分配/填充 buffer；pool/stream 注册失败会从表中摘除、释放 buf ring 与已分配 buffer。IOCP worker 与 io_uring dispatcher 部分初始化失败会停止并 join 已启动线程，再回收后端资源。
 
 ## 3. 新增故障注入/回归测试
@@ -32,6 +33,7 @@
 
 - 同步 POSIX/Windows OpenWrite：注入 Writer wrapper 分配失败；验证既有文件内容不变、缺失文件仍不存在。
 - 原生异步服务创建：注入公共 Service wrapper 分配失败，验证失败发生在 ring/IOCP backend 初始化之前。
+- Windows IOCP：在第一个 completion worker 启动后注入下一个 worker 启动失败，验证已启动 worker 被 join、port 被回收，backend 再次 Shutdown/析构安全。
 - 原生异步 OpenWrite：分别注入公共 wrapper 与 backend FileState 分配失败；验证既有文件仍为原内容、缺失路径不被创建。
 - FileLogSink::Open：注入 Sink/shared ownership 分配失败；验证既有日志内容不变、缺失日志不被创建。
 - AcquireExclusive：注入 RAII lock wrapper 分配失败；验证缺失 lock path 不被创建。

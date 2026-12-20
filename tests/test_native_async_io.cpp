@@ -50,6 +50,19 @@ void TestNativeServiceFactoryAllocationFailure() {
                 failed.error().code == infra::Errc::out_of_memory);
 }
 
+#if defined(_WIN32)
+void TestIocpPartialWorkerStartupRollback() {
+    infra::io::NativeAsyncIoOptions options{};
+    options.queue_depth = 8;
+    options.completion_threads = 2;
+    infra::io::detail::FailNextOpenAllocationForTesting(
+        infra::io::detail::OpenAllocationPoint::iocp_worker_start_after_first);
+    const auto failed = infra::io::NativeAsyncIoService::Create(options);
+    INFRA_CHECK(!failed &&
+                failed.error().code == infra::Errc::construction_failed);
+}
+#endif
+
 void TestDefaultOptions() {
     const infra::io::NativeAsyncIoOptions options{};
     INFRA_CHECK(options.queue_depth == 256);
@@ -971,6 +984,9 @@ int main(int argc, char** argv) {
         TestDefaultOptions();
         TestInvalidOptions();
         TestNativeServiceFactoryAllocationFailure();
+#if defined(_WIN32)
+        TestIocpPartialWorkerStartupRollback();
+#endif
         if (!TestNativeBackend(require_native)) return 77;
         std::cout << "infra_native_async_io_tests: PASS\n";
         return 0;

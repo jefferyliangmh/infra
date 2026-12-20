@@ -7,7 +7,8 @@ enum class OpenAllocationPoint : std::uint32_t {
     writable_file_wrapper = 1u << 0, native_async_file_wrapper = 1u << 1,
     native_async_file_state = 1u << 2, file_log_sink = 1u << 3,
     file_lock_wrapper = 1u << 4,
-    native_async_service_wrapper = 1u << 5
+    native_async_service_wrapper = 1u << 5,
+    iocp_worker_start_after_first = 1u << 6
 };
 #if defined(INFRA_ENABLE_TEST_HOOKS)
 inline std::atomic<std::uint32_t> open_allocation_failures{0};
