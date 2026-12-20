@@ -18,6 +18,7 @@
 | Windows `NativeFileSystem::OpenWrite` | 打开句柄后才分配 Writer wrapper，截断前仍有分配失败点 | 先分配 wrapper；用 OPEN_ALWAYS 打开，验证后才 SetEndOfFile |
 | Linux io_uring `OpenWrite` | `O_CREAT`/ftruncate 后再分配 FileState/shared ownership | 先分配 FileState/control block；在创建前预检 fixed-file 表容量 |
 | Windows IOCP `OpenFile` | CreateFileW/IOCP 关联/截断后再分配 WindowsFileState | 先分配状态对象，句柄立即交给 staged state RAII 管理，分配完成后才做截断 |
+| `NativeAsyncIoService::Create` | ring/IOCP 初始化、注册资源和启动线程后才分配公共 Service wrapper | 公共 Service wrapper 在平台 backend 初始化前准备完成；后续只移动 shared_ptr |
 | `NativeAsyncIoService::OpenWrite` | backend 截断完成后再分配公共 NativeAsyncFile wrapper/control block | 公共 wrapper/control block 在调用 backend 前准备完成 |
 | `FileLogSink::Open` | fopen/_wfopen 创建/打开日志后再分配 Sink/shared control block | 先准备 Sink 和 shared ownership，再打开文件 |
 | POSIX/Windows `AcquireExclusive` | 创建/打开锁文件并尝试 OS 锁后才分配 RAII 锁 wrapper | 先分配锁对象，再 open/CreateFileW 并获取锁 |
@@ -30,6 +31,7 @@
 测试专用 failpoint 位于 `src/platform/open_failure_injection.hpp`，只在 `INFRA_BUILD_TESTS` 构建中启用；正常生产构建中的检查恒为 false，不增加对外 API。
 
 - 同步 POSIX/Windows OpenWrite：注入 Writer wrapper 分配失败；验证既有文件内容不变、缺失文件仍不存在。
+- 原生异步服务创建：注入公共 Service wrapper 分配失败，验证失败发生在 ring/IOCP backend 初始化之前。
 - 原生异步 OpenWrite：分别注入公共 wrapper 与 backend FileState 分配失败；验证既有文件仍为原内容、缺失路径不被创建。
 - FileLogSink::Open：注入 Sink/shared ownership 分配失败；验证既有日志内容不变、缺失日志不被创建。
 - AcquireExclusive：注入 RAII lock wrapper 分配失败；验证缺失 lock path 不被创建。

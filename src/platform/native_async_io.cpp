@@ -82,20 +82,29 @@ Result<std::unique_ptr<NativeAsyncIoService>> NativeAsyncIoService::Create(
                     "registered buffers, fixed files and SQPOLL are Linux io_uring features");
 #endif
 
-    // 后端工厂负责创建 ring/IOCP worker 并在内部完成部分初始化回滚。
-    // 只有完整初始化成功才向公共层返回 backend。
-    auto backend_result = detail::CreateNativeAsyncIoBackend(options);
-    if (!backend_result) return std::unexpected(backend_result.error());
-    auto backend = std::move(*backend_result);
-
+    // Service wrapper 也必须先于后端初始化分配：后端初始化可能创建 ring、注册内存/文件并启动线程，
+    // 成功后只能执行 shared_ptr 移动赋值，不能再引入一个可能因 OOM 失败的公共对象分配。
+    std::unique_ptr<NativeAsyncIoService> staged_service;
+    if (detail::ConsumeOpenAllocationFailure(
+            detail::OpenAllocationPoint::native_async_service_wrapper))
+        return Fail(Errc::out_of_memory,
+                    "injected native async service wrapper allocation failure");
     try {
-        return std::unique_ptr<NativeAsyncIoService>(
-            new NativeAsyncIoService(backend));
+        staged_service.reset(new NativeAsyncIoService(
+            std::shared_ptr<detail::NativeAsyncIoBackend>{}));
     } catch (const std::bad_alloc&) {
-        (void)backend->Shutdown();
         return Fail(Errc::out_of_memory,
                     "native async service allocation failed");
     }
+
+    // 后端工厂负责创建 ring/IOCP worker 并在内部完成部分初始化回滚。
+    // 若后端创建失败，staged_service 尚未绑定资源，析构不会触发平台清理。
+    auto backend_result = detail::CreateNativeAsyncIoBackend(options);
+    if (!backend_result) return std::unexpected(backend_result.error());
+
+    // shared_ptr 移动赋值与 unique_ptr 返回不分配内存；成功初始化的后端不会因 wrapper OOM 而被丢弃。
+    staged_service->backend_ = std::move(*backend_result);
+    return staged_service;
 }
 
 // 服务是后端 admission、dispatcher 和 worker 的最终拥有者。析构必须排空所有已接受操作；

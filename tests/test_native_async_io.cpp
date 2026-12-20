@@ -41,6 +41,15 @@ infra::Buffer MakeBuffer(std::initializer_list<unsigned> values) {
     return buffer;
 }
 
+void TestNativeServiceFactoryAllocationFailure() {
+    infra::io::NativeAsyncIoOptions options{};
+    infra::io::detail::FailNextOpenAllocationForTesting(
+        infra::io::detail::OpenAllocationPoint::native_async_service_wrapper);
+    const auto failed = infra::io::NativeAsyncIoService::Create(options);
+    INFRA_CHECK(!failed &&
+                failed.error().code == infra::Errc::out_of_memory);
+}
+
 void TestDefaultOptions() {
     const infra::io::NativeAsyncIoOptions options{};
     INFRA_CHECK(options.queue_depth == 256);
@@ -961,6 +970,7 @@ int main(int argc, char** argv) {
     try {
         TestDefaultOptions();
         TestInvalidOptions();
+        TestNativeServiceFactoryAllocationFailure();
         if (!TestNativeBackend(require_native)) return 77;
         std::cout << "infra_native_async_io_tests: PASS\n";
         return 0;
