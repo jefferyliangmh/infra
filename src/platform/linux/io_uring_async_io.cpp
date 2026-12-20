@@ -532,8 +532,11 @@ public:
         try {
             auto operation = std::make_shared<Operation>();
             operation->kind = OperationKind::write;
+            // Keep a submission-stack reference: the CQ dispatcher may finish immediately after Submit,
+            // but this frame still holds AppendMutex and must advance the reservation before returning.
+            auto file_state = native;
             operation->file = std::move(native);
-            std::lock_guard append_lock(operation->file->AppendMutex());
+            std::lock_guard append_lock(file_state->AppendMutex());
             operation->offset = offset;
             operation->length = data.Size();
             operation->buffer = std::move(data);
@@ -541,7 +544,7 @@ public:
             auto cancel = MakeCancel(operation);
             const auto submitted = Submit(operation);
             if (!submitted) return std::unexpected(submitted.error());
-            operation->file->AdvanceAppendOffset(
+            file_state->AdvanceAppendOffset(
                 offset + static_cast<std::uint64_t>(operation->length));
             return NativeAsyncIoRequest<std::size_t>(
                 std::move(future), std::move(cancel));
@@ -569,9 +572,12 @@ public:
             auto operation = std::make_shared<Operation>();
             operation->kind = OperationKind::write;
             operation->append_full_write = true;
+            // Pin the file state independently of Operation until the submit frame
+            // releases AppendMutex and commits the reservation, even if a CQE arrives immediately.
+            auto file_state = native;
             operation->file = std::move(native);
-            std::lock_guard append_lock(operation->file->AppendMutex());
-            operation->offset = operation->file->AppendOffset();
+            std::lock_guard append_lock(file_state->AppendMutex());
+            operation->offset = file_state->AppendOffset();
             if (!ValidRange(operation->offset, data.Size()))
                 return Fail(Errc::out_of_range, "io_uring append range overflow");
             operation->length = data.Size();
@@ -580,7 +586,7 @@ public:
             auto cancel = MakeCancel(operation);
             const auto submitted = Submit(operation);
             if (!submitted) return std::unexpected(submitted.error());
-            operation->file->AdvanceAppendOffset(
+            file_state->AdvanceAppendOffset(
                 operation->offset + static_cast<std::uint64_t>(operation->length));
             return NativeAsyncIoRequest<std::size_t>(
                 std::move(future), std::move(cancel));
