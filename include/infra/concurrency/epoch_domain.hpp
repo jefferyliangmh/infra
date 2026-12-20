@@ -229,8 +229,8 @@ private:
 };
 
 // 一个 Participant 固定绑定注册它的线程，不可跨线程共享或并发调用。每个读线程应单独注册；
-// 移动构造/赋值仅允许在原所有者线程内且双方都未持有 Guard 时进行。即使 depth 为 0，也不能把 Participant 移交给另一个线程；
-// 违规移动或在仍有 Guard 时销毁/覆盖 Participant 会 terminate，防止 Slot 被错误地提前宣布静默。
+// 移动不会改变 owner_：若移动到其他线程，在该线程调用 Enter/Quiescent 会返回 invalid_argument；需要继续使用时必须移回原线程。
+// 移动构造/赋值、析构或覆盖仍持有 Guard 的 Participant 会 terminate，防止 Slot 被错误地提前宣布静默。
 class EpochParticipant final {
 public:
     EpochParticipant(const EpochParticipant&) = delete;
