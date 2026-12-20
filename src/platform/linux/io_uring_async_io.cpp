@@ -1241,7 +1241,9 @@ private:
     [[nodiscard]] Status CancelAllMultishotLocked() {
         bool queued = false;
         for (const auto& [id, operation] : pending_) {
-            if (operation->kind != OperationKind::recv_multishot) continue;
+            if (operation->kind != OperationKind::recv_multishot ||
+                operation->recv_cancel_submitted)
+                continue;
             io_uring_sqe* sqe = ::io_uring_get_sqe(&ring_);
             while (sqe == nullptr) {
                 const Status flushed = SubmitPendingSqesLocked(
