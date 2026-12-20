@@ -302,6 +302,8 @@ void TestMultishotReceive(
     } else {
         INFRA_CHECK(!terminal->has_value());
     }
+    // Next 观察到终态后，原始 multishot 已从 pending_ 移除，不能再占用 in-flight 容量。
+    INFRA_CHECK(service->InFlight() == 0);
     (void)::close(sockets[1]);
 }
 

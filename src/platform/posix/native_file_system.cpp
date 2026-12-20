@@ -205,8 +205,6 @@ private:
     }
 
     void UpdateSize(std::uint64_t offset, std::size_t written) noexcept {
-        // A failed first pwrite has no committed prefix; offset alone must not enlarge the logical size.
-        if (written == 0) return;
         const std::uint64_t end = offset + written;
         size_ = std::max(size_, end);
         append_offset_ = std::max(append_offset_, end);

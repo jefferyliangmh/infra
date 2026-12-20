@@ -958,8 +958,12 @@ public:
 
         const Status submitted = SubmitMultishotCancelLocked(id);
         if (!submitted) {
-            // 取消提交失败不能证明内核已停止使用 pool；保留 pending 与注册资源，
-            // 由 Shutdown 再尝试取消，绝不能在此处提前释放缓冲区。
+            // 取消提交失败不能证明内核已停止使用 pool；保留 pending 与注册资源。
+            // 同时把 Operation 标为“错误已对用户可见、仍等待内核终态”，使后续 CQE 不再入队，
+            // 并在可用 CQE 到达时重试取消；Shutdown 也会再次尝试取消。
+            const auto found = pending_.find(id);
+            if (found != pending_.end())
+                found->second->recv_failure_reported = true;
             stream->MarkFinished(submitted.error());
             return;
         }
@@ -1254,6 +1258,13 @@ private:
             const Status submitted = SubmitPendingSqesLocked(
                 "submit multishot shutdown cancellations");
             if (!submitted) return submitted;
+
+            // 只有确认整批 cancel SQE 已提交后才标记，避免 Complete 在 CQE 到达时重复提交取消。
+            for (auto& [id, operation] : pending_) {
+                (void)id;
+                if (operation->kind == OperationKind::recv_multishot)
+                    operation->recv_cancel_submitted = true;
+            }
         }
         return {};
     }

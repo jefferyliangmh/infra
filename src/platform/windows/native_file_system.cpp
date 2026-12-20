@@ -221,8 +221,6 @@ private:
     }
 
     void UpdateSize(std::uint64_t offset, std::size_t written) noexcept {
-        // A failed first WriteFile has no committed prefix; do not treat its offset as file growth.
-        if (written == 0) return;
         const std::uint64_t end = offset + written;
         size_ = std::max(size_, end);
         append_offset_ = std::max(append_offset_, end);

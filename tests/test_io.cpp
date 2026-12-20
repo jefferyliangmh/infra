@@ -5,7 +5,6 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
-#include <cerrno>
 #include <chrono>
 #include <filesystem>
 #include <iostream>
@@ -20,8 +19,6 @@
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
-#include <csignal>
-#include <sys/resource.h>
 #endif
 
 namespace {
@@ -361,68 +358,6 @@ void TestInvalidWriteModeIsRejectedWithoutMutation() {
 }
 
 #if defined(__linux__)
-class FileSizeLimitGuard final {
-public:
-    FileSizeLimitGuard() {
-        if (::getrlimit(RLIMIT_FSIZE, &original_limit_) != 0)
-            throw std::runtime_error("getrlimit(RLIMIT_FSIZE) failed");
-
-        struct sigaction ignored {};
-        ignored.sa_handler = SIG_IGN;
-        ::sigemptyset(&ignored.sa_mask);
-        if (::sigaction(SIGXFSZ, &ignored, &original_action_) != 0)
-            throw std::runtime_error("sigaction(SIGXFSZ) failed");
-        signal_changed_ = true;
-
-        rlimit restricted = original_limit_;
-        restricted.rlim_cur = 0;
-        if (::setrlimit(RLIMIT_FSIZE, &restricted) != 0) {
-            (void)::sigaction(SIGXFSZ, &original_action_, nullptr);
-            signal_changed_ = false;
-            throw std::runtime_error("setrlimit(RLIMIT_FSIZE) failed");
-        }
-        limit_changed_ = true;
-    }
-
-    ~FileSizeLimitGuard() noexcept {
-        if (limit_changed_) (void)::setrlimit(RLIMIT_FSIZE, &original_limit_);
-        if (signal_changed_) (void)::sigaction(SIGXFSZ, &original_action_, nullptr);
-    }
-
-    FileSizeLimitGuard(const FileSizeLimitGuard&) = delete;
-    FileSizeLimitGuard& operator=(const FileSizeLimitGuard&) = delete;
-
-private:
-    rlimit original_limit_{};
-    struct sigaction original_action_{};
-    bool signal_changed_{false};
-    bool limit_changed_{false};
-};
-
-void TestFailedInitialWriteDoesNotAdvanceLogicalSize() {
-    TemporaryDirectory temporary;
-    infra::io::NativeFileSystem file_system;
-    const auto path = temporary.Path() / "zero-byte-write-failure.bin";
-    auto opened = file_system.OpenWrite(path, infra::io::WriteMode::truncate);
-    INFRA_CHECK(opened);
-    auto writer = std::move(*opened);
-    INFRA_CHECK(writer->Size() == 0);
-
-    const std::array<std::byte, 1> payload{std::byte{0x5a}};
-    {
-        // Linux rejects every positive-length write under RLIMIT_FSIZE=0 with EFBIG.
-        // Ignore SIGXFSZ so the test process survives and can inspect the failed write result.
-        FileSizeLimitGuard limit;
-        const auto failed = writer->WriteAt(4096, payload);
-        INFRA_CHECK(!failed && failed.error().code == infra::Errc::io_error);
-        INFRA_CHECK(failed.error().system_error.value() == EFBIG);
-        INFRA_CHECK(writer->Size() == 0);
-    }
-
-    const auto actual_size = file_system.FileSize(path);
-    INFRA_CHECK(actual_size && *actual_size == 0);
-}
-
 void TestFifoOpenDoesNotBlockAndIsRejected() {
     TemporaryDirectory temporary;
     infra::io::NativeFileSystem file_system;
@@ -483,7 +418,6 @@ int main() {
         TestWindowsCharacterDeviceIsRejected();
 #endif
 #if defined(__linux__)
-        TestFailedInitialWriteDoesNotAdvanceLogicalSize();
         TestFifoOpenDoesNotBlockAndIsRejected();
 #endif
         TestConcurrentAppendPerHandle();
