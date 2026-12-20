@@ -12,17 +12,12 @@
 
 
 #include "infra/io/file.hpp"
+#include "infra/io/write_mode.hpp"
 
 #include <filesystem>
 #include <memory>
 
 namespace infra::io {
-
-// 创建可写句柄时的初始文件状态。truncate 会截断已有内容；append 保留已有内容并从打开时长度追加。
-enum class WriteMode {
-    truncate,
-    append
-};
 
 // 内聚的文件句柄工厂。路径元数据、目录和锁能力放在独立接口中，避免 Reader/Writer 依赖无关方法。
 // 返回 unique_ptr 表达唯一句柄所有权；异步操作若需延长句柄寿命，应由请求内部显式共享状态。

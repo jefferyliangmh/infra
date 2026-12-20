@@ -17,7 +17,7 @@
 
 #include "infra/core/buffer.hpp"
 #include "infra/core/error.hpp"
-#include "infra/io/file_access.hpp"
+#include "infra/io/write_mode.hpp"
 
 #include <chrono>
 #include <cstddef>

@@ -24,6 +24,7 @@ infra/io/file_lock.hpp
 infra/io/file_operations.hpp
 infra/io/native_async_io_service.hpp
 infra/io/native_file_system.hpp
+infra/io/write_mode.hpp
 infra/memory/arena.hpp
 infra/observability/logger.hpp
 infra/observability/metrics.hpp
