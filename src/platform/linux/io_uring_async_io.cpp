@@ -144,7 +144,9 @@ public:
         operation_id_ = 0;
         rearm_pending_ = rearm;
         if (error.has_value()) {
-            terminal_error_ = std::move(error);
+            // 保留最初的流错误；后续取消 CQE 只负责结束内核生命周期，不应覆盖原始故障原因。
+            if (!terminal_error_.has_value())
+                terminal_error_ = std::move(error);
             finished_ = true;
             rearm_pending_ = false;
         }
@@ -298,6 +300,10 @@ private:
         std::atomic<bool> cancel_requested{false};
         bool send_zc_data_seen{false};
         bool send_zc_notification_seen{false};
+        // Stream-side processing failure is not the kernel SQE terminal event when CQE_F_MORE is set.
+        // Keep the Operation and provided-buffer pool alive until cancellation and the original terminal CQE.
+        bool recv_failure_reported{false};
+        bool recv_cancel_submitted{false};
         std::size_t send_zc_bytes{0};
         std::optional<Error> send_zc_failure;
         std::promise<Result<Buffer>> read_completion;
@@ -884,6 +890,34 @@ public:
         }
     }
 
+    // 调用方持有 mutex_。取消 CQE 只确认 cancel 请求本身，不代表原始 multishot 已停止；
+    // pool 仍必须保留到原始 user_data 对应的终态 CQE。
+    [[nodiscard]] Status SubmitMultishotCancelLocked(std::uint64_t id) {
+        io_uring_sqe* sqe = ::io_uring_get_sqe(&ring_);
+        while (sqe == nullptr) {
+            int submitted = 0;
+            do {
+                submitted = ::io_uring_submit(&ring_);
+                if (submitted == 0) std::this_thread::yield();
+            } while (submitted == 0 || submitted == -EINTR);
+            if (submitted < 0)
+                return LinuxError("submit pending SQEs before multishot cancellation",
+                                  -submitted);
+            sqe = ::io_uring_get_sqe(&ring_);
+        }
+
+        ::io_uring_prep_cancel64(sqe, id, 0);
+        sqe->user_data = id | kCancelBit;
+        int submitted = 0;
+        do {
+            submitted = ::io_uring_submit(&ring_);
+            if (submitted == 0) std::this_thread::yield();
+        } while (submitted == 0 || submitted == -EINTR);
+        if (submitted < 0)
+            return LinuxError("submit multishot cancellation", -submitted);
+        return {};
+    }
+
     // Cancel 只提交针对原始 multishot user_data 的异步取消请求，不在这里注销 buffer ring。
     // 即使 cancel SQE 提交成功，内核可能仍在使用 ring；必须等原始 multishot 终态 CQE 后由 Complete 释放。
     void CancelStream(const std::shared_ptr<LinuxReadStreamState>& stream) noexcept {
@@ -897,35 +931,15 @@ public:
             return;
         }
 
-        io_uring_sqe* sqe = ::io_uring_get_sqe(&ring_);
-        while (sqe == nullptr) {
-            int submitted = 0;
-            do {
-                submitted = ::io_uring_submit(&ring_);
-                if (submitted == 0) std::this_thread::yield();
-            } while (submitted == 0 || submitted == -EINTR);
-            if (submitted < 0) {
-                // 唤醒消费者，但保持 buffer pool 处于注册且内存固定（pinned）状态。
-                // 取消 SQE 提交失败并不能证明内核已经停止读取该 ring。
-                stream->MarkFinished(Error{
-                    MapErrno(-submitted), "submit multishot cancellation",
-                    std::error_code(-submitted, std::generic_category())});
-                return;
-            }
-            sqe = ::io_uring_get_sqe(&ring_);
+        const Status submitted = SubmitMultishotCancelLocked(id);
+        if (!submitted) {
+            // 取消提交失败不能证明内核已停止使用 pool；保留 pending 与注册资源，
+            // 由 Shutdown 再尝试取消，绝不能在此处提前释放缓冲区。
+            stream->MarkFinished(submitted.error());
+            return;
         }
-        ::io_uring_prep_cancel64(sqe, id, 0);
-        sqe->user_data = id | kCancelBit;
-        int submitted = 0;
-        do {
-            submitted = ::io_uring_submit(&ring_);
-            if (submitted == 0) std::this_thread::yield();
-        } while (submitted == 0 || submitted == -EINTR);
-        if (submitted < 0) {
-            stream->MarkFinished(Error{
-                MapErrno(-submitted), "submit multishot cancellation",
-                std::error_code(-submitted, std::generic_category())});
-        }
+        if (const auto found = pending_.find(id); found != pending_.end())
+            found->second->recv_cancel_submitted = true;
         // 原始 multishot CQE 才是释放 ring 的最终依据。
     }
 
@@ -1417,97 +1431,135 @@ private:
             operation = found->second;
 
             if (operation->kind == OperationKind::recv_multishot) {
-                if (result >= 0 && result != 0) {
-                    if ((flags & IORING_CQE_F_BUFFER) == 0) {
-                        failure = Error{
-                            Errc::internal_error,
-                            "multishot receive completion omitted its provided-buffer ID",
-                            {}};
+                const bool kernel_more = (flags & IORING_CQE_F_MORE) != 0;
+
+                if (operation->recv_failure_reported) {
+                    // 已向应用报告流错误后，不再排队新 payload；等待原始 SQE 的终态 CQE。
+                    // 若前一次 cancel 提交失败，则借后续 CQE/Shutdown 再尝试，期间 pool 始终保持有效。
+                    stream_finish = true;
+                    if (!kernel_more) {
                         terminal = true;
+                    } else if (!operation->recv_cancel_submitted) {
+                        const Status cancelled =
+                            SubmitMultishotCancelLocked(operation->id);
+                        operation->recv_cancel_submitted = cancelled.has_value();
+                    }
+                } else {
+                    auto fail_multishot = [&] {
                         stream_finish = true;
-                    } else {
-                        const unsigned buffer_id =
-                            flags >> IORING_CQE_BUFFER_SHIFT;
-                        if (!operation->provided_pool ||
-                            buffer_id >= operation->provided_pool->buffers.size()) {
+                        if (kernel_more) {
+                            // F_MORE 表示内核仍持有原始 multishot 请求。先标记失败，再请求取消；
+                            // pending_、provided buffer ring 和全部 buffer 都必须继续存活。
+                            operation->recv_failure_reported = true;
+                            terminal = false;
+                            const Status cancelled =
+                                SubmitMultishotCancelLocked(operation->id);
+                            operation->recv_cancel_submitted = cancelled.has_value();
+                        } else {
+                            terminal = true;
+                        }
+                    };
+
+                    if (result > 0) {
+                        if ((flags & IORING_CQE_F_BUFFER) == 0) {
                             failure = Error{
                                 Errc::internal_error,
-                                "multishot receive returned an invalid buffer ID",
+                                "multishot receive completion omitted its provided-buffer ID",
                                 {}};
-                            terminal = true;
-                            stream_finish = true;
+                            fail_multishot();
                         } else {
-                            try {
-                                const auto received_size = static_cast<std::size_t>(result);
-                                if (received_size >
-                                    operation->provided_pool->buffer_size) {
-                                    failure = Error{
-                                        Errc::internal_error,
-                                        "multishot receive exceeded its provided buffer size",
-                                        {}};
-                                    terminal = true;
-                                    stream_finish = true;
-                                } else {
-                                    Buffer received(received_size);
-                                    std::memcpy(
-                                        received.MutableView().data(),
-                                        operation->provided_pool->buffers[buffer_id],
-                                        received_size);
-                                if ((flags & IORING_CQE_F_MORE) != 0) {
-                                    if (!operation->stream->Enqueue(
-                                            std::move(received), buffer_id)) {
-                                        failure = Error{
-                                            Errc::out_of_memory,
-                                            "multishot receive queue could not retain a packet",
-                                            {}};
-                                        terminal = true;
-                                        stream_finish = true;
-                                    } else {
-                                        // multishot SQE 仍处于活动状态；只有 Stream::Next 将 buffer ID 对应的缓冲区
-                                        // 所有权交给调用方之后，才允许回收该 ID。
-                                        return;
-                                    }
-                                } else {
-                                    // 必须先发布 inactive/rearm_pending 状态，再把最后一条消息入队唤醒消费者。
-                                    // 否则消费者可能立即取出并归还 buffer，但生产者仍认为 stream active，
-                                    // 这次归还就不会触发 re-arm，导致流永久停在无活动 SQE 的状态。
-                                    operation->stream->MarkInactive(true);
-                                    if (!operation->stream->Enqueue(
-                                            std::move(received), buffer_id)) {
-                                        failure = Error{
-                                            Errc::out_of_memory,
-                                            "multishot receive queue could not retain a packet",
-                                            {}};
-                                        terminal = true;
-                                        stream_finish = true;
-                                    } else {
-                                        terminal = true;
-                                    }
-                                }
-                                }
-                            } catch (const std::bad_alloc&) {
+                            const unsigned buffer_id =
+                                flags >> IORING_CQE_BUFFER_SHIFT;
+                            if (!operation->provided_pool ||
+                                buffer_id >= operation->provided_pool->buffers.size()) {
                                 failure = Error{
-                                    Errc::out_of_memory,
-                                    "multishot receive payload allocation failed", {}};
-                                terminal = true;
-                                stream_finish = true;
+                                    Errc::internal_error,
+                                    "multishot receive returned an invalid buffer ID",
+                                    {}};
+                                fail_multishot();
+                            } else {
+                                try {
+                                    const auto received_size =
+                                        static_cast<std::size_t>(result);
+                                    if (received_size >
+                                        operation->provided_pool->buffer_size) {
+                                        failure = Error{
+                                            Errc::internal_error,
+                                            "multishot receive exceeded its provided buffer size",
+                                            {}};
+                                        fail_multishot();
+                                    } else {
+                                        Buffer received(received_size);
+                                        std::memcpy(
+                                            received.MutableView().data(),
+                                            operation->provided_pool->buffers[buffer_id],
+                                            received_size);
+                                        if (kernel_more) {
+                                            if (!operation->stream->Enqueue(
+                                                    std::move(received), buffer_id)) {
+                                                failure = Error{
+                                                    Errc::out_of_memory,
+                                                    "multishot receive queue could not retain a packet",
+                                                    {}};
+                                                fail_multishot();
+                                            } else {
+                                                // F_MORE 仍表示 SQE 活跃；Next 取得独立 Buffer 副本后才归还槽位。
+                                                return;
+                                            }
+                                        } else {
+                                            // 终态 CQE 到达后可标记 inactive，再排队最后一个 payload。
+                                            // Next 归还槽位时可据 rearm_pending 提交下一轮 multishot。
+                                            operation->stream->MarkInactive(true);
+                                            if (!operation->stream->Enqueue(
+                                                    std::move(received), buffer_id)) {
+                                                failure = Error{
+                                                    Errc::out_of_memory,
+                                                    "multishot receive queue could not retain a packet",
+                                                    {}};
+                                                fail_multishot();
+                                            } else {
+                                                terminal = true;
+                                            }
+                                        }
+                                    }
+                                } catch (const std::bad_alloc&) {
+                                    failure = Error{
+                                        Errc::out_of_memory,
+                                        "multishot receive payload allocation failed", {}};
+                                    fail_multishot();
+                                }
                             }
                         }
+                    } else if (result == 0) {
+                        if (kernel_more) {
+                            failure = Error{
+                                Errc::internal_error,
+                                "multishot receive returned zero bytes while remaining active",
+                                {}};
+                            fail_multishot();
+                        } else {
+                            terminal = true;
+                            stream_finish = true;
+                        }
+                    } else if (result == -ENOBUFS) {
+                        if (kernel_more) {
+                            failure = Error{
+                                Errc::internal_error,
+                                "multishot receive reported ENOBUFS while remaining active",
+                                {}};
+                            fail_multishot();
+                        } else {
+                            // ENOBUFS 的终态 CQE 表示当前 SQE 已结束；队列中的 Buffer 被 Next 取走并归还后可 re-arm。
+                            operation->stream->MarkInactive(true);
+                            terminal = true;
+                        }
+                    } else {
+                        const int error = -result;
+                        failure = Error{
+                            MapErrno(error), "io_uring multishot receive",
+                            std::error_code(error, std::generic_category())};
+                        fail_multishot();
                     }
-                } else if (result == 0) {
-                    terminal = true;
-                    stream_finish = true;
-                } else if (result == -ENOBUFS) {
-                    // provided-buffer ring 暂时为空，是因为排队的数据包尚未被应用消费者取走。
-                    operation->stream->MarkInactive(true);
-                    terminal = true;
-                } else {
-                    const int error = -result;
-                    failure = Error{
-                        MapErrno(error), "io_uring multishot receive",
-                        std::error_code(error, std::generic_category())};
-                    terminal = true;
-                    stream_finish = true;
                 }
 
                 if (terminal) {
