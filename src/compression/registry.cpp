@@ -64,6 +64,12 @@ std::expected<void, Error> Registry::Register(std::shared_ptr<const Codec> codec
     } catch (const std::bad_alloc&) {
         return std::unexpected(Error{
             ErrorCode::codec_failure, "codec registration ID allocation failed"});
+    } catch (const std::exception& exception) {
+        return std::unexpected(Error{
+            ErrorCode::codec_failure, exception.what()});
+    } catch (...) {
+        return std::unexpected(Error{
+            ErrorCode::codec_failure, "codec registration ID construction failed"});
     }
     if (id.empty())
         return std::unexpected(Error{ErrorCode::invalid_argument,
@@ -82,6 +88,12 @@ std::expected<void, Error> Registry::Register(std::shared_ptr<const Codec> codec
     } catch (const std::bad_alloc&) {
         return std::unexpected(Error{
             ErrorCode::codec_failure, "codec registration allocation failed"});
+    } catch (const std::exception& exception) {
+        return std::unexpected(Error{
+            ErrorCode::codec_failure, exception.what()});
+    } catch (...) {
+        return std::unexpected(Error{
+            ErrorCode::codec_failure, "codec registration failed unexpectedly"});
     }
 }
 
@@ -104,29 +116,39 @@ std::shared_ptr<const Codec> Registry::FindCodec(std::string_view codec_id) cons
 // 若压缩输出不小于原文，选择 none 原样保存：压缩头部/元数据开销不应使存储体积扩大。
 std::expected<CompressedBlock, Error> Registry::Compress(
     std::string_view codec_id, std::span<const std::byte> input) const {
-    auto codec = FindCodec(codec_id);
-    if (!codec)
-        return std::unexpected(Error{ErrorCode::codec_not_found,
-                                     "requested codec is not registered"});
-    if (codec_id == "none")
-        return CompressedBlock{"none", Bytes(input.begin(), input.end())};
+    try {
+        auto codec = FindCodec(codec_id);
+        if (!codec)
+            return std::unexpected(Error{ErrorCode::codec_not_found,
+                                         "requested codec is not registered"});
+        if (codec_id == "none")
+            return CompressedBlock{"none", Bytes(input.begin(), input.end())};
 
-    // 插件实现属于扩展边界；即使其签名返回 CodecResult，也不能假设第三方代码不会抛异常。
-    // 将标准/非标准异常统一转成稳定 codec_failure，避免异常穿透 Registry 的 expected 错误通道。
-    auto encoded = [&]() -> CodecResult {
-        try {
-            return codec->Compress(input);
-        } catch (const std::exception& exception) {
-            return std::unexpected(Error{ErrorCode::codec_failure, exception.what()});
-        } catch (...) {
-            return std::unexpected(Error{
-                ErrorCode::codec_failure, "codec compression raised a non-standard exception"});
-        }
-    }();
-    if (!encoded) return std::unexpected(encoded.error());
-    if (encoded->size() >= input.size())
-        return CompressedBlock{"none", Bytes(input.begin(), input.end())};
-    return CompressedBlock{std::string(codec_id), std::move(*encoded)};
+        // 插件实现属于扩展边界；即使其签名返回 CodecResult，也不能假设第三方代码不会抛异常。
+        // 将标准/非标准异常统一转成稳定 codec_failure，避免异常穿透 Registry 的 expected 错误通道。
+        auto encoded = [&]() -> CodecResult {
+            try {
+                return codec->Compress(input);
+            } catch (const std::exception& exception) {
+                return std::unexpected(Error{ErrorCode::codec_failure, exception.what()});
+            } catch (...) {
+                return std::unexpected(Error{
+                    ErrorCode::codec_failure, "codec compression raised a non-standard exception"});
+            }
+        }();
+        if (!encoded) return std::unexpected(encoded.error());
+        if (encoded->size() >= input.size())
+            return CompressedBlock{"none", Bytes(input.begin(), input.end())};
+        return CompressedBlock{std::string(codec_id), std::move(*encoded)};
+    } catch (const std::bad_alloc&) {
+        return std::unexpected(Error{
+            ErrorCode::codec_failure, "compression result allocation failed"});
+    } catch (const std::exception& exception) {
+        return std::unexpected(Error{ErrorCode::codec_failure, exception.what()});
+    } catch (...) {
+        return std::unexpected(Error{
+            ErrorCode::codec_failure, "compression failed unexpectedly"});
+    }
 }
 
 // 解压防护分为三层：先验证 expected_size 不超过上限；把上限传给 Codec；
@@ -135,32 +157,42 @@ std::expected<Bytes, Error> Registry::Decompress(
     std::string_view codec_id, std::span<const std::byte> input,
     std::optional<std::size_t> expected_size,
     std::size_t max_output_size) const {
-    if (expected_size && *expected_size > max_output_size)
-        return std::unexpected(Error{ErrorCode::output_limit_exceeded,
-                                     "expected size exceeds configured output limit"});
-    auto codec = FindCodec(codec_id);
-    if (!codec)
-        return std::unexpected(Error{ErrorCode::codec_not_found,
-                                     "payload codec is not registered"});
-    // 与压缩路径一样，隔离 Codec 插件异常；错误码保持在压缩模块自己的稳定枚举中。
-    auto decoded = [&]() -> CodecResult {
-        try {
-            return codec->Decompress(input, expected_size, max_output_size);
-        } catch (const std::exception& exception) {
-            return std::unexpected(Error{ErrorCode::codec_failure, exception.what()});
-        } catch (...) {
-            return std::unexpected(Error{
-                ErrorCode::codec_failure, "codec decompression raised a non-standard exception"});
-        }
-    }();
-    if (!decoded) return std::unexpected(decoded.error());
-    if (decoded->size() > max_output_size)
-        return std::unexpected(Error{ErrorCode::output_limit_exceeded,
-                                     "codec output exceeds configured output limit"});
-    if (expected_size && decoded->size() != *expected_size)
-        return std::unexpected(Error{ErrorCode::size_mismatch,
-                                     "decoded payload size mismatch"});
-    return decoded;
+    try {
+        if (expected_size && *expected_size > max_output_size)
+            return std::unexpected(Error{ErrorCode::output_limit_exceeded,
+                                         "expected size exceeds configured output limit"});
+        auto codec = FindCodec(codec_id);
+        if (!codec)
+            return std::unexpected(Error{ErrorCode::codec_not_found,
+                                         "payload codec is not registered"});
+        // 与压缩路径一样，隔离 Codec 插件异常；错误码保持在压缩模块自己的稳定枚举中。
+        auto decoded = [&]() -> CodecResult {
+            try {
+                return codec->Decompress(input, expected_size, max_output_size);
+            } catch (const std::exception& exception) {
+                return std::unexpected(Error{ErrorCode::codec_failure, exception.what()});
+            } catch (...) {
+                return std::unexpected(Error{
+                    ErrorCode::codec_failure, "codec decompression raised a non-standard exception"});
+            }
+        }();
+        if (!decoded) return std::unexpected(decoded.error());
+        if (decoded->size() > max_output_size)
+            return std::unexpected(Error{ErrorCode::output_limit_exceeded,
+                                         "codec output exceeds configured output limit"});
+        if (expected_size && decoded->size() != *expected_size)
+            return std::unexpected(Error{ErrorCode::size_mismatch,
+                                         "decoded payload size mismatch"});
+        return decoded;
+    } catch (const std::bad_alloc&) {
+        return std::unexpected(Error{
+            ErrorCode::codec_failure, "decompression result allocation failed"});
+    } catch (const std::exception& exception) {
+        return std::unexpected(Error{ErrorCode::codec_failure, exception.what()});
+    } catch (...) {
+        return std::unexpected(Error{
+            ErrorCode::codec_failure, "decompression failed unexpectedly"});
+    }
 }
 
 }  // namespace infra::compression
