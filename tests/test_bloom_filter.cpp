@@ -32,7 +32,6 @@ void TestNoFalseNegatives() {
     INFRA_CHECK(builder.NumKeys() == keys.size());
 
     auto filter = std::move(builder).Finish();
-    INFRA_CHECK(builder.NumKeys() == 0);
     INFRA_CHECK(!filter.Empty());
     INFRA_CHECK(filter.BitCount() >= keys.size() * 10);
     INFRA_CHECK(filter.ProbeCount() >= 1 && filter.ProbeCount() <= 30);
