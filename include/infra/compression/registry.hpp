@@ -14,7 +14,6 @@
 
 #include <cstddef>
 #include <expected>
-#include <functional>
 #include <memory>
 #include <optional>
 #include <shared_mutex>
@@ -97,30 +96,12 @@ public:
         std::size_t max_output_size) const;
 
 private:
-    // 透明哈希/比较允许直接用 string_view 查询 std::string 键，避免在共享锁内构造临时 string。
-    struct TransparentStringHash final {
-        using is_transparent = void;
-        [[nodiscard]] std::size_t operator()(std::string_view value) const noexcept {
-            return std::hash<std::string_view>{}(value);
-        }
-    };
-    struct TransparentStringEqual final {
-        using is_transparent = void;
-        [[nodiscard]] bool operator()(
-            std::string_view lhs, std::string_view rhs) const noexcept {
-            return lhs == rhs;
-        }
-    };
-
-    using CodecMap = std::unordered_map<
-        std::string, std::shared_ptr<const Codec>,
-        TransparentStringHash, TransparentStringEqual>;
-
-    // 返回共享所有权的 Codec 句柄；锁只保护索引查找，调用方不持有注册表锁执行算法。
+    // Codec 插件数量通常较少；线性比较避免为 string_view 查询构造临时 string，
+    // 同时保留标准 unordered_map 成员类型，避免改变 Registry 对象布局。
     [[nodiscard]] std::shared_ptr<const Codec> FindCodec(std::string_view codec_id) const;
 
     mutable std::shared_mutex mutex_;
-    CodecMap codecs_;
+    std::unordered_map<std::string, std::shared_ptr<const Codec>> codecs_;
 };
 
 }  // namespace infra::compression

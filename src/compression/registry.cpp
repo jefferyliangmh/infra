@@ -93,8 +93,11 @@ bool Registry::Contains(std::string_view codec_id) const {
 // 算法执行不需要继续持有注册表锁，避免慢插件阻塞其他注册表访问。
 std::shared_ptr<const Codec> Registry::FindCodec(std::string_view codec_id) const {
     std::shared_lock lock(mutex_);
-    const auto it = codecs_.find(codec_id);
-    return it == codecs_.end() ? nullptr : it->second;
+    // Registry 通常只包含少量算法；遍历避免临时 key 分配，并保持成员 map 的标准类型/布局不变。
+    for (const auto& [registered_id, codec] : codecs_) {
+        if (std::string_view(registered_id) == codec_id) return codec;
+    }
+    return nullptr;
 }
 
 // 压缩时先取得 Codec 的共享所有权，再在锁外调用插件。
