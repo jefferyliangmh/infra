@@ -9,6 +9,7 @@ on:
       - "tests/test_bloom_filter.cpp"
       - "integrations/rocksdb/**"
       - "docs/47-p11-upstream-substitution-evaluation.md"
+      - "docs/49-development-work-rotation.md"
       - ".github/workflows/p11-rocksdb.yml"
   workflow_dispatch:
 permissions:
@@ -72,7 +73,7 @@ jobs:
             --compression_type=none --cache_size=0 --statistics \
             --db=/tmp/p11-rocksdb-db-bench | tee p11-rocksdb-db-bench.log
           for benchmark in fillseq readrandom readmissing; do
-            grep -Eq "^\${benchmark}[[:space:]]*:" p11-rocksdb-db-bench.log || {
+            grep -Eq "^${benchmark}[[:space:]]*:" p11-rocksdb-db-bench.log || {
               echo "Missing db_bench result for ${benchmark}" >&2
               exit 1
             }
