@@ -257,3 +257,16 @@ as an ordinary second AddKey.
   any accepted payload and compares membership decisions.
 - The RocksDB differential matrix now also validates `CRC32C::ExtendSoftware`
   across chunk boundaries.
+
+
+
+## 14. P11 primitive benchmark measurement correction
+
+The primitive Bloom benchmark reports negative-query and positive-query durations
+separately. Query strings are generated before timing, so string formatting/allocation
+is not charged to the filter lookup. Every inserted key is checked and any false
+negative fails the benchmark. One unreported warm-up run is performed for each policy
+before measured rounds. The CSV records separate query counts, both query durations,
+false-positive count/rate, positive matches and false negatives. Do not compare the
+older combined `query_ms` field with the corrected negative-query duration as if they
+measured the same operation.
