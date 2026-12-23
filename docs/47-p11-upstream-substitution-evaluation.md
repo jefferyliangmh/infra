@@ -270,3 +270,15 @@ before measured rounds. The CSV records separate query counts, both query durati
 false-positive count/rate, positive matches and false negatives. Do not compare the
 older combined `query_ms` field with the corrected negative-query duration as if they
 measured the same operation.
+
+
+## 15. Release-build requirement for performance evidence
+
+All P11 performance measurements must be produced by an optimized Release build.
+Correctness tests may run in Debug or Release, but benchmark executables and the
+unmodified upstream `db_bench` used for performance comparisons must not be built
+with Debug settings. The workflow configures the P11 integration as Release so the
+adapter benchmarks and upstream `db_bench` share the same optimized build
+configuration. A run that reports disabled optimization or enabled debug assertions
+is functional evidence only; its timing results must not be used for performance
+conclusions.

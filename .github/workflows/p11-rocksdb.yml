@@ -31,7 +31,7 @@ jobs:
       - name: Configure exact upstream commit
         run: |
           cmake -S . -B build-p11 \
-            -DCMAKE_BUILD_TYPE=Debug \
+            -DCMAKE_BUILD_TYPE=Release \
             -DINFRA_BUILD_TESTS=ON \
             -DINFRA_BUILD_EXAMPLES=OFF \
             -DINFRA_BUILD_BENCHMARKS=OFF \
