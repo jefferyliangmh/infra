@@ -1,5 +1,6 @@
 #include "infra/filter/bloom_filter.hpp"
 #include "infra/hash/xxh64.hpp"
+#include "infra/codec/crc32c.hpp"
 #include "bloom_filter_internal.hpp"
 
 #include <algorithm>
@@ -16,8 +17,9 @@ constexpr std::array<std::byte, 8> kMagic{
     static_cast<std::byte>('F'), static_cast<std::byte>('R'),
     static_cast<std::byte>('A'), static_cast<std::byte>('B'),
     static_cast<std::byte>('F'), std::byte{0}};
-constexpr std::uint16_t kVersion = 1;
+constexpr std::uint16_t kVersion = 2;
 constexpr std::uint16_t kHeader = 36;
+constexpr std::size_t kTrailer = sizeof(std::uint32_t);
 constexpr std::uint32_t kHashId = 1; // XXH64 + Bloom double hashing, version 1
 constexpr std::size_t kScale = 1000;
 constexpr double kLn2 = 0.6931471805599453094;
@@ -76,10 +78,11 @@ std::vector<std::byte> BloomFilter::Serialize() const {
         (bit_count_ != 0 && (bit_count_ < 64 || bit_count_ % 64 != 0 ||
          probe_count_ == 0 || probe_count_ > 30 || words_.size() != bit_count_ / 64)))
         throw std::logic_error("inconsistent Bloom filter state");
-    if (words_.size() > (std::vector<std::byte>{}.max_size() - kHeader) / 8)
+    constexpr std::size_t kFixedBytes = kHeader + kTrailer;
+    if (words_.size() > (std::vector<std::byte>{}.max_size() - kFixedBytes) / 8)
         throw std::length_error("Bloom serialization size overflow");
     std::vector<std::byte> out;
-    out.reserve(kHeader + words_.size() * 8);
+    out.reserve(kFixedBytes + words_.size() * 8);
     out.insert(out.end(), kMagic.begin(), kMagic.end());
     AppendLE(out, kVersion, 2);
     AppendLE(out, kHeader, 2);
@@ -88,12 +91,16 @@ std::vector<std::byte> BloomFilter::Serialize() const {
     AppendLE(out, bit_count_, 8);
     AppendLE(out, seed_, 8);
     for (auto word : words_) AppendLE(out, word, 8);
+    // The checksum protects structurally valid header changes (e.g. seed or
+    // probe count corruption), which could otherwise turn a Bloom negative
+    // into a false negative after deserialization.
+    AppendLE(out, infra::codec::CRC32C::Compute(out), kTrailer);
     return out;
 }
 
 std::expected<BloomFilter, BloomFilterSerializationError>
 BloomFilter::Deserialize(ByteView in) {
-    if (in.size() < kHeader)
+    if (in.size() < kHeader + kTrailer)
         return std::unexpected(BloomFilterSerializationError::input_too_small);
     if (!std::equal(kMagic.begin(), kMagic.end(), in.begin()))
         return std::unexpected(BloomFilterSerializationError::invalid_magic);
@@ -110,8 +117,12 @@ BloomFilter::Deserialize(ByteView in) {
     if (bits64 == 0) {
         if (probes != 0)
             return std::unexpected(BloomFilterSerializationError::invalid_parameters);
-        if (in.size() != kHeader)
+        if (in.size() != kHeader + kTrailer)
             return std::unexpected(BloomFilterSerializationError::size_mismatch);
+        const auto stored_crc = ReadLE(in, kHeader, kTrailer);
+        const auto computed_crc = infra::codec::CRC32C::Compute(in.first(kHeader));
+        if (stored_crc != computed_crc)
+            return std::unexpected(BloomFilterSerializationError::checksum_mismatch);
         return BloomFilter({}, 0, 0, seed);
     }
     if (bits64 < 64 || bits64 % 64 != 0 || probes == 0 || probes > 30)
@@ -121,16 +132,22 @@ BloomFilter::Deserialize(ByteView in) {
             return std::unexpected(BloomFilterSerializationError::size_overflow);
     }
     const auto count = bits64 / 64;
+    constexpr std::size_t kFixedBytes = kHeader + kTrailer;
     if (count > std::vector<std::uint64_t>{}.max_size() ||
-        count > (std::numeric_limits<std::size_t>::max() - kHeader) / 8)
+        count > (std::numeric_limits<std::size_t>::max() - kFixedBytes) / 8)
         return std::unexpected(BloomFilterSerializationError::size_overflow);
-    const auto expected = kHeader + static_cast<std::size_t>(count) * 8;
-    if (in.size() != expected)
+    const auto payload_size = kHeader + static_cast<std::size_t>(count) * 8;
+    const auto expected_size = payload_size + kTrailer;
+    if (in.size() != expected_size)
         return std::unexpected(BloomFilterSerializationError::size_mismatch);
+    const auto stored_crc = ReadLE(in, payload_size, kTrailer);
+    const auto computed_crc = infra::codec::CRC32C::Compute(in.first(payload_size));
+    if (stored_crc != computed_crc)
+        return std::unexpected(BloomFilterSerializationError::checksum_mismatch);
 
     std::vector<std::uint64_t> words;
     words.reserve(static_cast<std::size_t>(count));
-    for (std::size_t offset = kHeader; offset < expected; offset += 8)
+    for (std::size_t offset = kHeader; offset < payload_size; offset += 8)
         words.push_back(ReadLE(in, offset, 8));
     return BloomFilter(std::move(words), static_cast<std::size_t>(bits64),
                        static_cast<std::size_t>(probes), seed);

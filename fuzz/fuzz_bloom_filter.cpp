@@ -11,6 +11,23 @@
 
 extern "C" int LLVMFuzzerTestOneInput(
     const std::uint8_t* data, std::size_t size) {
+    const infra::ByteView fuzz_input{
+        reinterpret_cast<const std::byte*>(data), size};
+    const auto decoded_input =
+        infra::filter::BloomFilter::Deserialize(fuzz_input);
+    if (decoded_input) {
+        const auto canonical = decoded_input->Serialize();
+        const auto round_trip =
+            infra::filter::BloomFilter::Deserialize(canonical);
+        if (!round_trip ||
+            round_trip->BitCount() != decoded_input->BitCount() ||
+            round_trip->ProbeCount() != decoded_input->ProbeCount() ||
+            round_trip->MightContain(fuzz_input) !=
+                decoded_input->MightContain(fuzz_input)) {
+            std::abort();
+        }
+    }
+
     const auto bits_per_key = size == 0
         ? 10u
         : static_cast<std::uint32_t>(data[0] % 30u) + 1u;

@@ -175,9 +175,12 @@ These exact commits are reproducible P11 baselines; do not follow moving branche
 
 ## 11. P11-A Bloom persistence and RocksDB adapter
 
-infra now has a 36-byte self-describing header: magic, format version, hash algorithm
-ID, probe count, bit count and seed, all little-endian. Deserialization validates the
-header, algorithm, parameters, overflow and exact payload size before allocation.
+infra serialization format v2 has a 36-byte self-describing header plus a 4-byte
+CRC32C trailer. The header contains magic, format version, hash algorithm ID, probe
+count, bit count and seed, all little-endian. Deserialization validates the header,
+algorithm, parameters, overflow, exact payload size and CRC32C before allocation.
+The prior P11-only experimental v1 format is intentionally not accepted as v2; the
+RocksDB adapter uses a distinct `infra.P11.BloomFilterPolicy.v2` compatibility name.
 The Builder supports 0.001 bits/key precision and uses rounded
 bits/key × ln(2) probe count.
 
@@ -226,8 +229,31 @@ using its built-in Bloom filter; the matched DB API workload is what compares th
 infra adapter against built-in policy with identical generated keys and operations.
 No performance result is claimed until the raw CSV/log artifacts are produced.
 
-The first RocksDB CI attempt successfully configured the pinned source and built the
-full static RocksDB library plus the infra adapter, but its integration test compile
-failed because RocksDB 11.14.0 exposes `DestroyDB` as a namespace-level function,
-not `DB::DestroyDB`. The next consolidated batch corrects that call and adds the
-differential and DB-level tests above.
+The earlier integration compile issue from calling `DB::DestroyDB` was corrected to
+the RocksDB namespace-level `DestroyDB` API. A later audit also corrected the DB
+benchmark's FilterPolicy shared ownership type. The next hardening batch adds an
+intrinsic CRC32C trailer to the Bloom format and implements RocksDB's documented
+AddKey/AddKeyAndAlt de-duplication semantics rather than treating the alternate key
+as an ordinary second AddKey.
+
+
+## 13. P11-C: Bloom payload integrity and upstream filter-builder semantics
+
+- Serialization version advanced from experimental v1 to v2. The v2 payload retains
+  its 36-byte explicit little-endian header and appends a 4-byte CRC32C over header
+  plus bit-array bytes. This catches valid-looking corruption of seed, probe count
+  and payload fields, not only malformed lengths.
+- The parser validates structure and exact payload length before checking the CRC,
+  then allocates the word array only after the checksum succeeds.
+- Corrupt, unsupported or old v1 payloads fail open through the RocksDB reader.
+  The RocksDB policy name and compatibility name are advanced to v2 so the on-disk
+  format change is not advertised as read-compatible with P11 v1.
+- The RocksDB adapter now follows `FilterBitsBuilder` de-duplication rules for
+  `AddKey` and `AddKeyAndAlt`; the estimate counts unique XXH64 hashes actually
+  added to infra's builder. A dedicated integration test covers pair-to-pair
+  de-duplication and the rule that a standalone AddKey is not compared with a
+  stale prior alternate.
+- The Bloom fuzzer now feeds arbitrary bytes into `Deserialize`, then round-trips
+  any accepted payload and compares membership decisions.
+- The RocksDB differential matrix now also validates `CRC32C::ExtendSoftware`
+  across chunk boundaries.

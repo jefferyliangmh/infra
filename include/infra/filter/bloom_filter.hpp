@@ -12,7 +12,8 @@ namespace infra::filter {
 
 enum class BloomFilterSerializationError {
     input_too_small, invalid_magic, unsupported_version, unsupported_hash,
-    invalid_header, invalid_parameters, size_overflow, size_mismatch
+    invalid_header, invalid_parameters, size_overflow, size_mismatch,
+    checksum_mismatch
 };
 
 class BloomFilter final {

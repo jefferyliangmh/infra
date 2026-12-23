@@ -40,7 +40,7 @@ void TestPrivateBuilderReaderContract() {
     Require(fp>=0.0 && fp<=1.0,"bad false-positive estimate");
     std::unique_ptr<const char[]> storage;
     const Slice encoded=b->Finish(&storage);
-    Require(encoded.size()>=36,"missing encoded header");
+    Require(encoded.size()>=40,"missing encoded header/checksum");
     std::unique_ptr<FilterBitsReader> r(policy.GetFilterBitsReader(encoded));
     for(int i=0;i<count;++i) {
         auto k="present-"+std::to_string(i);
@@ -88,6 +88,41 @@ void TestDbReopen() {
     db.reset(); Ok(DestroyDB(path.string(),o),"DestroyDB");
 }
 
+
+void TestAddKeyAndAltDeDuplication() {
+    InfraBloomFilterPolicy policy(9.9, 0x5566778899aabbccULL);
+    BlockBasedTableOptions options;
+    FilterBuildingContext context(options);
+    std::unique_ptr<FilterBitsBuilder> builder(policy.GetBuilderWithContext(context));
+    Require(static_cast<bool>(builder), "dedup test builder is null");
+
+    builder->AddKey(Slice("k1"));
+    Require(builder->EstimateEntriesAdded() == 1, "AddKey initial estimate");
+
+    builder->AddKeyAndAlt(Slice("k2"), Slice("a2"));
+    Require(builder->EstimateEntriesAdded() == 3, "AddKeyAndAlt first pair");
+
+    builder->AddKeyAndAlt(Slice("k3"), Slice("a3"));
+    Require(builder->EstimateEntriesAdded() == 5, "AddKeyAndAlt second pair");
+
+    // RocksDB explicitly requires AddKey(k4) not to de-duplicate against a3,
+    // the alternate from the previous AddKeyAndAlt call.
+    builder->AddKey(Slice("a3"));
+    Require(builder->EstimateEntriesAdded() == 6,
+            "standalone AddKey must not de-duplicate against stale alternate");
+    builder->AddKey(Slice("a3"));
+    Require(builder->EstimateEntriesAdded() == 6,
+            "standalone AddKey must de-duplicate against previous main key");
+
+    // AddKeyAndAlt after AddKey uses the new main key, not the older pair state.
+    builder->AddKeyAndAlt(Slice("a3"), Slice("k4"));
+    Require(builder->EstimateEntriesAdded() == 7,
+            "AddKeyAndAlt must de-duplicate against the immediately preceding main key");
+    builder->AddKeyAndAlt(Slice("k4"), Slice("k4"));
+    Require(builder->EstimateEntriesAdded() == 7,
+            "identical key/alternate and previous alternate must be de-duplicated");
+}
+
 void TestCrc32cAgainstRocksDb() {
     std::mt19937_64 random(0x435243333243ULL);
     const std::array<std::size_t, 26> lengths{
@@ -104,18 +139,20 @@ void TestCrc32cAgainstRocksDb() {
                     "infra CRC32C differs from RocksDB crc32c::Value");
             Require(infra::codec::CRC32C::ComputeSoftware(view)==upstream,
                     "infra software CRC32C differs from RocksDB");
-            std::uint32_t infra_crc=0, rocks_crc=0;
+            std::uint32_t infra_crc=0, infra_software_crc=0, rocks_crc=0;
             std::size_t pos=0;
             while(pos<view.size()) {
                 const std::size_t chunk=std::min<std::size_t>(
                     (pos%97)+1,view.size()-pos);
                 const auto part=view.subspan(pos,chunk);
                 infra_crc=infra::codec::CRC32C::Extend(infra_crc,part);
+                infra_software_crc=infra::codec::CRC32C::ExtendSoftware(infra_software_crc,part);
                 rocks_crc=crc32c::Extend(
                     rocks_crc,reinterpret_cast<const char*>(part.data()),part.size());
                 pos+=chunk;
             }
-            Require(infra_crc==upstream && rocks_crc==upstream,
+            Require(infra_crc==upstream && infra_software_crc==upstream &&
+                    rocks_crc==upstream,
                     "CRC32C incremental extension differs across implementations");
         }
     }
@@ -149,6 +186,7 @@ void TestXxh64AgainstRocksDb() {
 int main() {
     try {
         TestPrivateBuilderReaderContract();
+        TestAddKeyAndAltDeDuplication();
         TestDbReopen();
         TestCrc32cAgainstRocksDb();
         TestXxh64AgainstRocksDb();

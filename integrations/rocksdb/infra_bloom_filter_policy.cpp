@@ -1,5 +1,6 @@
 #include "infra_bloom_filter_policy.hpp"
 #include "infra/filter/bloom_filter.hpp"
+#include "infra/hash/xxh64.hpp"
 #include <table/block_based/filter_policy_internal.h>
 #include <algorithm>
 #include <cmath>
@@ -10,21 +11,60 @@
 
 namespace ROCKSDB_NAMESPACE {
 namespace {
-constexpr std::size_t kHeaderBytes = 36;
+constexpr std::size_t kHeaderBytes = 40;
 constexpr double kLn2 = 0.6931471805599453094;
 infra::ByteView AsBytes(const Slice& s) noexcept {
     return {reinterpret_cast<const std::byte*>(s.data()), s.size()};
 }
 class InfraBuilder final : public FilterBitsBuilder {
 public:
-    InfraBuilder(double bpk, std::uint64_t seed) : bpk_(bpk), builder_(bpk, seed) {}
+    InfraBuilder(double bpk, std::uint64_t seed)
+        : bpk_(bpk), seed_(seed), builder_(bpk, seed) {}
+
     void AddKey(const Slice& key) override {
-        builder_.Add(AsBytes(key));
+        const auto hash = HashKey(key);
+        // A standalone AddKey only de-duplicates against the preceding main
+        // key. It intentionally breaks the previous key/alternate pair so a
+        // subsequent key is not de-duplicated against a stale alternate.
+        if (!has_last_key_ || hash != last_key_hash_) AddUnique(hash);
+        last_key_hash_ = hash;
+        has_last_key_ = true;
+        has_last_alt_ = false;
+    }
+
+    void AddKeyAndAlt(const Slice& key, const Slice& alt) override {
+        const auto key_hash = HashKey(key);
+        const auto alt_hash = HashKey(alt);
+        const bool key_seen =
+            (has_last_key_ && key_hash == last_key_hash_) ||
+            (has_last_alt_ && key_hash == last_alt_hash_) ||
+            key_hash == alt_hash;
+        const bool alt_seen =
+            (has_last_key_ && alt_hash == last_key_hash_) ||
+            (has_last_alt_ && alt_hash == last_alt_hash_) ||
+            alt_hash == key_hash;
+        if (!key_seen) AddUnique(key_hash);
+        if (!alt_seen) AddUnique(alt_hash);
+
+        last_key_hash_ = key_hash;
+        last_alt_hash_ = alt_hash;
+        has_last_key_ = true;
+        has_last_alt_ = true;
+    }
+
+    std::size_t EstimateEntriesAdded() override { return count_; }
+
+private:
+    [[nodiscard]] std::uint64_t HashKey(const Slice& key) const noexcept {
+        return infra::hash::XXH64::Compute(AsBytes(key), seed_);
+    }
+
+    void AddUnique(std::uint64_t hash) {
+        builder_.AddHash(hash);
         if (count_ != std::numeric_limits<std::size_t>::max()) ++count_;
     }
-    void AddKeyAndAlt(const Slice& key, const Slice& alt) override {
-        AddKey(key); AddKey(alt);
-    }
+
+public:
     std::size_t EstimateEntriesAdded() override { return count_; }
     Slice Finish(std::unique_ptr<const char[]>* storage) override {
         auto bytes = std::move(builder_).Finish().Serialize();
@@ -55,8 +95,13 @@ public:
     }
 private:
     double bpk_;
+    std::uint64_t seed_;
     infra::filter::BloomFilterBuilder builder_;
     std::size_t count_{0};
+    std::uint64_t last_key_hash_{0};
+    std::uint64_t last_alt_hash_{0};
+    bool has_last_key_{false};
+    bool has_last_alt_{false};
 };
 class InfraReader final : public FilterBitsReader {
 public:
@@ -74,7 +119,7 @@ private:
 
 InfraBloomFilterPolicy::InfraBloomFilterPolicy(double bpk, std::uint64_t seed) noexcept
     : bits_per_key_(std::isfinite(bpk) ? std::clamp(bpk,1.0,30.0) : 9.9), seed_(seed) {}
-const char* InfraBloomFilterPolicy::Name() const { return "infra.P11.BloomFilterPolicy.v1"; }
+const char* InfraBloomFilterPolicy::Name() const { return "infra.P11.BloomFilterPolicy.v2"; }
 const char* InfraBloomFilterPolicy::CompatibilityName() const { return Name(); }
 FilterBitsBuilder* InfraBloomFilterPolicy::GetBuilderWithContext(const FilterBuildingContext&) const {
     return new InfraBuilder(bits_per_key_,seed_);

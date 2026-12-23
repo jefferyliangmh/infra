@@ -34,6 +34,12 @@ void TestEmptyAndFractional() {
     INFRA_CHECK(empty_copy && empty_copy->Empty());
     INFRA_CHECK(empty_copy->Serialize() == empty_bytes);
 
+    auto damaged_empty = empty_bytes;
+    damaged_empty.back() ^= std::byte{0x01};
+    INFRA_CHECK(BloomFilter::Deserialize(damaged_empty).error() ==
+                BloomFilterSerializationError::checksum_mismatch);
+
+
     BloomFilterBuilder builder(9.9, 123);
     std::vector<std::string> keys;
     for (int i = 0; i < 5000; ++i) {
@@ -111,7 +117,7 @@ void TestRejectsCorruption() {
     INFRA_CHECK(BloomFilter::Deserialize({}).error() == BloomFilterSerializationError::input_too_small);
     auto bad = valid; bad[0] = std::byte{0};
     INFRA_CHECK(BloomFilter::Deserialize(bad).error() == BloomFilterSerializationError::invalid_magic);
-    bad = valid; SetLE(bad, 8, 2, 2);
+    bad = valid; SetLE(bad, 8, 1, 2);
     INFRA_CHECK(BloomFilter::Deserialize(bad).error() == BloomFilterSerializationError::unsupported_version);
     bad = valid; SetLE(bad, 10, 35, 2);
     INFRA_CHECK(BloomFilter::Deserialize(bad).error() == BloomFilterSerializationError::invalid_header);
@@ -125,6 +131,20 @@ void TestRejectsCorruption() {
     INFRA_CHECK(BloomFilter::Deserialize(bad).error() == BloomFilterSerializationError::size_mismatch);
     bad = valid; bad.push_back(std::byte{0});
     INFRA_CHECK(BloomFilter::Deserialize(bad).error() == BloomFilterSerializationError::size_mismatch);
+
+    // Structurally valid field corruption must be caught by the serialized CRC.
+    bad = valid;
+    bad[28] ^= std::byte{0x80}; // seed
+    INFRA_CHECK(BloomFilter::Deserialize(bad).error() ==
+                BloomFilterSerializationError::checksum_mismatch);
+    bad = valid;
+    bad[36] ^= std::byte{0x01}; // first Bloom word
+    INFRA_CHECK(BloomFilter::Deserialize(bad).error() ==
+                BloomFilterSerializationError::checksum_mismatch);
+    bad = valid;
+    bad.back() ^= std::byte{0x01}; // checksum trailer
+    INFRA_CHECK(BloomFilter::Deserialize(bad).error() ==
+                BloomFilterSerializationError::checksum_mismatch);
 }
 
 void TestConcurrentQueries() {
