@@ -1,6 +1,7 @@
 #include "infra_bloom_filter_policy.hpp"
 
 #include <rocksdb/table.h>
+#include <table/block_based/filter_policy_internal.h>
 
 #include <chrono>
 #include <iomanip>
