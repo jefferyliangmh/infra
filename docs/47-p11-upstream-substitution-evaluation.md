@@ -282,3 +282,15 @@ adapter benchmarks and upstream `db_bench` share the same optimized build
 configuration. A run that reports disabled optimization or enabled debug assertions
 is functional evidence only; its timing results must not be used for performance
 conclusions.
+
+
+## 16. RocksDB RTTI compatibility in Release integration builds
+
+The pinned RocksDB revision defaults `USE_RTTI=AUTO`, which enables RTTI
+in Debug but disables it in Release. The infra FilterPolicy adapter derives
+from RocksDB's polymorphic `FilterPolicy`, so a Release integration build must
+set `USE_RTTI=ON` for the upstream RocksDB library as well as the adapter.
+Without this setting the upstream static library omits the base-class typeinfo
+and the adapter test executable fails to link. This is an ABI/build-configuration
+requirement, not a benchmark workaround; both implementations are still built
+with Release optimization.
