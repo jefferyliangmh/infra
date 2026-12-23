@@ -1,135 +1,170 @@
-// ============================================================================
-// 文件: src/filter/bloom_filter.cpp
-// 模块: 过滤组件：Bloom Filter 构建与查询
-// 职责: 把 XXH64 哈希映射到紧凑位数组，以概率型预筛查减少后续精确索引访问。
-// 设计要点:
-//   - 位数按 key_count * bits_per_key 计算，并向上对齐到 64 bit word；最小使用 64 bit。
-//   - 探测次数近似使用 bits_per_key * ln(2)，并限制在 [1, 30]，控制误判率与 CPU 成本。
-//   - 使用双重哈希 position(i) = h1 + i * delta，避免为每个探测点重复完整哈希输入。
-//   - Builder 先预留完整批量哈希容量，再执行 noexcept 哈希，保证 AddBatch 不留下半批结果。
-// 注意事项: Bloom Filter 可误判存在但不能误判不存在；构建和查询必须使用相同 seed 与哈希方案。
-// ============================================================================
-
 #include "infra/filter/bloom_filter.hpp"
-
 #include "infra/hash/xxh64.hpp"
 #include "bloom_filter_internal.hpp"
 
 #include <algorithm>
-#include <bit>
+#include <array>
+#include <cmath>
 #include <limits>
 #include <stdexcept>
 #include <utility>
 
 namespace infra::filter {
 namespace {
+constexpr std::array<std::byte, 8> kMagic{
+    static_cast<std::byte>('I'), static_cast<std::byte>('N'),
+    static_cast<std::byte>('F'), static_cast<std::byte>('R'),
+    static_cast<std::byte>('A'), static_cast<std::byte>('B'),
+    static_cast<std::byte>('F'), std::byte{0}};
+constexpr std::uint16_t kVersion = 1;
+constexpr std::uint16_t kHeader = 36;
+constexpr std::uint32_t kHashId = 1; // XXH64 + Bloom double hashing, version 1
+constexpr std::size_t kScale = 1000;
+constexpr double kLn2 = 0.6931471805599453094;
 
-// Bloom 的近似最优探测次数为 (m/n) * ln(2)。这里以 0.69 近似 ln(2)，
-// 并将次数限制到 [1, 30]，避免极端参数导致循环成本过高或出现 0 次探测。
-[[nodiscard]] std::size_t ProbeCountFor(std::uint32_t bits_per_key) noexcept {
-    const auto probes = static_cast<std::size_t>(
-        static_cast<double>(bits_per_key) * 0.69);
-    return std::clamp<std::size_t>(probes, 1, 30);
+void AppendLE(std::vector<std::byte>& out, std::uint64_t value, std::size_t width) {
+    for (std::size_t i = 0; i < width; ++i) {
+        out.push_back(static_cast<std::byte>(value & 0xffu));
+        value >>= 8;
+    }
 }
-
-// 计算位数组长度并对齐到 64 位 word。所有乘法和 +63 的对齐运算都先做溢出检查，
-// 否则 size_t 回绕可能导致实际分配远小于预期，后续位索引越界。
-[[nodiscard]] std::size_t CheckedBitCount(
-    std::size_t key_count, std::uint32_t bits_per_key) {
-    constexpr std::size_t kMinimumBits = 64;
-    if (key_count > (std::numeric_limits<std::size_t>::max() - 7) / bits_per_key) {
-        throw std::length_error("Bloom filter size overflows size_t");
-    }
-    const std::size_t requested = key_count * bits_per_key;
-    const std::size_t bits = std::max(kMinimumBits, requested);
-    if (bits > std::numeric_limits<std::size_t>::max() - 63) {
-        throw std::length_error("Bloom filter word count overflows size_t");
-    }
+std::uint64_t ReadLE(ByteView in, std::size_t offset, std::size_t width) noexcept {
+    std::uint64_t value = 0;
+    for (std::size_t i = 0; i < width; ++i)
+        value |= static_cast<std::uint64_t>(
+            std::to_integer<std::uint8_t>(in[offset + i])) << (i * 8);
+    return value;
+}
+std::uint32_t Normalize(double bits) noexcept {
+    if (!std::isfinite(bits)) bits = 10.0;
+    return static_cast<std::uint32_t>(std::llround(std::clamp(bits, 1.0, 30.0) * 1000.0));
+}
+std::size_t Probes(std::uint32_t milli) noexcept {
+    return std::clamp<std::size_t>(
+        static_cast<std::size_t>(std::llround((milli / 1000.0) * kLn2)), 1, 30);
+}
+std::size_t CheckedBitCount(std::size_t count, std::uint32_t milli) {
+    const auto max = std::numeric_limits<std::size_t>::max();
+    if (count > max / milli) throw std::length_error("Bloom size overflow");
+    const auto scaled = count * milli;
+    const auto requested = scaled / kScale + (scaled % kScale != 0);
+    const auto bits = std::max<std::size_t>(64, requested);
+    if (bits > max - 63) throw std::length_error("Bloom bit alignment overflow");
     return ((bits + 63) / 64) * 64;
 }
-
 } // namespace
 
-BloomFilter::BloomFilter(std::vector<std::uint64_t> words,
-                         std::size_t bit_count,
-                         std::size_t probe_count,
-                         std::uint64_t seed) noexcept
-    : words_(std::move(words)),
-      bit_count_(bit_count),
-      probe_count_(probe_count),
-      seed_(seed) {}
+BloomFilter::BloomFilter(std::vector<std::uint64_t> words, std::size_t bits,
+                         std::size_t probes, std::uint64_t seed) noexcept
+    : words_(std::move(words)), bit_count_(bits), probe_count_(probes), seed_(seed) {}
 
-// 查询路径只读，因此同一个完成构建的 BloomFilter 可被多个线程并发访问。
-// 若任一探测位为 0，可确定该 Key 从未被插入；全部为 1 只代表可能存在（假阳性）。
 bool BloomFilter::MightContain(ByteView key) const noexcept {
     if (Empty()) return true;
-
-    const std::uint64_t hash = infra::hash::XXH64::Compute(key, seed_);
-    const std::uint64_t first = static_cast<std::uint32_t>(hash);
-    const std::uint64_t delta = detail::BloomProbeDelta(hash);
-    std::uint64_t position = first;
-
+    const auto hash = infra::hash::XXH64::Compute(key, seed_);
+    std::uint64_t pos = static_cast<std::uint32_t>(hash);
+    const auto delta = detail::BloomProbeDelta(hash);
     for (std::size_t i = 0; i < probe_count_; ++i) {
-        const std::size_t bit = static_cast<std::size_t>(position % bit_count_);
-        if ((words_[bit / 64] & (std::uint64_t{1} << (bit % 64))) == 0) {
-            return false;
-        }
-        position += delta;
+        const auto bit = static_cast<std::size_t>(pos % bit_count_);
+        if ((words_[bit / 64] & (std::uint64_t{1} << (bit % 64))) == 0) return false;
+        pos += delta;
     }
     return true;
 }
 
-BloomFilterBuilder::BloomFilterBuilder(
-    std::uint32_t bits_per_key, std::uint64_t seed) noexcept
-    : bits_per_key_(std::clamp<std::uint32_t>(bits_per_key, 1, 30)),
-      probe_count_(ProbeCountFor(bits_per_key_)),
-      seed_(seed) {}
+std::vector<std::byte> BloomFilter::Serialize() const {
+    if ((bit_count_ == 0 && (!words_.empty() || probe_count_ != 0)) ||
+        (bit_count_ != 0 && (bit_count_ < 64 || bit_count_ % 64 != 0 ||
+         probe_count_ == 0 || probe_count_ > 30 || words_.size() != bit_count_ / 64)))
+        throw std::logic_error("inconsistent Bloom filter state");
+    if (words_.size() > (std::vector<std::byte>{}.max_size() - kHeader) / 8)
+        throw std::length_error("Bloom serialization size overflow");
+    std::vector<std::byte> out;
+    out.reserve(kHeader + words_.size() * 8);
+    out.insert(out.end(), kMagic.begin(), kMagic.end());
+    AppendLE(out, kVersion, 2);
+    AppendLE(out, kHeader, 2);
+    AppendLE(out, kHashId, 4);
+    AppendLE(out, probe_count_, 4);
+    AppendLE(out, bit_count_, 8);
+    AppendLE(out, seed_, 8);
+    for (auto word : words_) AppendLE(out, word, 8);
+    return out;
+}
+
+std::expected<BloomFilter, BloomFilterSerializationError>
+BloomFilter::Deserialize(ByteView in) {
+    if (in.size() < kHeader)
+        return std::unexpected(BloomFilterSerializationError::input_too_small);
+    if (!std::equal(kMagic.begin(), kMagic.end(), in.begin()))
+        return std::unexpected(BloomFilterSerializationError::invalid_magic);
+    if (ReadLE(in, 8, 2) != kVersion)
+        return std::unexpected(BloomFilterSerializationError::unsupported_version);
+    if (ReadLE(in, 10, 2) != kHeader)
+        return std::unexpected(BloomFilterSerializationError::invalid_header);
+    if (ReadLE(in, 12, 4) != kHashId)
+        return std::unexpected(BloomFilterSerializationError::unsupported_hash);
+
+    const auto probes = ReadLE(in, 16, 4);
+    const auto bits64 = ReadLE(in, 20, 8);
+    const auto seed = ReadLE(in, 28, 8);
+    if (bits64 == 0) {
+        if (probes != 0)
+            return std::unexpected(BloomFilterSerializationError::invalid_parameters);
+        if (in.size() != kHeader)
+            return std::unexpected(BloomFilterSerializationError::size_mismatch);
+        return BloomFilter({}, 0, 0, seed);
+    }
+    if (bits64 < 64 || bits64 % 64 != 0 || probes == 0 || probes > 30)
+        return std::unexpected(BloomFilterSerializationError::invalid_parameters);
+    if constexpr (sizeof(std::size_t) < sizeof(std::uint64_t)) {
+        if (bits64 > std::numeric_limits<std::size_t>::max())
+            return std::unexpected(BloomFilterSerializationError::size_overflow);
+    }
+    const auto count = bits64 / 64;
+    if (count > std::vector<std::uint64_t>{}.max_size() ||
+        count > (std::numeric_limits<std::size_t>::max() - kHeader) / 8)
+        return std::unexpected(BloomFilterSerializationError::size_overflow);
+    const auto expected = kHeader + static_cast<std::size_t>(count) * 8;
+    if (in.size() != expected)
+        return std::unexpected(BloomFilterSerializationError::size_mismatch);
+
+    std::vector<std::uint64_t> words;
+    words.reserve(static_cast<std::size_t>(count));
+    for (std::size_t offset = kHeader; offset < expected; offset += 8)
+        words.push_back(ReadLE(in, offset, 8));
+    return BloomFilter(std::move(words), static_cast<std::size_t>(bits64),
+                       static_cast<std::size_t>(probes), seed);
+}
+
+BloomFilterBuilder::BloomFilterBuilder(double bits, std::uint64_t seed) noexcept
+    : bits_per_key_milli_(Normalize(bits)),
+      probe_count_(Probes(bits_per_key_milli_)), seed_(seed) {}
 
 void BloomFilterBuilder::Add(ByteView key) {
     hashes_.push_back(infra::hash::XXH64::Compute(key, seed_));
 }
-
-void BloomFilterBuilder::AddHash(std::uint64_t hash) {
-    hashes_.push_back(hash);
-}
-
-// 批量添加采用预留后提交：先检查 max_size 算术并 Reserve 完整目标容量。
-// XXH64::Compute 为 noexcept；Reserve 成功后追加哈希不会再因 vector 扩容失败而留下部分批次。
+void BloomFilterBuilder::AddHash(std::uint64_t hash) { hashes_.push_back(hash); }
 void BloomFilterBuilder::AddBatch(std::span<const ByteView> keys) {
-    if (keys.size() > hashes_.max_size() - hashes_.size()) {
-        throw std::length_error("Bloom filter hash batch exceeds vector max_size");
-    }
+    if (keys.size() > hashes_.max_size() - hashes_.size())
+        throw std::length_error("Bloom batch exceeds vector max_size");
     hashes_.reserve(hashes_.size() + keys.size());
-    // 完整容量会在追加任何哈希前预留；哈希计算本身为 noexcept，
-    // 因此分配失败不会留下只追加了一部分的批次。
-    for (const ByteView key : keys) Add(key);
+    for (const auto key : keys) Add(key);
 }
-
-// Finish 是右值限定操作，表示消费构建过程并生成不可变过滤器。
-// 先精确计算/分配最终位数组，再遍历收集的哈希并置位；返回后不再保留可变 Builder 状态。
 BloomFilter BloomFilterBuilder::Finish() && {
     if (hashes_.empty()) return {};
-
-    const std::size_t bit_count = CheckedBitCount(hashes_.size(), bits_per_key_);
-    std::vector<std::uint64_t> words(bit_count / 64, 0);
-
-    // 位数组分配成功后再移动哈希缓冲：若前面的尺寸检查或分配失败，Builder 原内容仍可重试。
+    const auto bits = CheckedBitCount(hashes_.size(), bits_per_key_milli_);
+    std::vector<std::uint64_t> words(bits / 64, 0);
     auto hashes = std::move(hashes_);
-    hashes_.clear(); // 让已消费状态可观察为 NumKeys() == 0，而不依赖 moved-from vector 的未指定内容。
-
-    // 双重哈希产生一组探测位置：每轮 position += delta；uint64_t 自然模 2^64 回绕，
-    // 再对 bit_count 取模映射到位数组。BloomProbeDelta 保证步长非零，避免重复探测同一位。
-    for (const std::uint64_t hash : hashes) {
-        std::uint64_t position = static_cast<std::uint32_t>(hash);
-        const std::uint64_t delta = detail::BloomProbeDelta(hash);
+    hashes_.clear();
+    for (auto hash : hashes) {
+        std::uint64_t pos = static_cast<std::uint32_t>(hash);
+        const auto delta = detail::BloomProbeDelta(hash);
         for (std::size_t i = 0; i < probe_count_; ++i) {
-            const std::size_t bit = static_cast<std::size_t>(position % bit_count);
+            const auto bit = static_cast<std::size_t>(pos % bits);
             words[bit / 64] |= std::uint64_t{1} << (bit % 64);
-            position += delta;
+            pos += delta;
         }
     }
-
-    return BloomFilter(std::move(words), bit_count, probe_count_, seed_);
+    return BloomFilter(std::move(words), bits, probe_count_, seed_);
 }
-
 } // namespace infra::filter

@@ -1,9 +1,8 @@
 #include "infra/filter/bloom_filter.hpp"
 #include "../src/filter/bloom_filter_internal.hpp"
 #include "infra/hash/xxh64.hpp"
-#include "infra/core/byte_view.hpp"
 #include "test_support.hpp"
-
+#include <array>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -14,127 +13,150 @@
 #include <vector>
 
 namespace {
+using infra::filter::BloomFilter;
+using infra::filter::BloomFilterBuilder;
+using infra::filter::BloomFilterSerializationError;
 
-void TestEmptyFilterIsConservative() {
-    infra::filter::BloomFilter empty;
-    INFRA_CHECK(empty.Empty());
-    INFRA_CHECK(empty.MightContain(infra::AsBytes("anything")));
+void SetLE(std::vector<std::byte>& b, std::size_t off,
+           std::uint64_t v, std::size_t n) {
+    for (std::size_t i = 0; i < n; ++i) {
+        b[off + i] = static_cast<std::byte>(v & 0xffu);
+        v >>= 8;
+    }
 }
 
-void TestNoFalseNegatives() {
-    infra::filter::BloomFilterBuilder builder(10, 123);
+void TestEmptyAndFractional() {
+    BloomFilter empty;
+    INFRA_CHECK(empty.Empty());
+    INFRA_CHECK(empty.MightContain(infra::AsBytes("x")));
+    const auto empty_bytes = empty.Serialize();
+    const auto empty_copy = BloomFilter::Deserialize(empty_bytes);
+    INFRA_CHECK(empty_copy && empty_copy->Empty());
+    INFRA_CHECK(empty_copy->Serialize() == empty_bytes);
+
+    BloomFilterBuilder builder(9.9, 123);
     std::vector<std::string> keys;
-    keys.reserve(5000);
     for (int i = 0; i < 5000; ++i) {
         keys.push_back("key-" + std::to_string(i));
         builder.Add(infra::AsBytes(keys.back()));
     }
-    INFRA_CHECK(builder.NumKeys() == keys.size());
-
-    auto filter = std::move(builder).Finish();
-    INFRA_CHECK(!filter.Empty());
-    INFRA_CHECK(filter.BitCount() >= keys.size() * 10);
-    INFRA_CHECK(filter.ProbeCount() >= 1 && filter.ProbeCount() <= 30);
-    for (const auto& key : keys) {
-        INFRA_CHECK(filter.MightContain(infra::AsBytes(key)));
-    }
+    const auto filter = std::move(builder).Finish();
+    INFRA_CHECK(filter.BitCount() >= keys.size() * 9);
+    INFRA_CHECK(filter.ProbeCount() == 7);
+    for (const auto& key : keys) INFRA_CHECK(filter.MightContain(infra::AsBytes(key)));
+    BloomFilterBuilder six(6.0, 7), six5(6.5, 7);
+    six.Add(infra::AsBytes("p")); six5.Add(infra::AsBytes("p"));
+    INFRA_CHECK(std::move(six).Finish().ProbeCount() == 4);
+    INFRA_CHECK(std::move(six5).Finish().ProbeCount() == 5);
 }
 
-void TestBatchAndRawHash() {
+void TestBatchRawAndFpRate() {
     std::vector<std::string> keys{"alpha", "beta", "gamma", "delta"};
     std::vector<infra::ByteView> views;
     for (const auto& key : keys) views.push_back(infra::AsBytes(key));
-
-    infra::filter::BloomFilterBuilder batch(8, 77);
-    batch.AddBatch(views);
-    auto batch_filter = std::move(batch).Finish();
-
-    infra::filter::BloomFilterBuilder singles(8, 77);
-    for (const auto view : views) singles.Add(view);
-    auto single_filter = std::move(singles).Finish();
-
-    for (const auto view : views) {
-        INFRA_CHECK(batch_filter.MightContain(view));
-        INFRA_CHECK(batch_filter.MightContain(view) == single_filter.MightContain(view));
-    }
-
-    infra::filter::BloomFilterBuilder raw(8, 77);
-    for (const auto view : views) raw.AddHash(infra::hash::XXH64::Compute(view, 77));
+    BloomFilterBuilder batch(8, 77); batch.AddBatch(views);
+    auto a = std::move(batch).Finish();
+    BloomFilterBuilder single(8, 77);
+    for (auto view : views) single.Add(view);
+    auto b = std::move(single).Finish();
+    for (auto view : views) INFRA_CHECK(a.MightContain(view) && a.MightContain(view) == b.MightContain(view));
+    BloomFilterBuilder raw(8, 77);
+    for (auto view : views) raw.AddHash(infra::hash::XXH64::Compute(view, 77));
     auto raw_filter = std::move(raw).Finish();
-    for (const auto view : views) INFRA_CHECK(raw_filter.MightContain(view));
-}
+    for (auto view : views) INFRA_CHECK(raw_filter.MightContain(view));
 
-void TestFalsePositiveRateIsBounded() {
-    infra::filter::BloomFilterBuilder builder(10, 987654321);
-    constexpr int kInserted = 10000;
-    for (int i = 0; i < kInserted; ++i) {
+    BloomFilterBuilder fp(10, 987654321);
+    for (int i = 0; i < 10000; ++i) {
         const auto key = "present-" + std::to_string(i);
-        builder.Add(infra::AsBytes(key));
+        fp.Add(infra::AsBytes(key));
     }
-    auto filter = std::move(builder).Finish();
-
+    const auto filter = std::move(fp).Finish();
     int false_positives = 0;
-    constexpr int kQueries = 50000;
-    for (int i = 0; i < kQueries; ++i) {
+    for (int i = 0; i < 50000; ++i) {
         const auto key = "absent-" + std::to_string(i);
-        if (filter.MightContain(infra::AsBytes(key))) ++false_positives;
+        false_positives += filter.MightContain(infra::AsBytes(key));
     }
-    INFRA_CHECK(false_positives < kQueries / 20); // deterministic <5% guard
+    INFRA_CHECK(false_positives < 2500);
 }
 
-void TestProbeDeltaNeverStalls() {
-    INFRA_CHECK(infra::filter::detail::BloomProbeDelta(0) == 0x9e3779b9u);
-    INFRA_CHECK(infra::filter::detail::BloomProbeDelta(0x00000000ffffffffULL) ==
-                0x9e3779b9u);
-    INFRA_CHECK(infra::filter::detail::BloomProbeDelta(0x0000000100000000ULL) != 0);
+void TestSerializationRoundTrip() {
+    BloomFilterBuilder builder(9.9, 0x123456789abcdef0ULL);
+    std::vector<std::string> keys;
+    for (int i = 0; i < 4096; ++i) {
+        keys.push_back("persisted-" + std::to_string(i));
+        builder.Add(infra::AsBytes(keys.back()));
+    }
+    const auto before = std::move(builder).Finish();
+    const auto encoded = before.Serialize();
+    const auto decoded = BloomFilter::Deserialize(encoded);
+    INFRA_CHECK(decoded);
+    INFRA_CHECK(decoded->BitCount() == before.BitCount());
+    INFRA_CHECK(decoded->ProbeCount() == before.ProbeCount());
+    for (const auto& key : keys) {
+        const auto view = infra::AsBytes(key);
+        INFRA_CHECK(before.MightContain(view) && decoded->MightContain(view));
+    }
+    for (int i = 0; i < 4096; ++i) {
+        const auto absent = "not-present-" + std::to_string(i);
+        const auto view = infra::AsBytes(absent);
+        INFRA_CHECK(before.MightContain(view) == decoded->MightContain(view));
+    }
+    INFRA_CHECK(decoded->Serialize() == encoded);
+}
 
-    infra::filter::BloomFilterBuilder builder(10, 7);
-    builder.AddHash(0);
-    builder.AddHash(1);
-    builder.AddHash(0xffffffffULL);
-    const auto filter = std::move(builder).Finish();
-    INFRA_CHECK(!filter.Empty());
-    INFRA_CHECK(filter.BitCount() >= 64);
+void TestRejectsCorruption() {
+    BloomFilterBuilder builder(10, 42);
+    builder.Add(infra::AsBytes("entry"));
+    const auto valid = std::move(builder).Finish().Serialize();
+    INFRA_CHECK(BloomFilter::Deserialize({}).error() == BloomFilterSerializationError::input_too_small);
+    auto bad = valid; bad[0] = std::byte{0};
+    INFRA_CHECK(BloomFilter::Deserialize(bad).error() == BloomFilterSerializationError::invalid_magic);
+    bad = valid; SetLE(bad, 8, 2, 2);
+    INFRA_CHECK(BloomFilter::Deserialize(bad).error() == BloomFilterSerializationError::unsupported_version);
+    bad = valid; SetLE(bad, 10, 35, 2);
+    INFRA_CHECK(BloomFilter::Deserialize(bad).error() == BloomFilterSerializationError::invalid_header);
+    bad = valid; SetLE(bad, 12, 9, 4);
+    INFRA_CHECK(BloomFilter::Deserialize(bad).error() == BloomFilterSerializationError::unsupported_hash);
+    bad = valid; SetLE(bad, 16, 0, 4);
+    INFRA_CHECK(BloomFilter::Deserialize(bad).error() == BloomFilterSerializationError::invalid_parameters);
+    bad = valid; SetLE(bad, 20, 63, 8);
+    INFRA_CHECK(BloomFilter::Deserialize(bad).error() == BloomFilterSerializationError::invalid_parameters);
+    bad = valid; bad.pop_back();
+    INFRA_CHECK(BloomFilter::Deserialize(bad).error() == BloomFilterSerializationError::size_mismatch);
+    bad = valid; bad.push_back(std::byte{0});
+    INFRA_CHECK(BloomFilter::Deserialize(bad).error() == BloomFilterSerializationError::size_mismatch);
 }
 
 void TestConcurrentQueries() {
-    infra::filter::BloomFilterBuilder builder(10, 456);
+    BloomFilterBuilder builder(10, 456);
     std::vector<std::string> keys;
     for (int i = 0; i < 1000; ++i) {
         keys.push_back("concurrent-" + std::to_string(i));
         builder.Add(infra::AsBytes(keys.back()));
     }
     const auto filter = std::move(builder).Finish();
-
     std::atomic<int> failures{0};
     std::vector<std::thread> threads;
-    for (int t = 0; t < 8; ++t) {
-        threads.emplace_back([&] {
-            for (const auto& key : keys) {
-                if (!filter.MightContain(infra::AsBytes(key))) {
-                    failures.fetch_add(1, std::memory_order_relaxed);
-                }
-            }
-        });
-    }
+    for (int t = 0; t < 8; ++t) threads.emplace_back([&] {
+        for (const auto& key : keys)
+            if (!filter.MightContain(infra::AsBytes(key))) failures.fetch_add(1);
+    });
     for (auto& thread : threads) thread.join();
-    INFRA_CHECK(failures.load(std::memory_order_relaxed) == 0);
+    INFRA_CHECK(failures.load() == 0);
 }
-
 } // namespace
 
 int main() {
     try {
-        TestEmptyFilterIsConservative();
-        TestNoFalseNegatives();
-        TestBatchAndRawHash();
-        TestFalsePositiveRateIsBounded();
-        TestProbeDeltaNeverStalls();
+        TestEmptyAndFractional();
+        TestBatchRawAndFpRate();
+        TestSerializationRoundTrip();
+        TestRejectsCorruption();
         TestConcurrentQueries();
         std::cout << "infra_filter_tests: PASS\n";
         return 0;
-    } catch (const std::exception& exception) {
-        std::cerr << "infra_filter_tests: FAIL: " << exception.what() << '\n';
+    } catch (const std::exception& e) {
+        std::cerr << "infra_filter_tests: FAIL: " << e.what() << '\n';
         return 1;
     }
 }

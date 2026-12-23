@@ -1,0 +1,59 @@
+name: P11 RocksDB substitution
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - "CMakeLists.txt"
+      - "include/infra/filter/**"
+      - "src/filter/**"
+      - "tests/test_bloom_filter.cpp"
+      - "integrations/rocksdb/**"
+      - "docs/47-p11-upstream-substitution-evaluation.md"
+      - ".github/workflows/p11-rocksdb.yml"
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: p11-rocksdb-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+jobs:
+  linux-rocksdb:
+    name: RocksDB v11.14.0 Bloom substitution (Linux x64)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install prerequisites
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config liburing-dev
+      - name: Configure exact upstream commit
+        run: |
+          cmake -S . -B build-p11 \
+            -DCMAKE_BUILD_TYPE=Debug \
+            -DINFRA_BUILD_TESTS=ON \
+            -DINFRA_BUILD_EXAMPLES=OFF \
+            -DINFRA_BUILD_BENCHMARKS=OFF \
+            -DINFRA_BUILD_ROCKSDB_INTEGRATION=ON \
+            -DWITH_TESTS=ON -DWITH_ALL_TESTS=ON \
+            -DWITH_BENCHMARK_TOOLS=OFF -DWITH_TOOLS=OFF -DWITH_CORE_TOOLS=OFF \
+            -DWITH_GFLAGS=OFF -DWITH_LIBURING=OFF \
+            -DWITH_SNAPPY=OFF -DWITH_LZ4=OFF -DWITH_ZLIB=OFF \
+            -DWITH_ZSTD=OFF -DWITH_BZ2=OFF -DWITH_JEMALLOC=OFF
+      - name: Build adapter and upstream Bloom suites
+        run: |
+          cmake --build build-p11 --parallel 4 --target \
+            infra_filter_tests infra_rocksdb_bloom_filter_tests \
+            infra_rocksdb_bloom_filter_benchmarks bloom_test db_bloom_filter_test
+      - name: Run infra and unchanged upstream tests
+        run: |
+          ctest --test-dir build-p11 --output-on-failure -R "infra_filter_tests|infra_rocksdb_bloom_filter_tests"
+          ./build-p11/bloom_test
+          ./build-p11/db_bloom_filter_test
+      - name: Run matched benchmark and save raw samples
+        run: ./build-p11/infra_rocksdb_bloom_filter_benchmarks 5 100000 100000 | tee p11-rocksdb-bloom.csv
+      - uses: actions/upload-artifact@v4
+        with:
+          name: p11-rocksdb-bloom-linux
+          path: p11-rocksdb-bloom.csv
+          if-no-files-found: error

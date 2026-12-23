@@ -149,3 +149,54 @@ directory/target; do not add RocksDB, Beast or oneTBB as mandatory runtime depen
 - Keep integration work on an independent branch and Draft PR; do not merge automatically.
 - Prefer a consolidated CI run after the full batch instead of repeated per-component CI.
 - Report exact commits, tests, skipped cases, raw benchmark artifacts and CI results.
+
+
+## 9. Pinned upstream baselines (2026-12-23)
+
+| Project | Release/tag | Exact commit |
+|---|---|---|
+| RocksDB | v11.14.0 | `3f56cbf410d680da46af16e6f19ab10da52be2f5` |
+| Boost.Beast | Boost 1.93.0 / `boost-1.93.0` | `94fc9398f64bf049195e0d9ec5be8a7602c660fb` |
+| oneTBB | v2023.3.0 | `ffcea93a2c43897055bc98b8df296ced0a5faa45` |
+
+These exact commits are reproducible P11 baselines; do not follow moving branches.
+
+## 10. First-pass component audit
+
+| infra component | Upstream contract | Decision | Required validation |
+|---|---|---|---|
+| Bloom Filter | RocksDB persists filter payloads in SSTs and recreates readers after reopen. Its private builder contract includes AddKey/AddKeyAndAlt, entry/space/FP estimates and Finish. | Adaptable with infra-owned format; not bit-compatible with RocksDB built-in Bloom. | Versioned serialization, malformed-input fail-open, builder/reader and DB reopen tests. |
+| CRC32C | Same Castagnoli CRC32C family; infra has incremental, software and SSE4.2 paths. | Strong candidate, not accepted yet. | Differential checksum vectors and alignment/chunk matrix. |
+| XXH64 | Same non-cryptographic hash family and seed-based interface. | Strong candidate, not accepted yet. | Differential vectors around 32-byte boundaries, unaligned buffers and seeds. |
+| ShardedLRUCache | RocksDB Cache has explicit handle refs, pin/release, capacity mutation, usage/pinned accounting, callbacks and cache tiers. infra returns shared ownership and fixed per-shard capacity. | Partial, not drop-in. | Map resource and accounting semantics before designing any adapter. |
+| Compression Registry | RocksDB compression contracts include block framing, dictionary/context and error/output-limit behavior. infra Codec is a generic byte-vector plugin API. | Partial, adapter required. | Algorithm/framing mapping and malformed-input/output-limit tests. |
+| ByteCodec/PrefixBlock | RocksDB coding/slice utilities have specific varint/endian/prefix/bounds rules. | Candidate for differential tests. | Run exact upstream vectors; distinguish general encoding from RocksDB-specific block formats. |
+| Native File I/O | RocksDB Env/WritableFile/RandomAccessFile include durability, sync, direct-I/O and alignment semantics. | No equivalence claim. | Separate durability and file-contract audit. |
+
+## 11. P11-A Bloom persistence and RocksDB adapter
+
+infra now has a 36-byte self-describing header: magic, format version, hash algorithm
+ID, probe count, bit count and seed, all little-endian. Deserialization validates the
+header, algorithm, parameters, overflow and exact payload size before allocation.
+The Builder supports 0.001 bits/key precision and uses rounded
+bits/key × ln(2) probe count.
+
+The optional `INFRA_BUILD_ROCKSDB_INTEGRATION` fetches RocksDB's exact commit and
+uses its private `table/block_based/filter_policy_internal.h` seam. It is intentionally
+P11-only and excluded from installed/public infra headers. Its serialized payload
+is infra-specific, not compatible with RocksDB built-in Bloom bytes. Corrupt or
+unknown payloads fail open to avoid false negatives.
+
+The batch adds:
+- `infra_filter_tests`: round-trip query equivalence, corrupted headers/lengths,
+  fractional bits/key, false-positive guard and concurrent reads.
+- `infra_rocksdb_bloom_filter_tests`: direct builder/reader semantics plus DB
+  Flush → close → reopen → hit/miss validation.
+- Unmodified upstream `bloom_test` and `db_bloom_filter_test` suites.
+- `infra_rocksdb_bloom_filter_benchmarks`: matched input/query sets against built-in
+  RocksDB Bloom and infra adapter, reporting per-round build/query time, bytes,
+  false positives and positives.
+- `.github/workflows/p11-rocksdb.yml`: Linux x86_64 test/measurement workflow.
+
+No pass or speedup is claimed until the new workflow completes. This experiment does
+not assume infra Bloom outperforms RocksDB's built-in Bloom/Ribbon implementations.
