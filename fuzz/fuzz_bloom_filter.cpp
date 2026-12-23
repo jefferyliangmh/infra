@@ -11,8 +11,9 @@
 
 extern "C" int LLVMFuzzerTestOneInput(
     const std::uint8_t* data, std::size_t size) {
-    const infra::ByteView fuzz_input{
-        reinterpret_cast<const std::byte*>(data), size};
+    const infra::ByteView fuzz_input = size == 0
+        ? infra::ByteView{}
+        : infra::ByteView{reinterpret_cast<const std::byte*>(data), size};
     const auto decoded_input =
         infra::filter::BloomFilter::Deserialize(fuzz_input);
     if (decoded_input) {

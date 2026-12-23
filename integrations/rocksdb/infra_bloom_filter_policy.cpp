@@ -52,8 +52,6 @@ public:
         has_last_alt_ = true;
     }
 
-    std::size_t EstimateEntriesAdded() override { return count_; }
-
 private:
     [[nodiscard]] std::uint64_t HashKey(const Slice& key) const noexcept {
         return infra::hash::XXH64::Compute(AsBytes(key), seed_);
