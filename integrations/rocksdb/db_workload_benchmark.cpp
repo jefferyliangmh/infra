@@ -158,7 +158,7 @@ int main(int argc,char** argv) {
         }
         const std::string value(128,'v');
 
-        std::unique_ptr<const FilterPolicy> rocks_policy(NewBloomFilterPolicy(9.9));
+        std::shared_ptr<const FilterPolicy> rocks_policy(NewBloomFilterPolicy(9.9));
         std::cout<<"policy,round,keys,queries,write_flush_ms,hit_read_ms,miss_read_ms,"
                    "sst_bytes,bloom_useful,bloom_full_positive,bloom_true_positive,"
                    "bloom_false_positive,bloom_checks,observed_false_positive_rate\n";
