@@ -26,7 +26,7 @@ jobs:
       - name: Install prerequisites
         run: |
           sudo apt-get update
-          sudo apt-get install -y pkg-config liburing-dev
+          sudo apt-get install -y pkg-config liburing-dev libgflags-dev
       - name: Configure exact upstream commit
         run: |
           cmake -S . -B build-p11 \
@@ -37,7 +37,7 @@ jobs:
             -DINFRA_BUILD_ROCKSDB_INTEGRATION=ON \
             -DWITH_TESTS=ON -DWITH_ALL_TESTS=ON \
             -DWITH_BENCHMARK_TOOLS=ON -DWITH_TOOLS=OFF -DWITH_CORE_TOOLS=OFF \
-            -DWITH_GFLAGS=OFF -DWITH_LIBURING=OFF \
+            -DWITH_GFLAGS=ON -DWITH_LIBURING=OFF \
             -DWITH_SNAPPY=OFF -DWITH_LZ4=OFF -DWITH_ZLIB=OFF \
             -DWITH_ZSTD=OFF -DWITH_BZ2=OFF -DWITH_JEMALLOC=OFF
       - name: Build adapter and upstream Bloom suites
@@ -66,6 +66,12 @@ jobs:
             --key_size=16 --value_size=128 --bloom_bits=10 \
             --compression_type=none --cache_size=0 --statistics \
             --db=/tmp/p11-rocksdb-db-bench | tee p11-rocksdb-db-bench.log
+          for benchmark in fillseq readrandom readmissing; do
+            grep -Eq "^\${benchmark}[[:space:]]*:" p11-rocksdb-db-bench.log || {
+              echo "Missing db_bench result for ${benchmark}" >&2
+              exit 1
+            }
+          done
       - uses: actions/upload-artifact@v4
         with:
           name: p11-rocksdb-linux
