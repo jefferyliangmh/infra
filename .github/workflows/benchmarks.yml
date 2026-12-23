@@ -181,35 +181,3 @@ jobs:
           assert len(raw) == 18, len(raw)
           assert all(float(row["ns_op"]) > 0 for row in raw)
           PY
-
-  windows-iocp-benchmark:
-    name: Native IOCP batching benchmarks (Windows x64)
-    runs-on: windows-latest
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Configure release benchmark build
-        run: cmake -S . -B build-bench -DINFRA_BUILD_TESTS=OFF -DINFRA_BUILD_EXAMPLES=OFF -DINFRA_BUILD_BENCHMARKS=ON
-      - name: Build native I/O benchmark
-        run: cmake --build build-bench --config Release --target infra_native_async_io_benchmarks --parallel 2
-      - name: Run IOCP batch-size matrix
-        run: .\build-bench\Release\infra_native_async_io_benchmarks.exe --rounds 21 --operations 512 --raw-samples build-bench/native-iocp-samples.csv | Tee-Object -FilePath build-bench/native-iocp-run.csv
-      - name: Smoke test IOCP batch-size matrix
-        shell: pwsh
-        run: |
-          $csvLines = Get-Content build-bench/native-iocp-run.csv | Where-Object { $_ -and -not $_.StartsWith("#") }
-          $rows = @($csvLines | ConvertFrom-Csv)
-          if ($rows.Count -ne 80) { throw "Expected 80 IOCP rows across queue depths, got $($rows.Count)" }
-          $modes = @($rows | Select-Object -ExpandProperty mode -Unique | Sort-Object)
-          $expected = @()
-          foreach ($depth in @(32, 64, 128, 256)) {
-            foreach ($batch in @(1, 8, 32, 128, 256)) {
-              $expected += "iocp_batch_$($batch)_q$($depth)"
-            }
-          }
-          $expected = @($expected | Sort-Object)
-          if (Compare-Object $expected $modes) { throw "Unexpected IOCP queue/batch matrix: $($modes -join ',')" }
-          if (@($rows | Where-Object { [double]$_.median_ns_op -le 0 -or [double]$_.mib_per_second -le 0 -or [double]$_.process_cpu_pct -lt 0 }).Count -ne 0) { throw "Invalid IOCP benchmark metrics" }
-          $samples = Import-Csv build-bench/native-iocp-samples.csv
-          if ($samples.Count -ne 1680) { throw "Expected 1680 raw IOCP samples, got $($samples.Count)" }
-          if (@($samples | Where-Object { [double]$_.ns_op -le 0 -or [double]$_.process_cpu_pct -lt 0 }).Count -ne 0) { throw "Invalid IOCP raw samples" }

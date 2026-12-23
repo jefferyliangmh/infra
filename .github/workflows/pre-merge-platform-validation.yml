@@ -1,0 +1,70 @@
+name: Pre-merge cross-platform validation
+
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened, labeled]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pre-merge-platform-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  windows-msvc:
+    name: Windows MSVC build, tests and installed consumer
+    if: ${{ github.event_name == 'workflow_dispatch' || contains(github.event.pull_request.labels.*.name, 'pre-merge-platform-validation') }}
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Configure
+        run: cmake -S . -B build -A x64 -DINFRA_BUILD_TESTS=ON -DINFRA_BUILD_EXAMPLES=ON
+      - name: Build
+        run: cmake --build build --config Release --parallel 2
+      - name: Run tests
+        run: ctest --test-dir build -C Release --output-on-failure
+      - name: Install package
+        run: cmake --install build --config Release --prefix install-prefix
+      - name: Configure installed consumer
+        run: cmake -S tests/consumer -B consumer-build -A x64 -DCMAKE_PREFIX_PATH=${{ github.workspace }}/install-prefix
+      - name: Build installed consumer
+        run: cmake --build consumer-build --config Release --parallel 2
+      - name: Test installed consumer
+        run: ctest --test-dir consumer-build -C Release --output-on-failure
+
+  windows-iocp-benchmark:
+    name: Windows IOCP benchmark build and matrix validation
+    if: ${{ github.event_name == 'workflow_dispatch' || contains(github.event.pull_request.labels.*.name, 'pre-merge-platform-validation') }}
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Configure benchmark build
+        run: cmake -S . -B build-bench -DINFRA_BUILD_TESTS=OFF -DINFRA_BUILD_EXAMPLES=OFF -DINFRA_BUILD_BENCHMARKS=ON
+      - name: Build IOCP benchmark
+        run: cmake --build build-bench --config Release --target infra_native_async_io_benchmarks --parallel 2
+      - name: Run IOCP batch-size matrix
+        run: .\\build-bench\\Release\\infra_native_async_io_benchmarks.exe --rounds 21 --operations 512 --raw-samples build-bench/native-iocp-samples.csv | Tee-Object -FilePath build-bench/native-iocp-run.csv
+      - name: Validate IOCP metrics and sample counts
+        shell: pwsh
+        run: |
+          $csvLines = Get-Content build-bench/native-iocp-run.csv | Where-Object { $_ -and -not $_.StartsWith("#") }
+          $rows = @($csvLines | ConvertFrom-Csv)
+          if ($rows.Count -ne 80) { throw "Expected 80 IOCP rows, got $($rows.Count)" }
+          $modes = @($rows | Select-Object -ExpandProperty mode -Unique | Sort-Object)
+          $expected = @()
+          foreach ($depth in @(32, 64, 128, 256)) {
+            foreach ($batch in @(1, 8, 32, 128, 256)) {
+              $expected += "iocp_batch_$($batch)_q$($depth)"
+            }
+          }
+          $expected = @($expected | Sort-Object)
+          if (Compare-Object $expected $modes) { throw "Unexpected IOCP batch matrix" }
+          if (@($rows | Where-Object { [double]$_.median_ns_op -le 0 -or [double]$_.mib_per_second -le 0 -or [double]$_.process_cpu_pct -lt 0 }).Count -ne 0) { throw "Invalid IOCP metrics" }
+          $samples = Import-Csv build-bench/native-iocp-samples.csv
+          if ($samples.Count -ne 1680) { throw "Expected 1680 raw IOCP samples, got $($samples.Count)" }
+          if (@($samples | Where-Object { [double]$_.ns_op -le 0 -or [double]$_.process_cpu_pct -lt 0 }).Count -ne 0) { throw "Invalid IOCP raw samples" }
