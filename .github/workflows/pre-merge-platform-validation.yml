@@ -48,7 +48,7 @@ jobs:
       - name: Build IOCP benchmark
         run: cmake --build build-bench --config Release --target infra_native_async_io_benchmarks --parallel 2
       - name: Run IOCP batch-size matrix
-        run: .\\build-bench\\Release\\infra_native_async_io_benchmarks.exe --rounds 21 --operations 512 --raw-samples build-bench/native-iocp-samples.csv | Tee-Object -FilePath build-bench/native-iocp-run.csv
+        run: .\build-bench\Release\infra_native_async_io_benchmarks.exe --rounds 21 --operations 512 --raw-samples build-bench/native-iocp-samples.csv | Tee-Object -FilePath build-bench/native-iocp-run.csv
       - name: Validate IOCP metrics and sample counts
         shell: pwsh
         run: |
