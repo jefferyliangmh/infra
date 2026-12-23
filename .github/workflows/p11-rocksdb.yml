@@ -48,11 +48,16 @@ jobs:
             bloom_test db_bloom_filter_test crc32c_test hash_test db_bench
       - name: Run infra and unchanged upstream tests
         run: |
+          set -o pipefail
           ctest --test-dir build-p11 --output-on-failure -R "infra_filter_tests|infra_rocksdb_bloom_filter_tests"
-          ./build-p11/_deps/rocksdb-build/bloom_test
-          ./build-p11/_deps/rocksdb-build/db_bloom_filter_test
-          ./build-p11/_deps/rocksdb-build/crc32c_test
-          ./build-p11/_deps/rocksdb-build/hash_test
+          for test in bloom_test db_bloom_filter_test crc32c_test hash_test; do
+            log="p11-rocksdb-${test}.log"
+            "./build-p11/_deps/rocksdb-build/${test}" 2>&1 | tee "${log}"
+            if grep -Eiq "Skipping|Please install gflags" "${log}"; then
+              echo "Upstream test ${test} was skipped instead of executed" >&2
+              exit 1
+            fi
+          done
       - name: Run matched Bloom primitive benchmark
         run: ./build-p11/infra_rocksdb_bloom_filter_benchmarks 5 100000 100000 | tee p11-rocksdb-bloom-primitives.csv
       - name: Run matched RocksDB database workload benchmark
@@ -79,4 +84,8 @@ jobs:
             p11-rocksdb-bloom-primitives.csv
             p11-rocksdb-db-workload.csv
             p11-rocksdb-db-bench.log
+            p11-rocksdb-bloom_test.log
+            p11-rocksdb-db_bloom_filter_test.log
+            p11-rocksdb-crc32c_test.log
+            p11-rocksdb-hash_test.log
           if-no-files-found: error
