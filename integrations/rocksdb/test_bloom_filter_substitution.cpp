@@ -8,6 +8,10 @@
 #include <table/block_based/filter_policy_internal.h>
 #include "util/crc32c.h"
 #include "util/xxhash.h"
+// RocksDB's vendored xxHash header exposes XXH64 as a macro alias. Keep its
+// compiled symbol name but prevent the macro from rewriting infra::hash::XXH64.
+#undef XXH64
+#undef XXH_NAMESPACE
 #include <array>
 #include <algorithm>
 #include <random>
@@ -172,7 +176,7 @@ void TestXxh64AgainstRocksDb() {
         for(std::size_t offset=0;offset<16;++offset) {
             const infra::ByteView view{storage.data()+offset,length};
             for(const auto seed:seeds) {
-                const auto upstream=static_cast<std::uint64_t>(ROCKSDB_XXH64(
+                const auto upstream=static_cast<std::uint64_t>(::ROCKSDB_XXH64(
                     view.data(),view.size(),seed));
                 const auto infra_hash=infra::hash::XXH64::Compute(view,seed);
                 Require(infra_hash==upstream,
