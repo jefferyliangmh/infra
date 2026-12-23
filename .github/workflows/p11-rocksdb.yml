@@ -49,10 +49,10 @@ jobs:
       - name: Run infra and unchanged upstream tests
         run: |
           ctest --test-dir build-p11 --output-on-failure -R "infra_filter_tests|infra_rocksdb_bloom_filter_tests"
-          ./build-p11/bloom_test
-          ./build-p11/db_bloom_filter_test
-          ./build-p11/crc32c_test
-          ./build-p11/hash_test
+          ./build-p11/_deps/rocksdb-build/bloom_test
+          ./build-p11/_deps/rocksdb-build/db_bloom_filter_test
+          ./build-p11/_deps/rocksdb-build/crc32c_test
+          ./build-p11/_deps/rocksdb-build/hash_test
       - name: Run matched Bloom primitive benchmark
         run: ./build-p11/infra_rocksdb_bloom_filter_benchmarks 5 100000 100000 | tee p11-rocksdb-bloom-primitives.csv
       - name: Run matched RocksDB database workload benchmark
@@ -60,7 +60,7 @@ jobs:
       - name: Run unmodified RocksDB db_bench baseline
         run: |
           rm -rf /tmp/p11-rocksdb-db-bench
-          ./build-p11/db_bench \
+          ./build-p11/_deps/rocksdb-build/db_bench \
             --benchmarks=fillseq,readrandom,readmissing \
             --num=50000 --reads=50000 --threads=1 \
             --key_size=16 --value_size=128 --bloom_bits=10 \
