@@ -350,7 +350,7 @@ if(INFRA_BUILD_ROCKSDB_INTEGRATION)
     set(ROCKSDB_BUILD_SHARED OFF CACHE BOOL "" FORCE)
     set(WITH_TESTS ON CACHE BOOL "" FORCE)
     set(WITH_ALL_TESTS ON CACHE BOOL "" FORCE)
-    set(WITH_BENCHMARK_TOOLS OFF CACHE BOOL "" FORCE)
+    set(WITH_BENCHMARK_TOOLS ON CACHE BOOL "" FORCE)
     set(WITH_CORE_TOOLS OFF CACHE BOOL "" FORCE)
     set(WITH_TOOLS OFF CACHE BOOL "" FORCE)
     set(WITH_GFLAGS OFF CACHE BOOL "" FORCE)
@@ -370,7 +370,7 @@ if(INFRA_BUILD_ROCKSDB_INTEGRATION)
     add_library(infra_rocksdb_filter_adapter STATIC
         integrations/rocksdb/infra_bloom_filter_policy.cpp)
     target_include_directories(infra_rocksdb_filter_adapter PRIVATE ${rocksdb_SOURCE_DIR})
-    target_link_libraries(infra_rocksdb_filter_adapter PUBLIC infra::filter rocksdb)
+    target_link_libraries(infra_rocksdb_filter_adapter PUBLIC infra::filter infra::codec infra::hash rocksdb)
     target_compile_features(infra_rocksdb_filter_adapter PUBLIC cxx_std_23)
     set_target_properties(infra_rocksdb_filter_adapter PROPERTIES
         CXX_STANDARD 23 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
@@ -383,6 +383,14 @@ if(INFRA_BUILD_ROCKSDB_INTEGRATION)
     set_target_properties(infra_rocksdb_bloom_filter_tests PROPERTIES
         CXX_STANDARD 23 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
     add_test(NAME infra_rocksdb_bloom_filter_tests COMMAND infra_rocksdb_bloom_filter_tests)
+
+    add_executable(infra_rocksdb_db_workload_benchmark
+        integrations/rocksdb/db_workload_benchmark.cpp)
+    target_include_directories(infra_rocksdb_db_workload_benchmark PRIVATE ${rocksdb_SOURCE_DIR})
+    target_link_libraries(infra_rocksdb_db_workload_benchmark PRIVATE infra_rocksdb_filter_adapter)
+    target_compile_features(infra_rocksdb_db_workload_benchmark PRIVATE cxx_std_23)
+    set_target_properties(infra_rocksdb_db_workload_benchmark PROPERTIES
+        CXX_STANDARD 23 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
 
     add_executable(infra_rocksdb_bloom_filter_benchmarks
         integrations/rocksdb/bloom_filter_benchmark.cpp)

@@ -36,7 +36,7 @@ jobs:
             -DINFRA_BUILD_BENCHMARKS=OFF \
             -DINFRA_BUILD_ROCKSDB_INTEGRATION=ON \
             -DWITH_TESTS=ON -DWITH_ALL_TESTS=ON \
-            -DWITH_BENCHMARK_TOOLS=OFF -DWITH_TOOLS=OFF -DWITH_CORE_TOOLS=OFF \
+            -DWITH_BENCHMARK_TOOLS=ON -DWITH_TOOLS=OFF -DWITH_CORE_TOOLS=OFF \
             -DWITH_GFLAGS=OFF -DWITH_LIBURING=OFF \
             -DWITH_SNAPPY=OFF -DWITH_LZ4=OFF -DWITH_ZLIB=OFF \
             -DWITH_ZSTD=OFF -DWITH_BZ2=OFF -DWITH_JEMALLOC=OFF
@@ -44,16 +44,33 @@ jobs:
         run: |
           cmake --build build-p11 --parallel 4 --target \
             infra_filter_tests infra_rocksdb_bloom_filter_tests \
-            infra_rocksdb_bloom_filter_benchmarks bloom_test db_bloom_filter_test
+            infra_rocksdb_bloom_filter_benchmarks infra_rocksdb_db_workload_benchmark \
+            bloom_test db_bloom_filter_test crc32c_test hash_test db_bench
       - name: Run infra and unchanged upstream tests
         run: |
           ctest --test-dir build-p11 --output-on-failure -R "infra_filter_tests|infra_rocksdb_bloom_filter_tests"
           ./build-p11/bloom_test
           ./build-p11/db_bloom_filter_test
-      - name: Run matched benchmark and save raw samples
-        run: ./build-p11/infra_rocksdb_bloom_filter_benchmarks 5 100000 100000 | tee p11-rocksdb-bloom.csv
+          ./build-p11/crc32c_test
+          ./build-p11/hash_test
+      - name: Run matched Bloom primitive benchmark
+        run: ./build-p11/infra_rocksdb_bloom_filter_benchmarks 5 100000 100000 | tee p11-rocksdb-bloom-primitives.csv
+      - name: Run matched RocksDB database workload benchmark
+        run: ./build-p11/infra_rocksdb_db_workload_benchmark 3 50000 50000 | tee p11-rocksdb-db-workload.csv
+      - name: Run unmodified RocksDB db_bench baseline
+        run: |
+          rm -rf /tmp/p11-rocksdb-db-bench
+          ./build-p11/db_bench \
+            --benchmarks=fillseq,readrandom,readmissing \
+            --num=50000 --reads=50000 --threads=1 \
+            --key_size=16 --value_size=128 --bloom_bits=10 \
+            --compression_type=none --cache_size=0 --statistics \
+            --db=/tmp/p11-rocksdb-db-bench | tee p11-rocksdb-db-bench.log
       - uses: actions/upload-artifact@v4
         with:
-          name: p11-rocksdb-bloom-linux
-          path: p11-rocksdb-bloom.csv
+          name: p11-rocksdb-linux
+          path: |
+            p11-rocksdb-bloom-primitives.csv
+            p11-rocksdb-db-workload.csv
+            p11-rocksdb-db-bench.log
           if-no-files-found: error

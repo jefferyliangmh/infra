@@ -200,3 +200,34 @@ The batch adds:
 
 No pass or speedup is claimed until the new workflow completes. This experiment does
 not assume infra Bloom outperforms RocksDB's built-in Bloom/Ribbon implementations.
+
+
+## 12. P11-B: checksum/hash differential and DB-level Bloom measurement
+
+The next batch extends the fixed RocksDB build with unmodified upstream
+`crc32c_test`, `hash_test`, and the upstream `db_bench` tool. The adapter test
+also compares infra CRC32C against `rocksdb::crc32c::Value/Extend` and infra XXH64
+against the xxHash XXH64 implementation compiled into the pinned RocksDB library.
+The comparison matrix covers empty and boundary lengths, unaligned offsets, multiple
+seeds and chunked CRC continuation.
+
+The RocksDB DB workload benchmark uses the same generated key/value set and point
+query sets against both Bloom policies. It records:
+- write + flush duration, positive read duration and negative read duration;
+- total SST bytes;
+- `BLOOM_FILTER_USEFUL`, `BLOOM_FILTER_FULL_POSITIVE` and
+  `BLOOM_FILTER_FULL_TRUE_POSITIVE` deltas;
+- false-positive count = full-positive minus true-positive;
+- observed false-positive rate = false-positive / (false-positive + useful).
+
+This separates actual DB-level filter behavior from the low-level builder/reader
+microbenchmark. The unmodified `db_bench` run remains a native upstream baseline
+using its built-in Bloom filter; the matched DB API workload is what compares the
+infra adapter against built-in policy with identical generated keys and operations.
+No performance result is claimed until the raw CSV/log artifacts are produced.
+
+The first RocksDB CI attempt successfully configured the pinned source and built the
+full static RocksDB library plus the infra adapter, but its integration test compile
+failed because RocksDB 11.14.0 exposes `DestroyDB` as a namespace-level function,
+not `DB::DestroyDB`. The next consolidated batch corrects that call and adds the
+differential and DB-level tests above.

@@ -1,8 +1,16 @@
 #include "infra_bloom_filter_policy.hpp"
+#include "infra/codec/crc32c.hpp"
+#include "infra/hash/xxh64.hpp"
 #include <rocksdb/db.h>
 #include <rocksdb/options.h>
 #include <rocksdb/table.h>
+#include <rocksdb/statistics.h>
 #include <table/block_based/filter_policy_internal.h>
+#include "util/crc32c.h"
+#include "util/xxhash.h"
+#include <array>
+#include <algorithm>
+#include <random>
 #include <filesystem>
 #include <iostream>
 #include <memory>
@@ -44,6 +52,12 @@ void TestPrivateBuilderReaderContract() {
         fps+=r->MayMatch(Slice(k));
     }
     Require(fps<4000,"false-positive rate exceeds 20% sanity bound");
+
+    const char corrupt_data[] = "not-an-infra-bloom-payload";
+    std::unique_ptr<FilterBitsReader> fail_open(
+        policy.GetFilterBitsReader(Slice(corrupt_data, sizeof(corrupt_data) - 1)));
+    Require(fail_open->MayMatch(Slice("any-key")),
+            "corrupt filter must fail open rather than create a false negative");
 }
 void TestDbReopen() {
     const auto path=std::filesystem::temp_directory_path()/"infra-p11-rocksdb-filter-db";
@@ -71,12 +85,73 @@ void TestDbReopen() {
         auto k="missing-"+std::to_string(i); std::string v;
         Require(db->Get(ReadOptions(),k,&v).IsNotFound(),"missing key not NotFound");
     }
-    db.reset(); Ok(DB::DestroyDB(path.string(),o),"DestroyDB");
+    db.reset(); Ok(DestroyDB(path.string(),o),"DestroyDB");
 }
+
+void TestCrc32cAgainstRocksDb() {
+    std::mt19937_64 random(0x435243333243ULL);
+    const std::array<std::size_t, 26> lengths{
+        0,1,2,3,4,7,8,9,15,16,17,31,32,33,63,64,65,127,128,255,256,511,512,1024,4096,65537
+    };
+    for(const auto length:lengths) {
+        std::vector<std::byte> storage(length+32);
+        for(auto& b:storage) b=static_cast<std::byte>(random() & 0xffu);
+        for(std::size_t offset=0;offset<16;++offset) {
+            const infra::ByteView view{storage.data()+offset,length};
+            const auto* data=reinterpret_cast<const char*>(view.data());
+            const auto upstream=crc32c::Value(data,view.size());
+            Require(infra::codec::CRC32C::Compute(view)==upstream,
+                    "infra CRC32C differs from RocksDB crc32c::Value");
+            Require(infra::codec::CRC32C::ComputeSoftware(view)==upstream,
+                    "infra software CRC32C differs from RocksDB");
+            std::uint32_t infra_crc=0, rocks_crc=0;
+            std::size_t pos=0;
+            while(pos<view.size()) {
+                const std::size_t chunk=std::min<std::size_t>(
+                    (pos%97)+1,view.size()-pos);
+                const auto part=view.subspan(pos,chunk);
+                infra_crc=infra::codec::CRC32C::Extend(infra_crc,part);
+                rocks_crc=crc32c::Extend(
+                    rocks_crc,reinterpret_cast<const char*>(part.data()),part.size());
+                pos+=chunk;
+            }
+            Require(infra_crc==upstream && rocks_crc==upstream,
+                    "CRC32C incremental extension differs across implementations");
+        }
+    }
+}
+
+void TestXxh64AgainstRocksDb() {
+    std::mt19937_64 random(0x5858483634ULL);
+    const std::array<std::size_t, 25> lengths{
+        0,1,2,3,4,7,8,9,15,16,17,31,32,33,63,64,65,127,128,255,256,1024,4096,8192,65537
+    };
+    const std::array<std::uint64_t,5> seeds{
+        0ULL,1ULL,42ULL,0x123456789abcdef0ULL,0xffffffffffffffffULL
+    };
+    for(const auto length:lengths) {
+        std::vector<std::byte> storage(length+32);
+        for(auto& b:storage) b=static_cast<std::byte>(random() & 0xffu);
+        for(std::size_t offset=0;offset<16;++offset) {
+            const infra::ByteView view{storage.data()+offset,length};
+            for(const auto seed:seeds) {
+                const auto upstream=static_cast<std::uint64_t>(ROCKSDB_XXH64(
+                    view.data(),view.size(),seed));
+                const auto infra_hash=infra::hash::XXH64::Compute(view,seed);
+                Require(infra_hash==upstream,
+                        "infra XXH64 differs from RocksDB's pinned xxHash implementation");
+            }
+        }
+    }
+}
+
 }
 int main() {
     try {
-        TestPrivateBuilderReaderContract(); TestDbReopen();
+        TestPrivateBuilderReaderContract();
+        TestDbReopen();
+        TestCrc32cAgainstRocksDb();
+        TestXxh64AgainstRocksDb();
         std::cout<<"infra_rocksdb_bloom_filter_tests: PASS\n"; return 0;
     } catch(const std::exception& e) {
         std::cerr<<"infra_rocksdb_bloom_filter_tests: FAIL: "<<e.what()<<'\n'; return 1;
