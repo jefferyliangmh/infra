@@ -2,8 +2,6 @@ name: infra-release
 
 on:
   push:
-    branches:
-      - 'integration/**'
     tags:
       - 'v*'
   workflow_dispatch:

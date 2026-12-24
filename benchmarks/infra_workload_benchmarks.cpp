@@ -115,9 +115,9 @@ void RunWorkload(
               << (1.0e9 / median) << ',' << sink << '\n';
     if (raw) {
         for (std::size_t i = 0; i < samples.size(); ++i) {
-            raw << label << ',' << path.keys.size() << ',' << hit_ratio << ','
-                << i << ',' << std::fixed << std::setprecision(2)
-                << samples[i] << '\n';
+            raw << label << ',' << path.keys.size() << ','
+                << std::fixed << std::setprecision(2) << hit_ratio << ','
+                << i << ',' << samples[i] << '\n';
         }
     }
 }

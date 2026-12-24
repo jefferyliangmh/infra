@@ -149,3 +149,8 @@ P10 对公共 API/ABI 边界、native I/O 请求与文件资源生命周期、�
 Shutdown drain、Linux/Windows 平台边界及文档一致性进行最终审查。审查记录、
 已完成的代码级验收和仍需部署环境验证的事项见
 [ P10 final production-readiness review ](docs/46-p10-final-production-readiness-review.md)。
+
+
+## 开发轮转规范
+
+后续重构、缺陷修复和性能优化统一采用“完整审查分析、整体实施、统一提交、集中验证”的轮转方式。流程、审查维度、拆分条件和结果报告要求见 [集中式开发轮转规范](docs/49-development-work-rotation.md)。
