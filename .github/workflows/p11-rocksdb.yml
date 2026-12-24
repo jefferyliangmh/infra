@@ -36,24 +36,35 @@ jobs:
             -DINFRA_BUILD_EXAMPLES=OFF \
             -DINFRA_BUILD_BENCHMARKS=OFF \
             -DINFRA_BUILD_ROCKSDB_INTEGRATION=ON \
-            -DWITH_TESTS=ON -DWITH_ALL_TESTS=ON \
-            -DWITH_BENCHMARK_TOOLS=ON -DWITH_TOOLS=OFF -DWITH_CORE_TOOLS=OFF \
+              -DWITH_BENCHMARK_TOOLS=ON -DWITH_TOOLS=OFF -DWITH_CORE_TOOLS=OFF \
             -DINFRA_ROCKSDB_WITH_GFLAGS=ON -DUSE_RTTI=ON -DWITH_LIBURING=OFF \
             -DWITH_SNAPPY=OFF -DWITH_LZ4=OFF -DWITH_ZLIB=OFF \
             -DWITH_ZSTD=OFF -DWITH_BZ2=OFF -DWITH_JEMALLOC=OFF
-      - name: Build adapter and upstream Bloom suites
+      - name: Configure unmodified upstream correctness-test build
+        run: |
+          cmake -S build-p11/_deps/rocksdb-src -B build-p11-upstream-tests \
+            -DCMAKE_BUILD_TYPE=Debug \
+            -DROCKSDB_BUILD_SHARED=OFF \
+            -DWITH_TESTS=ON -DWITH_ALL_TESTS=ON \
+            -DWITH_BENCHMARK_TOOLS=OFF -DWITH_CORE_TOOLS=OFF -DWITH_TOOLS=OFF \
+            -DWITH_GFLAGS=ON -DUSE_RTTI=ON -DWITH_LIBURING=OFF \
+            -DWITH_SNAPPY=OFF -DWITH_LZ4=OFF -DWITH_ZLIB=OFF \
+            -DWITH_ZSTD=OFF -DWITH_BZ2=OFF -DWITH_JEMALLOC=OFF
+      - name: Build Release adapter and performance tools
         run: |
           cmake --build build-p11 --parallel 4 --target \
             infra_filter_tests infra_rocksdb_bloom_filter_tests \
             infra_rocksdb_bloom_filter_benchmarks infra_rocksdb_db_workload_benchmark \
-            bloom_test db_bloom_filter_test crc32c_test hash_test db_bench
+            db_bench
+          cmake --build build-p11-upstream-tests --parallel 4 --target \
+            bloom_test db_bloom_filter_test crc32c_test hash_test
       - name: Run infra and unchanged upstream tests
         run: |
           set -o pipefail
           ctest --test-dir build-p11 --output-on-failure -R "infra_filter_tests|infra_rocksdb_bloom_filter_tests"
           for test in bloom_test db_bloom_filter_test crc32c_test hash_test; do
             log="p11-rocksdb-${test}.log"
-            "./build-p11/_deps/rocksdb-build/${test}" 2>&1 | tee "${log}"
+            "./build-p11-upstream-tests/${test}" 2>&1 | tee "${log}"
             if grep -Eiq "Skipping|Please install gflags" "${log}"; then
               echo "Upstream test ${test} was skipped instead of executed" >&2
               exit 1

@@ -294,3 +294,29 @@ Without this setting the upstream static library omits the base-class typeinfo
 and the adapter test executable fails to link. This is an ABI/build-configuration
 requirement, not a benchmark workaround; both implementations are still built
 with Release optimization.
+
+
+## 17. Separate upstream correctness tests from Release measurements
+
+The pinned RocksDB CMake configuration deliberately excludes its upstream unit-test
+targets from non-Debug builds. It declares `WITH_TESTS` as a dependent option whose
+condition is `CMAKE_BUILD_TYPE STREQUAL Debug`; a Release build therefore does not
+generate targets such as `bloom_test`, `db_bloom_filter_test`, `crc32c_test` or
+`hash_test`, even when a parent project initially places `WITH_TESTS=ON` in the
+cache. Attempting to build those targets in the P11 Release tree fails before any
+upstream test executable is run.
+
+P11 now uses two build directories from the same fetched, pinned RocksDB source:
+
+- `build-p11` remains `CMAKE_BUILD_TYPE=Release`. It builds the infra adapter,
+  adapter integration tests, Bloom and DB workload benchmark executables, and the
+  unmodified upstream `db_bench`. All performance measurements are collected only
+  from this optimized build.
+- `build-p11-upstream-tests` is a separate correctness-only `Debug` build with
+  `WITH_TESTS=ON` and `WITH_ALL_TESTS=ON`. It builds and runs the unchanged
+  `bloom_test`, `db_bloom_filter_test`, `crc32c_test` and `hash_test` suites.
+  Its timing data is never used for performance conclusions.
+
+Both configurations use the same pinned source commit, RTTI setting and disabled
+optional compression backends. This split preserves upstream test assertions without
+downgrading the adapter or benchmark binaries from Release.

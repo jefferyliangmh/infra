@@ -348,8 +348,8 @@ if(INFRA_BUILD_ROCKSDB_INTEGRATION)
     endif()
     include(FetchContent)
     set(ROCKSDB_BUILD_SHARED OFF CACHE BOOL "" FORCE)
-    set(WITH_TESTS ON CACHE BOOL "" FORCE)
-    set(WITH_ALL_TESTS ON CACHE BOOL "" FORCE)
+    # RocksDB disables WITH_TESTS outside Debug through CMAKE_DEPENDENT_OPTION.
+    # Keep this integration tree optimized; P11 builds upstream tests separately in Debug.
     set(WITH_BENCHMARK_TOOLS ON CACHE BOOL "" FORCE)
     set(WITH_CORE_TOOLS OFF CACHE BOOL "" FORCE)
     set(WITH_TOOLS OFF CACHE BOOL "" FORCE)
