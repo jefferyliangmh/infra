@@ -148,7 +148,7 @@ std::size_t ParsePositive(const char* text,std::size_t fallback) {
 
 int main(int argc,char** argv) {
     try {
-        const auto rounds=ParsePositive(argc>1?argv[1]:nullptr,3);
+        const auto rounds=ParsePositive(argc>1?argv[1]:nullptr,21);
         const auto key_count=ParsePositive(argc>2?argv[2]:nullptr,50000);
         const auto query_count=ParsePositive(argc>3?argv[3]:nullptr,50000);
         std::vector<std::string> keys;

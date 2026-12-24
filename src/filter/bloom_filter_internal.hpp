@@ -23,4 +23,14 @@ namespace infra::filter::detail {
     return rotated == 0 ? 0x9e3779b9u : rotated;
 }
 
+// hash id 2 使用奇数步长。Bloom 位数始终按 64 对齐，设 bit_count=64*m；
+// 对任意奇数 delta，gcd(delta, 64*m)=gcd(delta, m) 且该最大公约数不大于 m，
+// 因而探测周期 bit_count/gcd(delta, bit_count) 至少为 64。当前 probe_count 最大为 30，
+// 所以单个 key 的所有探测位置互不重复。该性质不要求 delta 与 bit_count 互质，
+// 也不改变旧 hash id 1 的映射语义。
+[[nodiscard]] inline constexpr std::uint32_t BloomProbeDeltaOdd(
+    std::uint64_t hash) noexcept {
+    return BloomProbeDelta(hash) | 1u;
+}
+
 }  // namespace infra::filter::detail

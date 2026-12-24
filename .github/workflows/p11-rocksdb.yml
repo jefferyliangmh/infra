@@ -57,7 +57,7 @@ jobs:
       - name: Build Release adapter and performance tools
         run: |
           cmake --build build-p11 --parallel 4 --target \
-            infra_filter_tests infra_rocksdb_bloom_filter_tests \
+            infra_hash_tests infra_filter_tests infra_rocksdb_bloom_filter_tests \
             infra_rocksdb_bloom_filter_benchmarks infra_rocksdb_db_workload_benchmark \
             db_bench
           cmake --build build-p11-upstream-tests --parallel 4 --target \
@@ -65,7 +65,7 @@ jobs:
       - name: Run infra and unchanged upstream tests
         run: |
           set -o pipefail
-          ctest --test-dir build-p11 --output-on-failure -R "infra_filter_tests|infra_rocksdb_bloom_filter_tests"
+          ctest --test-dir build-p11 --output-on-failure -R "infra_hash_tests|infra_filter_tests|infra_rocksdb_bloom_filter_tests"
           for test in bloom_test db_bloom_filter_test crc32c_test hash_test; do
             log="p11-rocksdb-${test}.log"
             "./build-p11-upstream-tests/${test}" 2>&1 | tee "${log}"
@@ -74,10 +74,26 @@ jobs:
               exit 1
             fi
           done
+      - name: Capture benchmark environment
+        run: |
+          {
+            echo "commit=$(git rev-parse HEAD)"
+            echo "compiler=$(c++ --version | head -n1)"
+            echo "os=$(uname -a)"
+            echo "cpu=$(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2- | xargs)"
+            echo "bloom_rounds=21"
+            echo "bloom_keys=100000"
+            echo "bloom_negative_queries=100000"
+            echo "bloom_seed=0"
+            echo "db_rounds=21"
+            echo "db_keys=50000"
+            echo "db_queries=50000"
+            echo "db_infra_seed=0x123456789abcdef0"
+          } > p11-rocksdb-environment.txt
       - name: Run matched Bloom primitive benchmark
-        run: ./build-p11/infra_rocksdb_bloom_filter_benchmarks 5 100000 100000 | tee p11-rocksdb-bloom-primitives.csv
+        run: ./build-p11/infra_rocksdb_bloom_filter_benchmarks 21 100000 100000 | tee p11-rocksdb-bloom-primitives.csv
       - name: Run matched RocksDB database workload benchmark
-        run: ./build-p11/infra_rocksdb_db_workload_benchmark 3 50000 50000 | tee p11-rocksdb-db-workload.csv
+        run: ./build-p11/infra_rocksdb_db_workload_benchmark 21 50000 50000 | tee p11-rocksdb-db-workload.csv
       - name: Run unmodified RocksDB db_bench baseline
         run: |
           rm -rf /tmp/p11-rocksdb-db-bench
@@ -93,6 +109,63 @@ jobs:
               exit 1
             }
           done
+      - name: Validate benchmark samples and summarize distributions
+        run: |
+          python3 - <<'PY'
+          import csv
+          import math
+          import statistics
+
+          def read_rows(path, expected_rows):
+              with open(path, newline="") as stream:
+                  rows = list(csv.DictReader(stream))
+              assert len(rows) == expected_rows, (path, len(rows))
+              for policy in ("rocksdb_builtin", "infra_adapter"):
+                  selected = [row for row in rows if row["policy"] == policy]
+                  assert len(selected) == 21, (path, policy, len(selected))
+                  assert {int(row["round"]) for row in selected} == set(range(21))
+              return rows
+
+          primitive = read_rows("p11-rocksdb-bloom-primitives.csv", 42)
+          for row in primitive:
+              assert int(row["false_negatives"]) == 0, row
+              assert int(row["positive_matches"]) == int(row["positive_queries"]), row
+              assert int(row["filter_bytes"]) > 0, row
+
+          workload = read_rows("p11-rocksdb-db-workload.csv", 42)
+          for row in workload:
+              assert float(row["write_flush_ms"]) > 0, row
+              assert float(row["hit_read_ms"]) > 0, row
+              assert float(row["miss_read_ms"]) > 0, row
+              assert int(row["sst_bytes"]) > 0, row
+              assert int(row["bloom_true_positive"]) <= int(row["bloom_full_positive"]), row
+
+          metrics = {
+              "bloom_primitive": (
+                  primitive,
+                  ("build_ms", "negative_query_ms", "positive_query_ms",
+                   "filter_bytes", "false_positives", "false_positive_rate"),
+              ),
+              "db_workload": (
+                  workload,
+                  ("write_flush_ms", "hit_read_ms", "miss_read_ms",
+                   "sst_bytes", "bloom_false_positive", "observed_false_positive_rate"),
+              ),
+          }
+          with open("p11-rocksdb-summary.csv", "w", newline="") as stream:
+              writer = csv.writer(stream)
+              writer.writerow(("suite", "policy", "metric", "samples",
+                               "median", "p95", "min", "max"))
+              for suite, (rows, names) in metrics.items():
+                  for policy in ("rocksdb_builtin", "infra_adapter"):
+                      selected = [row for row in rows if row["policy"] == policy]
+                      for name in names:
+                          values = sorted(float(row[name]) for row in selected)
+                          p95 = values[math.ceil(0.95 * len(values)) - 1]
+                          writer.writerow((suite, policy, name, len(values),
+                                           statistics.median(values), p95,
+                                           values[0], values[-1]))
+          PY
       - uses: actions/upload-artifact@v4
         with:
           name: p11-rocksdb-linux
@@ -100,6 +173,8 @@ jobs:
             p11-rocksdb-bloom-primitives.csv
             p11-rocksdb-db-workload.csv
             p11-rocksdb-db-bench.log
+            p11-rocksdb-environment.txt
+            p11-rocksdb-summary.csv
             p11-rocksdb-bloom_test.log
             p11-rocksdb-db_bloom_filter_test.log
             p11-rocksdb-crc32c_test.log

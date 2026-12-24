@@ -98,7 +98,7 @@ void Print(const char* name, std::size_t round, std::size_t key_count,
 
 int main(int argc, char** argv) {
     try {
-        const auto rounds = Arg(argc > 1 ? argv[1] : nullptr, 5);
+        const auto rounds = Arg(argc > 1 ? argv[1] : nullptr, 21);
         const auto key_count = Arg(argc > 2 ? argv[2] : nullptr, 100000);
         const auto negative_query_count = Arg(argc > 3 ? argv[3] : nullptr, 100000);
 

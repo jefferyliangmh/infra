@@ -4,7 +4,7 @@
 // 职责: 提供确定性、跨平台一致的 64 位非密码学哈希，支持任意长度和非对齐输入。
 // 设计要点:
 //   - 常量与 Round/MergeRound 按 XXH64 规范定义，输出对 seed 和输入字节序列确定。
-//   - Read32LE/Read64LE 显式组装小端整数，不依赖宿主机端序，也不对未对齐指针解引用。
+//   - Read32LE/Read64LE 使用 memcpy 读取整数，并在大端主机执行字节交换；不执行未对齐类型解引用。
 //   - 输入按 32 字节分块累积四条 lane；剩余数据按 8/4/1 字节分段处理，最后执行 avalanche。
 // 注意事项: XXH64 不具备密码学抗碰撞性；不要用于密码哈希、签名、认证或抵御恶意构造输入。
 // ============================================================================
@@ -61,13 +61,26 @@ constexpr std::uint64_t kPrime5 = 0x27D4EB2F165667C5ULL;
     return accumulator * kPrime1 + kPrime4;
 }
 
+// XXH64 最终扩散阶段。独立封装以便空视图路径也能返回标准空输入哈希。
+[[nodiscard]] std::uint64_t Avalanche(std::uint64_t hash) noexcept {
+    hash ^= hash >> 33;
+    hash *= kPrime2;
+    hash ^= hash >> 29;
+    hash *= kPrime3;
+    hash ^= hash >> 32;
+    return hash;
+}
+
 } // namespace
 
 // XXH64 主流程。32 字节及以上采用四路并行累积；短输入使用 seed + Prime5 起始状态。
 // 所有读取均有长度检查，input 可为空或非对齐；不分配内存且不保存输入视图。
 XXH64::Value XXH64::Compute(ByteView input, Value seed) noexcept {
     const std::byte* p = input.data();
-    const std::byte* const end = p == nullptr ? nullptr : p + input.size();
+    // 默认构造的空 span 允许 data()==nullptr。提前处理可避免把空指针传入 memcpy，
+    // 同时明确返回 XXH64 标准空输入结果；非空 span 的 data() 必须指向有效连续存储。
+    if (p == nullptr) return Avalanche(seed + kPrime5);
+    const std::byte* const end = p + input.size();
     std::uint64_t hash = 0;
 
     // 主循环每轮消费 32 字节，分别更新 v1..v4。输入越长，四路累积越能隐藏依赖链延迟。
@@ -119,13 +132,8 @@ XXH64::Value XXH64::Compute(ByteView input, Value seed) noexcept {
         ++p;
     }
 
-    // Avalanche 最终扩散阶段：多次 xor-shift 与奇数乘法，将尾部/低位变化扩散到整个 64 位结果。
-    hash ^= hash >> 33;
-    hash *= kPrime2;
-    hash ^= hash >> 29;
-    hash *= kPrime3;
-    hash ^= hash >> 32;
-    return hash;
+    // Avalanche 最终扩散阶段：将尾部和低位变化扩散到整个 64 位结果。
+    return Avalanche(hash);
 }
 
 // 批量接口只负责便利性，不保证 SIMD 向量化；每个元素独立调用同一个 Compute，

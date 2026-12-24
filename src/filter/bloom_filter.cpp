@@ -20,7 +20,10 @@ constexpr std::array<std::byte, 8> kMagic{
 constexpr std::uint16_t kVersion = 2;
 constexpr std::uint16_t kHeader = 36;
 constexpr std::size_t kTrailer = sizeof(std::uint32_t);
-constexpr std::uint32_t kHashId = 1; // XXH64 + Bloom double hashing, version 1
+constexpr std::uint32_t kLegacyHashId = 1; // 历史 XXH64 + 原始双重哈希映射，保持历史兼容
+constexpr std::uint32_t kCurrentHashId = 2; // XXH64 + 奇数探测步长
+// 仅在内存态 words_ 尾部使用；不写入 v2 payload，也不改变 BloomFilter 对象布局。
+constexpr std::uint64_t kLegacyMappingMarker = 0x6c65676163793121ULL; // "legacy1!"
 constexpr std::size_t kScale = 1000;
 constexpr double kLn2 = 0.6931471805599453094;
 
@@ -64,8 +67,13 @@ bool BloomFilter::MightContain(ByteView key) const noexcept {
     if (Empty()) return true;
     const auto hash = infra::hash::XXH64::Compute(key, seed_);
     std::uint64_t pos = static_cast<std::uint32_t>(hash);
-    const auto delta = detail::BloomProbeDelta(hash);
-    for (std::size_t i = 0; i < probe_count_; ++i) {
+    const bool legacy_mapping = !words_.empty() &&
+        words_.size() == bit_count_ / 64 + 1 &&
+        words_.back() == kLegacyMappingMarker;
+    const auto delta = legacy_mapping
+        ? detail::BloomProbeDelta(hash)
+        : detail::BloomProbeDeltaOdd(hash);
+    for (std::size_t i = 0; i < ProbeCount(); ++i) {
         const auto bit = static_cast<std::size_t>(pos % bit_count_);
         if ((words_[bit / 64] & (std::uint64_t{1} << (bit % 64))) == 0) return false;
         pos += delta;
@@ -74,23 +82,29 @@ bool BloomFilter::MightContain(ByteView key) const noexcept {
 }
 
 std::vector<std::byte> BloomFilter::Serialize() const {
-    if ((bit_count_ == 0 && (!words_.empty() || probe_count_ != 0)) ||
+    const auto expected_words = bit_count_ / 64;
+    const bool legacy_mapping = !words_.empty() &&
+        words_.size() == expected_words + 1 &&
+        words_.back() == kLegacyMappingMarker;
+    const auto expected_storage_words = expected_words + (legacy_mapping ? 1u : 0u);
+    if ((bit_count_ == 0 && ((!words_.empty() && !legacy_mapping) || probe_count_ != 0)) ||
         (bit_count_ != 0 && (bit_count_ < 64 || bit_count_ % 64 != 0 ||
-         probe_count_ == 0 || probe_count_ > 30 || words_.size() != bit_count_ / 64)))
+         probe_count_ == 0 || probe_count_ > 30 || words_.size() != expected_storage_words)))
         throw std::logic_error("inconsistent Bloom filter state");
     constexpr std::size_t kFixedBytes = kHeader + kTrailer;
-    if (words_.size() > (std::vector<std::byte>{}.max_size() - kFixedBytes) / 8)
+    if (expected_words > (std::vector<std::byte>{}.max_size() - kFixedBytes) / 8)
         throw std::length_error("Bloom serialization size overflow");
     std::vector<std::byte> out;
-    out.reserve(kFixedBytes + words_.size() * 8);
+    out.reserve(kFixedBytes + expected_words * 8);
     out.insert(out.end(), kMagic.begin(), kMagic.end());
     AppendLE(out, kVersion, 2);
     AppendLE(out, kHeader, 2);
-    AppendLE(out, kHashId, 4);
+    AppendLE(out, legacy_mapping ? kLegacyHashId : kCurrentHashId, 4);
     AppendLE(out, probe_count_, 4);
     AppendLE(out, bit_count_, 8);
     AppendLE(out, seed_, 8);
-    for (auto word : words_) AppendLE(out, word, 8);
+    for (std::size_t i = 0; i < expected_words; ++i)
+        AppendLE(out, words_[i], 8);
     // The checksum protects structurally valid header changes (e.g. seed or
     // probe count corruption), which could otherwise turn a Bloom negative
     // into a false negative after deserialization.
@@ -108,7 +122,8 @@ BloomFilter::Deserialize(ByteView in) {
         return std::unexpected(BloomFilterSerializationError::unsupported_version);
     if (ReadLE(in, 10, 2) != kHeader)
         return std::unexpected(BloomFilterSerializationError::invalid_header);
-    if (ReadLE(in, 12, 4) != kHashId)
+    const auto hash_id = static_cast<std::uint32_t>(ReadLE(in, 12, 4));
+    if (hash_id != kLegacyHashId && hash_id != kCurrentHashId)
         return std::unexpected(BloomFilterSerializationError::unsupported_hash);
 
     const auto probes = ReadLE(in, 16, 4);
@@ -123,7 +138,9 @@ BloomFilter::Deserialize(ByteView in) {
         const auto computed_crc = infra::codec::CRC32C::Compute(in.first(kHeader));
         if (stored_crc != computed_crc)
             return std::unexpected(BloomFilterSerializationError::checksum_mismatch);
-        return BloomFilter({}, 0, 0, seed);
+        std::vector<std::uint64_t> words;
+        if (hash_id == kLegacyHashId) words.push_back(kLegacyMappingMarker);
+        return BloomFilter(std::move(words), 0, 0, seed);
     }
     if (bits64 < 64 || bits64 % 64 != 0 || probes == 0 || probes > 30)
         return std::unexpected(BloomFilterSerializationError::invalid_parameters);
@@ -133,7 +150,9 @@ BloomFilter::Deserialize(ByteView in) {
     }
     const auto count = bits64 / 64;
     constexpr std::size_t kFixedBytes = kHeader + kTrailer;
-    if (count > std::vector<std::uint64_t>{}.max_size() ||
+    const auto max_words = std::vector<std::uint64_t>{}.max_size();
+    const auto extra_words = hash_id == kLegacyHashId ? std::size_t{1} : std::size_t{0};
+    if (count > max_words || count > max_words - extra_words ||
         count > (std::numeric_limits<std::size_t>::max() - kFixedBytes) / 8)
         return std::unexpected(BloomFilterSerializationError::size_overflow);
     const auto payload_size = kHeader + static_cast<std::size_t>(count) * 8;
@@ -146,9 +165,10 @@ BloomFilter::Deserialize(ByteView in) {
         return std::unexpected(BloomFilterSerializationError::checksum_mismatch);
 
     std::vector<std::uint64_t> words;
-    words.reserve(static_cast<std::size_t>(count));
+    words.reserve(static_cast<std::size_t>(count) + extra_words);
     for (std::size_t offset = kHeader; offset < payload_size; offset += 8)
         words.push_back(ReadLE(in, offset, 8));
+    if (hash_id == kLegacyHashId) words.push_back(kLegacyMappingMarker);
     return BloomFilter(std::move(words), static_cast<std::size_t>(bits64),
                        static_cast<std::size_t>(probes), seed);
 }
@@ -175,7 +195,7 @@ BloomFilter BloomFilterBuilder::Finish() && {
     hashes_.clear();
     for (auto hash : hashes) {
         std::uint64_t pos = static_cast<std::uint32_t>(hash);
-        const auto delta = detail::BloomProbeDelta(hash);
+        const auto delta = detail::BloomProbeDeltaOdd(hash);
         for (std::size_t i = 0; i < probe_count_; ++i) {
             const auto bit = static_cast<std::size_t>(pos % bits);
             words[bit / 64] |= std::uint64_t{1} << (bit % 64);

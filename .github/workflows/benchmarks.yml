@@ -24,8 +24,16 @@ jobs:
         run: cmake -S . -B build-bench -DCMAKE_CXX_COMPILER=g++ -DCMAKE_BUILD_TYPE=Release -DINFRA_BUILD_TESTS=OFF -DINFRA_BUILD_EXAMPLES=OFF -DINFRA_BUILD_BENCHMARKS=ON
       - name: Build benchmark executables
         run: cmake --build build-bench --target infra_benchmarks infra_workload_benchmarks infra_business_workload_benchmarks infra_concurrency_benchmarks infra_core_contention_benchmarks infra_native_async_io_benchmarks --parallel 2
+      - name: Capture benchmark environment
+        run: |
+          {
+            echo "commit=$(git rev-parse HEAD)"
+            echo "compiler=$(g++ --version | head -n1)"
+            echo "os=$(uname -a)"
+            echo "cpu=$(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2- | xargs)"
+          } > build-bench/environment.txt
       - name: Run microbenchmarks
-        run: ./build-bench/infra_benchmarks
+        run: ./build-bench/infra_benchmarks --rounds 21 --raw-samples build-bench/microbench-samples.csv
       - name: Smoke test configurable microbenchmark statistics
         run: |
           ./build-bench/infra_benchmarks --rounds 2 --serial-iterations 5 --parallel-iterations 5 --raw-samples build-bench/raw-samples.csv > build-bench/configurable-run.csv
@@ -48,13 +56,13 @@ jobs:
           assert abs(float(summary["p95_ns_op"]) - expected_p95) <= 0.011
           PY
       - name: Run composed workload benchmarks
-        run: ./build-bench/infra_workload_benchmarks
+        run: ./build-bench/infra_workload_benchmarks --raw-samples build-bench/workload-full-samples.csv
       - name: Run mixed business workload benchmarks
-        run: ./build-bench/infra_business_workload_benchmarks
+        run: ./build-bench/infra_business_workload_benchmarks --rounds 21 --raw-samples build-bench/business-full-samples.csv
       - name: Run concurrency benchmarks
         run: ./build-bench/infra_concurrency_benchmarks
       - name: Run core-component contention benchmarks
-        run: ./build-bench/infra_core_contention_benchmarks
+        run: ./build-bench/infra_core_contention_benchmarks --rounds 21 --raw-samples build-bench/core-contention-full-samples.csv
       - name: Run advanced native I/O benchmarks (Linux io_uring)
         run: sudo ./build-bench/infra_native_async_io_benchmarks --rounds 21 --operations 512 --raw-samples build-bench/native-io-samples.csv | tee build-bench/native-io-run.csv
       - name: Smoke test native io_uring queue-depth and feature matrix
@@ -181,3 +189,14 @@ jobs:
           assert len(raw) == 18, len(raw)
           assert all(float(row["ns_op"]) > 0 for row in raw)
           PY
+
+      - name: Upload benchmark raw samples and summaries
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: infra-benchmark-samples-${{ github.sha }}
+          path: |
+            build-bench/*.csv
+            build-bench/environment.txt
+          if-no-files-found: warn
+          retention-days: 30
