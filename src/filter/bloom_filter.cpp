@@ -66,17 +66,17 @@ BloomFilter::BloomFilter(std::vector<std::uint64_t> words, std::size_t bits,
 bool BloomFilter::MightContain(ByteView key) const noexcept {
     if (Empty()) return true;
     const auto hash = infra::hash::XXH64::Compute(key, seed_);
-    std::uint64_t pos = static_cast<std::uint32_t>(hash);
     const bool legacy_mapping = !words_.empty() &&
         words_.size() == bit_count_ / 64 + 1 &&
         words_.back() == kLegacyMappingMarker;
     const auto delta = legacy_mapping
         ? detail::BloomProbeDelta(hash)
         : detail::BloomProbeDeltaOdd(hash);
+    detail::BloomProbeCursor cursor(
+        static_cast<std::uint32_t>(hash), delta, bit_count_);
     for (std::size_t i = 0; i < ProbeCount(); ++i) {
-        const auto bit = static_cast<std::size_t>(pos % bit_count_);
-        if ((words_[bit / 64] & (std::uint64_t{1} << (bit % 64))) == 0) return false;
-        pos += delta;
+        if ((words_[cursor.WordIndex()] & cursor.Mask()) == 0) return false;
+        cursor.Advance();
     }
     return true;
 }
@@ -194,12 +194,12 @@ BloomFilter BloomFilterBuilder::Finish() && {
     auto hashes = std::move(hashes_);
     hashes_.clear();
     for (auto hash : hashes) {
-        std::uint64_t pos = static_cast<std::uint32_t>(hash);
         const auto delta = detail::BloomProbeDeltaOdd(hash);
+        detail::BloomProbeCursor cursor(
+            static_cast<std::uint32_t>(hash), delta, bits);
         for (std::size_t i = 0; i < probe_count_; ++i) {
-            const auto bit = static_cast<std::size_t>(pos % bits);
-            words[bit / 64] |= std::uint64_t{1} << (bit % 64);
-            pos += delta;
+            words[cursor.WordIndex()] |= cursor.Mask();
+            cursor.Advance();
         }
     }
     return BloomFilter(std::move(words), bits, probe_count_, seed_);

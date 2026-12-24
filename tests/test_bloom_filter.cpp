@@ -126,6 +126,41 @@ void TestProbeCycleProperties() {
     }
 }
 
+void TestProbeCursorMatchesModuloReference() {
+    using infra::filter::detail::BloomProbeCursor;
+    using infra::filter::detail::BloomProbeDelta;
+    using infra::filter::detail::BloomProbeDeltaOdd;
+
+    constexpr std::array<std::size_t, 9> bit_counts{
+        64, 128, 192, 320, 576, 960, 4096, 65536, 990016
+    };
+    for (const auto bit_count : bit_counts) {
+        for (std::uint32_t high = 0; high < 256; ++high) {
+            for (std::uint32_t low : {0u, 1u, 63u, 64u, 0x12345678u, 0xffffffffu}) {
+                const auto hash = (static_cast<std::uint64_t>(high) << 32) | low;
+                const std::array<std::uint32_t, 2> deltas{
+                    BloomProbeDelta(hash), BloomProbeDeltaOdd(hash)
+                };
+                for (const auto delta : deltas) {
+                    BloomProbeCursor cursor(low, delta, bit_count);
+                    std::uint64_t reference_position = low;
+                    for (std::size_t probe = 0; probe < 30; ++probe) {
+                        const auto expected = static_cast<std::size_t>(
+                            reference_position % bit_count);
+                        const auto actual = cursor.WordIndex() * 64 +
+                                            cursor.BitOffset();
+                        INFRA_CHECK(actual == expected);
+                        INFRA_CHECK(cursor.Mask() ==
+                                    (std::uint64_t{1} << (expected & 63u)));
+                        cursor.Advance();
+                        reference_position += delta;
+                    }
+                }
+            }
+        }
+    }
+}
+
 void TestLegacyV2Compatibility() {
     constexpr std::uint64_t seed = 0x123456789abcdef0ULL;
     std::vector<std::string> keys;
@@ -303,6 +338,7 @@ void TestConcurrentQueries() {
 int main() {
     try {
         TestProbeCycleProperties();
+        TestProbeCursorMatchesModuloReference();
         TestLegacyV2Compatibility();
         TestEmptyAndFractional();
         TestBatchRawAndFpRate();
