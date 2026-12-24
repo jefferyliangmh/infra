@@ -5,10 +5,14 @@ on:
     paths:
       - "CMakeLists.txt"
       - "include/infra/filter/**"
+      - "include/infra/hash/**"
+      - "src/hash/**"
+      - "tests/test_xxh64.cpp"
       - "src/filter/**"
       - "tests/test_bloom_filter.cpp"
       - "integrations/rocksdb/**"
       - "docs/47-p11-upstream-substitution-evaluation.md"
+      - "docs/50-p11b-bloom-hash-optimization.md"
       - "docs/49-development-work-rotation.md"
       - ".github/workflows/p11-rocksdb.yml"
   workflow_dispatch:

@@ -25,24 +25,24 @@ constexpr std::uint64_t kPrime3 = 0x165667B19E3779F9ULL;
 constexpr std::uint64_t kPrime4 = 0x85EBCA77C2B2AE63ULL;
 constexpr std::uint64_t kPrime5 = 0x27D4EB2F165667C5ULL;
 
-// 显式读取 4 字节 little-endian 值。逐字节组合避免未对齐 load、严格别名和宿主端序问题。
+// 显式读取 4 字节 little-endian 值。memcpy 避免未对齐解引用和严格别名问题；大端主机执行字节交换。
 [[nodiscard]] std::uint32_t Read32LE(const std::byte* p) noexcept {
-    return std::to_integer<std::uint32_t>(p[0])
-        | (std::to_integer<std::uint32_t>(p[1]) << 8)
-        | (std::to_integer<std::uint32_t>(p[2]) << 16)
-        | (std::to_integer<std::uint32_t>(p[3]) << 24);
+    std::uint32_t value = 0;
+    std::memcpy(&value, p, sizeof(value));
+    if constexpr (std::endian::native == std::endian::big) {
+        value = std::byteswap(value);
+    }
+    return value;
 }
 
-// 显式读取 8 字节 little-endian 值；与 Read32LE 相同，不假设输入地址有机器字对齐。
+// 显式读取 8 字节 little-endian 值；memcpy 不要求输入地址对齐，大端主机执行字节交换。
 [[nodiscard]] std::uint64_t Read64LE(const std::byte* p) noexcept {
-    return std::to_integer<std::uint64_t>(p[0])
-        | (std::to_integer<std::uint64_t>(p[1]) << 8)
-        | (std::to_integer<std::uint64_t>(p[2]) << 16)
-        | (std::to_integer<std::uint64_t>(p[3]) << 24)
-        | (std::to_integer<std::uint64_t>(p[4]) << 32)
-        | (std::to_integer<std::uint64_t>(p[5]) << 40)
-        | (std::to_integer<std::uint64_t>(p[6]) << 48)
-        | (std::to_integer<std::uint64_t>(p[7]) << 56);
+    std::uint64_t value = 0;
+    std::memcpy(&value, p, sizeof(value));
+    if constexpr (std::endian::native == std::endian::big) {
+        value = std::byteswap(value);
+    }
+    return value;
 }
 
 // XXH64 的 lane round：乘以 Prime2 混合当前输入块，循环左移 31 bit，再乘 Prime1。
