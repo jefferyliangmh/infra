@@ -134,9 +134,12 @@ void TestProbeCursorMatchesModuloReference() {
     constexpr std::array<std::size_t, 9> bit_counts{
         64, 128, 192, 320, 576, 960, 4096, 65536, 990016
     };
+    constexpr std::array<std::uint32_t, 6> low_bits{
+        0u, 1u, 63u, 64u, 0x12345678u, 0xffffffffu
+    };
     for (const auto bit_count : bit_counts) {
         for (std::uint32_t high = 0; high < 256; ++high) {
-            for (std::uint32_t low : {0u, 1u, 63u, 64u, 0x12345678u, 0xffffffffu}) {
+            for (const auto low : low_bits) {
                 const auto hash = (static_cast<std::uint64_t>(high) << 32) | low;
                 const std::array<std::uint32_t, 2> deltas{
                     BloomProbeDelta(hash), BloomProbeDeltaOdd(hash)

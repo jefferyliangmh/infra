@@ -75,6 +75,19 @@ DB workload 汇总（耗时 ms；每格为 median / p95）：
 
 任何改变探测映射、块布局、hash 算法或范围映射的实现必须使用新的 hash/algorithm id 或格式版本。v2/hash id 1 的读取语义永久保持；本批新映射使用同一 v2 header 的 hash id 2，读取端按 id 选择旧/新探测步长。新格式必须明确记录参数、校验和及边界。不得以当前算法读取旧过滤器，也不得在损坏或未知格式时返回确定不存在。
 
+### 3.4 探测循环热路径
+
+当前查询和构建循环在每次 probe 都计算 `position % bit_count`。P11 的平衡 21 轮对照（100k positive / 100k negative）显示，在该 Linux x86-64 runner 上 infra Bloom 负查询中位数为 2.720 ms，而 RocksDB 为 0.497 ms；正查询分别为 1.844 ms 和 0.524 ms。该差距需要优先排查整数除法与探测数据访问，而不是直接改 cache layout。
+
+本轮候选优化将每个 bit position 拆为 `word_index` 与 `bit_offset`。起点和 delta 的 word 归约在进入 probe loop 前完成；循环内通过 bit-offset 进位、word-step 加法和至多一次 word-count 回绕，精确实现原有的模 `bit_count` 递推。此变换不改变任何 probe bit、hash id、Bloom payload 或持久化兼容语义。
+
+验收要求：
+
+- 对多个 64 对齐的 bit_count、legacy/current delta、边界起点和最多 30 个 probe，逐 probe 对照旧 `(position + delta) % bit_count` 参考实现。
+- 同一 P11 平衡策略、相同 key 数和固定输入，比较修改前后的 21 轮中位数、p95、原始样本和 CPU 环境。
+- 若负查询改善而正查询无回归，再检查 builder 构建耗时；不能只以查询吞吐判断整体得失。
+- 如果整数除法移出循环仍无法解释剩余差距，再用采样 profile 区分 XXH64、adapter 虚调用、随机位图访问和 Bloom probe 本身。
+
 ### 3.3 测试矩阵
 
 至少覆盖 key 数量 1e4/1e5/1e6（资源允许时 1e7）、bits/key 6/8/10/12/14、key 长度 8/16/32/64/128/变长、命中/未命中、顺序/随机查询、单线程/多线程、构建/查询/序列化/反序列化。记录实际 bytes、bits/key、probe count、假阳性数/率、假阴性数、吞吐和延迟分位数。每组固定 seed 并保留原始 CSV。
@@ -146,5 +159,7 @@ XXH64 输出必须与 xxHash 官方向量逐字节兼容。短输入、32-byte �
 - 本批实施：XXH64 空 ByteView 显式走标准空输入结果路径，避免 Clang 静态分析将空 span 路径传播到 memcpy。
 
 - 尚未实施：cache-local 新格式、SIMD XXH64、ARM CRC32。它们分别需要独立的持久化版本、运行时 ISA 分派或真实 ARM 硬件验证。
+
+- 热路径优化候选：用 word-index/bit-offset cursor 将每 probe 的运行时 `% bit_count` 移出循环；数学上保持完全相同的 probe 序列。候选提交后须通过逐位等价性质测试和同机 21 轮 P11 对照，当前不提前宣称性能收益。
 
 - 验证状态：新提交由 CI 执行；未完成的任务不计为通过。
