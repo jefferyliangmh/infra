@@ -11,9 +11,6 @@ on:
       - "src/filter/**"
       - "tests/test_bloom_filter.cpp"
       - "integrations/rocksdb/**"
-      - "docs/47-p11-upstream-substitution-evaluation.md"
-      - "docs/50-p11b-bloom-hash-optimization.md"
-      - "docs/49-development-work-rotation.md"
       - ".github/workflows/p11-rocksdb.yml"
   workflow_dispatch:
 permissions:
@@ -89,6 +86,12 @@ jobs:
             echo "db_keys=50000"
             echo "db_queries=50000"
             echo "db_infra_seed=0x123456789abcdef0"
+            echo "query_warmup=interleaved_pairs_with_alternating_last_touch"
+            echo "query_order=balanced_four_round_factorial"
+            echo "policy_order=balanced_four_round_factorial"
+            echo "bloom_negative_prefix=missing-"
+            echo "db_miss_prefix=no-key-"
+            echo "db_result_buffer=reused_reserved_128_bytes"
           } > p11-rocksdb-environment.txt
       - name: Run matched Bloom primitive benchmark
         run: ./build-p11/infra_rocksdb_bloom_filter_benchmarks 21 100000 100000 | tee p11-rocksdb-bloom-primitives.csv
@@ -120,10 +123,44 @@ jobs:
               with open(path, newline="") as stream:
                   rows = list(csv.DictReader(stream))
               assert len(rows) == expected_rows, (path, len(rows))
+              assert rows and "query_order" in rows[0], (path, "missing query_order column")
               for policy in ("rocksdb_builtin", "infra_adapter"):
                   selected = [row for row in rows if row["policy"] == policy]
                   assert len(selected) == 21, (path, policy, len(selected))
                   assert {int(row["round"]) for row in selected} == set(range(21))
+                  if "query_order" in rows[0]:
+                      if "negative_queries" in rows[0]:
+                          expected = {
+                              round_id: ("negative_first"
+                                         if round_id % 4 in (0, 3)
+                                         else "positive_first")
+                              for round_id in range(21)
+                          }
+                      else:
+                          expected = {
+                              round_id: ("hit_first"
+                                         if round_id % 4 in (0, 3)
+                                         else "miss_first")
+                              for round_id in range(21)
+                          }
+                      observed = {int(row["round"]): row["query_order"]
+                                  for row in selected}
+                      assert observed == expected, (path, policy, observed)
+
+                      expected_policy_order = {
+                          round_id: (["rocksdb_builtin", "infra_adapter"]
+                                     if round_id % 4 in (0, 2)
+                                     else ["infra_adapter", "rocksdb_builtin"])
+                          for round_id in range(21)
+                      }
+                      for round_id, policy_order in expected_policy_order.items():
+                          observed_order = [
+                              row["policy"] for row in rows
+                              if int(row["round"]) == round_id
+                          ]
+                          assert observed_order == policy_order, (
+                              path, round_id, observed_order, policy_order
+                          )
               return rows
 
           primitive = read_rows("p11-rocksdb-bloom-primitives.csv", 42)
