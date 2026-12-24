@@ -190,6 +190,60 @@ jobs:
           assert all(float(row["ns_op"]) > 0 for row in raw)
           PY
 
+      - name: Validate full 21-round raw benchmark datasets
+        run: |
+          python3 - <<'PY'
+          import csv
+          import math
+          import statistics
+
+          summaries = []
+
+          def validate(suite, path, fields, expected_groups):
+              with open(path, newline="") as stream:
+                  rows = list(csv.DictReader(stream))
+              assert len(rows) == expected_groups * 21, (path, len(rows))
+              groups = {}
+              for row in rows:
+                  key = tuple(row[field] for field in fields)
+                  groups.setdefault(key, []).append(row)
+              assert len(groups) == expected_groups, (path, len(groups))
+              for key, samples in groups.items():
+                  rounds = sorted(int(row["round"]) for row in samples)
+                  assert rounds == list(range(21)), (path, key, rounds)
+                  values = sorted(float(row["ns_op"]) for row in samples)
+                  p95 = values[math.ceil(0.95 * len(values)) - 1]
+                  dimension = ";".join(
+                      f"{field}={value}" for field, value in zip(fields, key)
+                  )
+                  summaries.append((
+                      suite, dimension, len(values), statistics.median(values),
+                      p95, values[0], values[-1]
+                  ))
+
+          validate("microbench", "build-bench/microbench-samples.csv",
+                   ("benchmark", "threads"), 14)
+          validate("workload", "build-bench/workload-full-samples.csv",
+                   ("workload", "items", "hit_ratio"), 9)
+          validate("business", "build-bench/business-full-samples.csv",
+                   ("workload", "items", "threads"), 18)
+          validate("core_contention", "build-bench/core-contention-full-samples.csv",
+                   ("workload", "threads"), 25)
+          validate("native_io", "build-bench/native-io-samples.csv",
+                   ("workload", "mode", "payload_bytes"), 84)
+
+          with open("build-bench/environment.txt", encoding="utf-8") as stream:
+              metadata = stream.read()
+          for field in ("commit=", "compiler=", "os=", "cpu="):
+              assert field in metadata, field
+
+          with open("build-bench/full-sample-summary.csv", "w", newline="") as stream:
+              writer = csv.writer(stream)
+              writer.writerow(("suite", "dimensions", "samples", "median_ns",
+                               "p95_ns", "min_ns", "max_ns"))
+              writer.writerows(summaries)
+          PY
+
       - name: Upload benchmark raw samples and summaries
         if: always()
         uses: actions/upload-artifact@v4

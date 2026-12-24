@@ -8,9 +8,46 @@
 
 ## 2. 已有证据与当前判断
 
-P11 RocksDB v11.14.0 Linux x64 工作流已完成一轮替换验证。此前记录的结果：上游 Bloom/DB Bloom/CRC32C/Hash 测试共 162 项通过；infra adapter 测试及 Release 基准成功。基准显示 infra Bloom 空间接近 RocksDB，假阳性率较低，但独立负查询和正查询慢于 RocksDB；数据库工作负载接近但读取略慢。
+### 2.1 21 轮正式对照（当前实现）
 
-这些结果是特定 runner、编译器、参数和工作负载下的观察，不构成跨机器性能结论。必须以原始 artifact、完整日志、commit SHA 和环境元数据为证据。
+P11 RocksDB v11.14.0 当前实现对照已在 Linux x64 完整运行。PR head 为 `d33aca870ba229c13fcd30747a8742f4d4756adf`，GitHub Actions 使用的 PR merge snapshot 为 `a292949aff171335c39e2b0b261cd647274e9a64`。对应 workflow run 为 `51511676577`，原始 artifact 为 `17737503997`。
+
+测试与样本完整性：
+
+- 未修改的 RocksDB 上游 Bloom 26/26、DB Bloom 112/112、CRC32C 8/8、Hash 16/16，合计 162/162。
+- infra 本地 hash/filter/RocksDB adapter 测试 3/3 通过；Release adapter、性能工具及未修改的 RocksDB `db_bench` 构建成功。
+- Bloom primitive 与 DB workload 各有 42 行数据，RocksDB 与 infra 各 21 轮，轮号均完整覆盖 0–20。
+- 21 轮中所有正查询均命中，false negative 均为 0。
+- 环境：Ubuntu 24.04、GCC 13.3.0、Intel Xeon 6973P-C（Linux x86-64 runner）。Bloom 100k keys / 100k negative queries；DB workload 50k keys / 50k queries。
+
+Bloom primitive 汇总（耗时 ms；空间/误判为计数）。每格为 median / p95：
+
+| 指标 | RocksDB | infra adapter |
+|---|---:|---:|
+| 构建 | 1.369 / 1.413 | 2.718 / 2.882 |
+| 负查询 | 0.450 / 0.472 | 2.436 / 2.613 |
+| 正查询 | 0.488 / 0.503 | 1.709 / 1.817 |
+| filter 大小（B） | 123,781 | 123,792 |
+| 假阳性数 / 率 | 1,044 / 1.044% | 821 / 0.821% |
+| 假阴性数 | 0 | 0 |
+
+DB workload 汇总（耗时 ms；每格为 median / p95）：
+
+| 指标 | RocksDB | infra adapter |
+|---|---:|---:|
+| 写入 + Flush | 91.901 / 100.508 | 91.035 / 109.605 |
+| 命中读取 | 86.550 / 88.769 | 87.073 / 87.656 |
+| 未命中读取 | 13.317 / 13.666 | 14.455 / 14.813 |
+| SST 大小（B） | 7,224,074 | 7,224,124 |
+| 假阳性数 / 率 | 522 / 1.044% | 406 / 0.812% |
+
+结论：infra primitive 的构建约慢 1.99 倍，负查询约慢 5.41 倍，正查询约慢 3.50 倍；位图空间只多 11 B。假阳性数降低约 21.4%，但不能抵消查询路径的明显延迟差距。DB workload 写入中位数接近（infra 略快），命中读取中位数约慢 0.6%，未命中读取约慢 8.5%；写入的 infra p95 为 109.605 ms，且最大值为 156.163 ms，显示轮间波动高于 RocksDB。当前最优先工作应是 Bloom 查询热路径与写入尾延迟，而不是继续追逐更低 FP 率。
+
+上述数据只代表该 runner、编译器和 workload，不外推为跨机器结论。所有原始轮次、环境及分布数据保存在 artifact `17737503997`。
+
+### 2.2 早期参考基线
+
+较早提交 `6c1cb0d8abd1ee35e8b528a1ad5c95cc0105aab1`（run `51508601983`，artifact `17736154464`）只运行了 5 轮 Bloom primitive、3 轮 DB workload；上游四组测试同样通过 162/162。该数据仅作为早期参考，正式比较以本节 21 轮结果为准，不能将两个轮数不同、实现版本不同的结果混为同一基线。
 
 ## 3. Bloom 算法审查与决策
 
