@@ -20,9 +20,7 @@
 #include <concepts>
 #include <cstddef>
 #include <cstdint>
-#include <deque>
 #include <exception>
-#include <functional>
 #include <limits>
 #include <memory>
 #include <mutex>
@@ -40,12 +38,104 @@ namespace detail {
 struct EpochSlot final {
     std::atomic<std::uint64_t> announced_epoch{0};
     const std::thread::id owner_thread{std::this_thread::get_id()};
+    EpochSlot* next{nullptr};
+    EpochSlot* prev{nullptr};
+    bool linked{false};
 };
 
-// 待回收对象的退休 epoch 与析构回调。回调只会在所有更早/同 epoch 的读者退出后执行。
+// 小型可移动回调。能放进 4 个指针的析构器不再经过 std::function 的堆分配。
+class RetireCallback final {
+public:
+    RetireCallback() noexcept = default;
+    RetireCallback(const RetireCallback&) = delete;
+    RetireCallback& operator=(const RetireCallback&) = delete;
+
+    template <class F>
+    explicit RetireCallback(F&& function) {
+        Emplace(std::forward<F>(function));
+    }
+
+    RetireCallback(RetireCallback&& other) noexcept { MoveFrom(other); }
+    RetireCallback& operator=(RetireCallback&& other) noexcept {
+        if (this == &other) return *this;
+        Reset();
+        MoveFrom(other);
+        return *this;
+    }
+    ~RetireCallback() { Reset(); }
+
+    [[nodiscard]] explicit operator bool() const noexcept {
+        return invoke_ != nullptr;
+    }
+
+    void operator()() noexcept {
+        if (invoke_ != nullptr) invoke_(Storage());
+    }
+
+private:
+    static constexpr std::size_t kInline = 4 * sizeof(void*);
+
+    template <class F>
+    void Emplace(F&& function) {
+        using T = std::decay_t<F>;
+        if constexpr (sizeof(T) <= kInline && alignof(T) <= alignof(std::max_align_t)) {
+            new (inline_) T(std::forward<F>(function));
+        } else {
+            void* memory = ::operator new(sizeof(T));
+            try {
+                new (memory) T(std::forward<F>(function));
+            } catch (...) {
+                ::operator delete(memory);
+                throw;
+            }
+            heap_ = memory;
+        }
+        invoke_ = [](void* pointer) noexcept { (*static_cast<T*>(pointer))(); };
+        destroy_ = [](void* pointer) noexcept { static_cast<T*>(pointer)->~T(); };
+        move_ = [](void* dest, void* source) noexcept {
+            new (dest) T(std::move(*static_cast<T*>(source)));
+        };
+    }
+
+    void MoveFrom(RetireCallback& other) noexcept {
+        invoke_ = other.invoke_;
+        destroy_ = other.destroy_;
+        move_ = other.move_;
+        if (other.invoke_ == nullptr) return;
+        if (other.heap_ != nullptr) {
+            heap_ = other.heap_;
+            other.heap_ = nullptr;
+        } else {
+            move_(inline_, other.inline_);
+            other.destroy_(other.inline_);
+        }
+        other.invoke_ = nullptr;
+        other.destroy_ = nullptr;
+        other.move_ = nullptr;
+    }
+
+    void Reset() noexcept {
+        if (invoke_ == nullptr) return;
+        destroy_(Storage());
+        if (heap_ != nullptr) ::operator delete(heap_);
+        heap_ = nullptr;
+        invoke_ = nullptr;
+        destroy_ = nullptr;
+        move_ = nullptr;
+    }
+
+    [[nodiscard]] void* Storage() noexcept { return heap_ != nullptr ? heap_ : inline_; }
+
+    alignas(std::max_align_t) unsigned char inline_[kInline]{};
+    void* heap_{nullptr};
+    void (*invoke_)(void*) noexcept {nullptr};
+    void (*destroy_)(void*) noexcept {nullptr};
+    void (*move_)(void* dest, void* source) noexcept {nullptr};
+};
+
 struct RetiredEpoch final {
-    std::uint64_t epoch;
-    std::function<void()> disposer;
+    std::uint64_t epoch{0};
+    RetireCallback disposer;
 };
 
 // 域的共享状态。Participant/Guard 持有 shared_ptr，保证即使 Domain wrapper 先析构，
@@ -65,32 +155,45 @@ public:
     }
 
     [[nodiscard]] Status Register(const std::shared_ptr<EpochSlot>& slot) {
-        try {
-            std::lock_guard lock(mutex_);
-            slots_.emplace_back(slot);
-            return {};
-        } catch (const std::bad_alloc&) {
-            return Fail(Errc::out_of_memory, "epoch participant registration failed");
-        }
+        if (!slot) return Fail(Errc::invalid_argument, "epoch slot is empty");
+        std::lock_guard lock(mutex_);
+        if (slot->linked) return {};
+        slot->next = slots_;
+        slot->prev = nullptr;
+        if (slots_ != nullptr) slots_->prev = slot.get();
+        slots_ = slot.get();
+        slot->linked = true;
+        return {};
+    }
+
+    void Unregister(EpochSlot* slot) noexcept {
+        if (slot == nullptr) return;
+        std::lock_guard lock(mutex_);
+        if (!slot->linked) return;
+        if (slot->prev != nullptr) slot->prev->next = slot->next;
+        else slots_ = slot->next;
+        if (slot->next != nullptr) slot->next->prev = slot->prev;
+        slot->next = nullptr;
+        slot->prev = nullptr;
+        slot->linked = false;
     }
 
     // 把对象的回收动作登记到当前 epoch，然后推进全局 epoch。
     // 先把退休记录成功加入队列，再推进 epoch：若内存分配失败，不得出现已经推进但
     // 没有对应回收记录的状态。Collect 在解锁后运行用户回调，避免回调重入内部锁。
-    [[nodiscard]] Status Retire(std::function<void()> disposer) {
+    [[nodiscard]] Status Retire(RetireCallback disposer) {
         if (!disposer)
             return Fail(Errc::invalid_argument, "epoch disposer is empty");
 
         try {
-            RetiredEpoch item{0, std::move(disposer)};
+            RetiredEpoch item;
+            item.disposer = std::move(disposer);
             {
                 std::lock_guard lock(mutex_);
                 const auto epoch = global_epoch_.load(std::memory_order_seq_cst);
                 if (epoch == (std::numeric_limits<std::uint64_t>::max)())
                     return Fail(Errc::resource_exhausted, "epoch counter exhausted");
                 item.epoch = epoch;
-                // 先让 deque 成功分配节点，再把用户回调移动进退休队列。
-                // 若节点分配失败，item 会在 mutex guard 退出、互斥量释放后析构，避免用户析构代码在锁内执行。
                 retired_.push_back(std::move(item));
                 global_epoch_.store(epoch + 1, std::memory_order_seq_cst);
             }
@@ -126,23 +229,17 @@ public:
     [[nodiscard]] std::size_t Collect() noexcept {
         std::size_t reclaimed = 0;
         for (;;) {
-            std::function<void()> disposer;
+            RetireCallback disposer;
             {
                 std::lock_guard lock(mutex_);
                 std::uint64_t oldest_active =
                     (std::numeric_limits<std::uint64_t>::max)();
 
-                auto output = slots_.begin();
-                for (auto current = slots_.begin(); current != slots_.end(); ++current) {
-                    if (auto slot = current->lock()) {
-                        const auto epoch =
-                            slot->announced_epoch.load(std::memory_order_seq_cst);
-                        if (epoch != 0 && epoch < oldest_active)
-                            oldest_active = epoch;
-                        *output++ = *current;
-                    }
+                for (EpochSlot* slot = slots_; slot != nullptr; slot = slot->next) {
+                    const auto epoch =
+                        slot->announced_epoch.load(std::memory_order_seq_cst);
+                    if (epoch != 0 && epoch < oldest_active) oldest_active = epoch;
                 }
-                slots_.erase(output, slots_.end());
 
                 auto eligible = retired_.end();
                 for (auto current = retired_.begin();
@@ -173,12 +270,10 @@ public:
     [[nodiscard]] bool IsCurrentThreadActive() const noexcept {
         const auto caller = std::this_thread::get_id();
         std::lock_guard lock(mutex_);
-        for (const auto& weak_slot : slots_) {
-            if (const auto slot = weak_slot.lock()) {
-                if (slot->owner_thread == caller &&
-                    slot->announced_epoch.load(std::memory_order_seq_cst) != 0)
-                    return true;
-            }
+        for (EpochSlot* slot = slots_; slot != nullptr; slot = slot->next) {
+            if (slot->owner_thread == caller &&
+                slot->announced_epoch.load(std::memory_order_seq_cst) != 0)
+                return true;
         }
         return false;
     }
@@ -196,8 +291,8 @@ private:
     std::atomic<std::uint64_t> global_epoch_{1};
     mutable std::mutex mutex_;
     std::condition_variable changed_;
-    std::vector<std::weak_ptr<EpochSlot>> slots_;
-    std::deque<RetiredEpoch> retired_;
+    EpochSlot* slots_{nullptr};
+    std::vector<RetiredEpoch> retired_;
 };
 
 } // namespace detail
@@ -245,6 +340,7 @@ public:
     EpochParticipant& operator=(EpochParticipant&& other) noexcept {
         if (this == &other) return *this;
         if (depth_ != 0 || other.depth_ != 0) std::terminate();
+        if (state_ && slot_) state_->Unregister(slot_.get());
         state_ = std::move(other.state_);
         slot_ = std::move(other.slot_);
         owner_ = other.owner_;
@@ -252,6 +348,7 @@ public:
     }
     ~EpochParticipant() {
         if (depth_ != 0) std::terminate();
+        if (state_ && slot_) state_->Unregister(slot_.get());
     }
 
     // 进入读侧保护区；首次（depth 从 0 到 1）才发布 epoch，嵌套进入只增加本地深度。
@@ -356,11 +453,10 @@ public:
     }
 
     template <class Disposer>
-        requires std::copy_constructible<std::decay_t<Disposer>> &&
-                 std::is_nothrow_invocable_r_v<void, Disposer&>
+        requires std::is_nothrow_invocable_r_v<void, std::decay_t<Disposer>&>
     [[nodiscard]] Status Retire(Disposer&& disposer) {
         try {
-            return state_->Retire(std::function<void()>(
+            return state_->Retire(detail::RetireCallback(
                 std::forward<Disposer>(disposer)));
         } catch (const std::bad_alloc&) {
             return Fail(Errc::out_of_memory, "epoch disposer allocation failed");

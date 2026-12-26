@@ -754,6 +754,27 @@ bool TestNativeBackend(bool require_native) {
     for (std::size_t index = 0; index < 12; ++index)
         INFRA_CHECK(bytes[index] == static_cast<std::byte>(index + 1));
 
+    const infra::io::NativeAsyncReadSlice slices[] = {
+        {0, 4},
+        {4, 4},
+        {8, 4},
+    };
+    auto batch = service->ReadAtBatch(reader, slices);
+    INFRA_CHECK(batch && batch->size() == 3);
+    auto batch_results = infra::io::WaitAll(*batch);
+    INFRA_CHECK(batch_results && batch_results->size() == 3);
+    for (std::size_t part = 0; part < batch_results->size(); ++part) {
+        const auto& part_result = (*batch_results)[part];
+        INFRA_CHECK(part_result && part_result->Size() == 4);
+        const auto part_bytes = part_result->View();
+        for (std::size_t index = 0; index < 4; ++index) {
+            INFRA_CHECK(part_bytes[index] ==
+                        static_cast<std::byte>(part * 4 + index + 1));
+        }
+    }
+    auto empty_batch = service->ReadAtBatch(reader, {});
+    INFRA_CHECK(empty_batch && empty_batch->empty());
+
     auto empty_read = service->ReadAt(reader, 12, 8);
     INFRA_CHECK(empty_read);
     auto empty_result = empty_read->Get();

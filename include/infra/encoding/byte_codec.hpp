@@ -12,6 +12,8 @@
 // ============================================================================
 
 
+#include "infra/core/error.hpp"
+
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -64,6 +66,20 @@ public:
         AppendVarint32Unchecked(static_cast<std::uint32_t>(bytes.size()));
         AppendBytesUnchecked(bytes);
         return true;
+    }
+
+    // 与 WriteLengthPrefixedBytes 相同的事务语义，但把可预期失败映射为 infra::Status。
+    // 长度超出 uint32 返回 invalid_argument；容量溢出返回 resource_exhausted，都不会留下半条字段。
+    [[nodiscard]] Status WriteLengthPrefixedField(std::span<const std::byte> bytes) {
+        try {
+            if (!WriteLengthPrefixedBytes(bytes)) {
+                return Fail(Errc::invalid_argument,
+                            "length-prefixed field does not fit in uint32");
+            }
+            return {};
+        } catch (const std::length_error& exception) {
+            return Fail(Errc::resource_exhausted, exception.what());
+        }
     }
 
     // 按最低有效字节优先写入固定 2 字节；输出结果不依赖 CPU 本身的端序。

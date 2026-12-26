@@ -189,10 +189,8 @@ void TestInsertFailureDoesNotEvictOrReplace() {
     INFRA_CHECK(cache.Insert(
         existing_key, std::make_shared<const int>(101), 8));
 
-    // The staged LRU key copy succeeds; the subsequent unordered_map key copy
-    // fails. Existing contents must remain intact because eviction is not yet
-    // part of the insertion commit.
-    CopyFaultKey::copies_before_throw = 1;
+    // Key 只在锁外复制一次。这次复制失败时不能淘汰或替换已有条目。
+    CopyFaultKey::copies_before_throw = 0;
     bool threw = false;
     try {
         (void)cache.Insert(new_key, std::make_shared<const int>(202), 8);
@@ -237,9 +235,8 @@ void TestHashAndEqualFailuresAreAtomic() {
         infra::cache::ShardedLRUCache<int, int, ThrowingHash, ThrowingEqual>;
     FaultCache hash_cache(8, 1);
     INFRA_CHECK(hash_cache.Insert(1, std::make_shared<const int>(101), 8));
-    // Shard selection consumes the first hash call; map lookup throws on the
-    // second one, before insertion/eviction begins.
-    ThrowingHash::calls_before_throw.store(1, std::memory_order_relaxed);
+    // 分片路由只计算一次哈希；这次失败必须发生在加锁和淘汰之前。
+    ThrowingHash::calls_before_throw.store(0, std::memory_order_relaxed);
     bool hash_threw = false;
     try {
         (void)hash_cache.Insert(2, std::make_shared<const int>(202), 8);

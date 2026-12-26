@@ -20,14 +20,17 @@
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <list>
 #include <iterator>
 #include <mutex>
 #include <stop_token>
+#include <utility>
 
 namespace infra::execution {
 
-// 单线程令牌桶状态机。Clock 注入便于用虚拟时间确定性测试补充/突发计算，无需真实 sleep。
+// 单线程令牌桶状态机。令牌余额用整数保存，亚令牌余数单独进位，避免 double 在高速率下丢失字节。
+// Clock 注入便于用虚拟时间确定性测试补充/突发计算，无需真实 sleep。
 // 调用方必须提供单调递增时间点；rate 单位为字节/秒，0 表示不限速。
 template <class Clock = std::chrono::steady_clock>
 class BasicTokenBucket final {
@@ -47,7 +50,8 @@ public:
         Refill(now);
         rate_ = bytes_per_second;
         burst_capacity_ = (std::max)(std::uint64_t{4096}, bytes_per_second / 10);
-        tokens_ = (std::min)(tokens_, static_cast<double>(burst_capacity_));
+        if (tokens_ > burst_capacity_) tokens_ = burst_capacity_;
+        fraction_ = 0;
         last_refill_ = now;
     }
 
@@ -57,26 +61,22 @@ public:
     }
 
     // 非阻塞、全有或全无地预留令牌；额度不足时不消费部分令牌。
-    // 非阻塞、全有或全无地预留配额；令牌不足返回 false，不消耗部分令牌。
     [[nodiscard]] bool TryAcquire(std::uint64_t bytes, TimePoint now) noexcept {
         if (bytes == 0 || rate_ == 0) return true;
         Refill(now);
-        const double requested = static_cast<double>(bytes);
-        if (tokens_ < requested) return false;
-        tokens_ -= requested;
+        if (tokens_ < bytes) return false;
+        tokens_ -= bytes;
         return true;
     }
 
-    // 消费当前已经补充且可用的整数字节令牌，最多返回 maximum；适合大请求按桶容量分段推进。
     // 消费当前已经补充的整数字节令牌，最多返回 maximum；适合大请求分段推进。
     [[nodiscard]] std::uint64_t ConsumeAvailable(
         std::uint64_t maximum, TimePoint now) noexcept {
         if (maximum == 0) return 0;
         if (rate_ == 0) return maximum;
         Refill(now);
-        const auto whole_tokens = static_cast<std::uint64_t>(tokens_);
-        const auto granted = (std::min)(maximum, whole_tokens);
-        tokens_ -= static_cast<double>(granted);
+        const auto granted = (std::min)(maximum, tokens_);
+        tokens_ -= granted;
         return granted;
     }
 
@@ -87,33 +87,105 @@ public:
         if (requested == 0 || rate_ == 0) return std::chrono::duration<double>::zero();
         Refill(now);
         const auto target_bytes = (std::min)(requested, burst_capacity_);
-        const double deficit = static_cast<double>(target_bytes) - tokens_;
-        if (deficit <= 0.0) return std::chrono::duration<double>::zero();
-
+        if (tokens_ >= target_bytes) return std::chrono::duration<double>::zero();
+        const auto deficit = target_bytes - tokens_;
         const auto estimate = std::chrono::duration<double>(
-            deficit / static_cast<double>(rate_));
+            static_cast<double>(deficit) / static_cast<double>(rate_));
         const auto minimum = std::chrono::duration<double>(
             std::chrono::microseconds{50});
         return (std::max)(estimate, minimum);
     }
 
 private:
-    // 按 elapsed_seconds * rate 线性补充，并在 burst_capacity 处封顶；倒退/相同时间不补充。
-    // 令牌使用 double 保存分数部分，实际授权时只发放整数字节，避免高频小间隔丢失累计配额。
+    struct U128 {
+        std::uint64_t lo{0};
+        std::uint64_t hi{0};
+    };
+
+    // 可移植 64x64->128 乘法，避免依赖编译器的 __int128 / _umul128。
+    [[nodiscard]] static U128 Mul(std::uint64_t a, std::uint64_t b) noexcept {
+        const std::uint64_t a0 = a & 0xffffffffull;
+        const std::uint64_t a1 = a >> 32;
+        const std::uint64_t b0 = b & 0xffffffffull;
+        const std::uint64_t b1 = b >> 32;
+        const std::uint64_t p0 = a0 * b0;
+        const std::uint64_t p1 = a0 * b1;
+        const std::uint64_t p2 = a1 * b0;
+        const std::uint64_t p3 = a1 * b1;
+        const std::uint64_t mid =
+            (p0 >> 32) + (p1 & 0xffffffffull) + (p2 & 0xffffffffull);
+        U128 result;
+        result.lo = (p0 & 0xffffffffull) | (mid << 32);
+        result.hi = p3 + (p1 >> 32) + (p2 >> 32) + (mid >> 32);
+        return result;
+    }
+
+    void Saturate() noexcept {
+        tokens_ = burst_capacity_;
+        fraction_ = 0;
+    }
+
+    void AddWhole(std::uint64_t amount) noexcept {
+        if (amount >= burst_capacity_ || tokens_ >= burst_capacity_ - amount)
+            tokens_ = burst_capacity_;
+        else
+            tokens_ += amount;
+    }
+
+    // 按 elapsed * rate 补充整数令牌，余数以纳秒*速率的分子保留到下一次。
+    // 结果被桶容量截断；倒退或相同时间不补充。
     void Refill(TimePoint now) noexcept {
         if (rate_ == 0 || now <= last_refill_) return;
-        const double elapsed =
-            std::chrono::duration<double>(now - last_refill_).count();
-        const double replenished =
-            tokens_ + elapsed * static_cast<double>(rate_);
-        tokens_ = (std::min)(
-            replenished, static_cast<double>(burst_capacity_));
+        const auto elapsed = now - last_refill_;
+        if (elapsed > std::chrono::nanoseconds::max()) {
+            Saturate();
+            last_refill_ = now;
+            return;
+        }
+        const auto nanoseconds =
+            std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed).count();
+        if (nanoseconds <= 0) return;
+        const auto ns = static_cast<std::uint64_t>(nanoseconds);
+        constexpr std::uint64_t kNano = 1000000000ull;
+        const std::uint64_t whole_seconds = ns / kNano;
+        const std::uint64_t sub_ns = ns % kNano;
+
+        if (whole_seconds != 0) {
+            if (rate_ != 0 &&
+                (whole_seconds > burst_capacity_ ||
+                 rate_ > (std::numeric_limits<std::uint64_t>::max)() / whole_seconds ||
+                 whole_seconds * rate_ >= burst_capacity_)) {
+                Saturate();
+                last_refill_ = now;
+                return;
+            }
+            AddWhole(whole_seconds * rate_);
+            if (tokens_ == burst_capacity_) {
+                fraction_ = 0;
+                last_refill_ = now;
+                return;
+            }
+        }
+
+        const U128 product = Mul(sub_ns, rate_);
+        U128 sum = product;
+        sum.lo += fraction_;
+        if (sum.lo < product.lo) ++sum.hi;
+        if (sum.hi != 0 || sum.lo / kNano >= burst_capacity_) {
+            Saturate();
+            last_refill_ = now;
+            return;
+        }
+        AddWhole(sum.lo / kNano);
+        fraction_ = static_cast<std::uint32_t>(sum.lo % kNano);
+        if (tokens_ == burst_capacity_) fraction_ = 0;
         last_refill_ = now;
     }
 
     std::uint64_t rate_{0};
     std::uint64_t burst_capacity_{4096};
-    double tokens_{0.0};
+    std::uint64_t tokens_{0};
+    std::uint32_t fraction_{0};
     TimePoint last_refill_{};
 };
 

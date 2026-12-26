@@ -124,7 +124,11 @@ target_include_directories(infra_native_async_io PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/src/platform)
 target_link_libraries(infra_native_async_io PUBLIC infra::core Threads::Threads)
 if(INFRA_NATIVE_ASYNC_USES_LIBURING)
-    target_link_libraries(infra_native_async_io PUBLIC PkgConfig::LIBURING)
+    # 不把 PkgConfig::LIBURING 放进公共接口，避免只使用 core/cache 的
+    # find_package(infra) 消费者被迫提供 pkg-config。
+    target_include_directories(infra_native_async_io PUBLIC ${LIBURING_INCLUDE_DIRS})
+    target_link_directories(infra_native_async_io PUBLIC ${LIBURING_LIBRARY_DIRS})
+    target_link_libraries(infra_native_async_io PUBLIC ${LIBURING_LIBRARIES})
 endif()
 target_compile_features(infra_native_async_io PUBLIC cxx_std_23)
 set_target_properties(infra_native_async_io PROPERTIES
@@ -220,11 +224,34 @@ target_compile_features(infra_compression PUBLIC cxx_std_23)
 set_target_properties(infra_compression PROPERTIES
     CXX_STANDARD 23 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
 
+add_library(infra_core_bundle INTERFACE)
+add_library(infra::core_bundle ALIAS infra_core_bundle)
+set_target_properties(infra_core_bundle PROPERTIES EXPORT_NAME core_bundle)
+target_link_libraries(infra_core_bundle INTERFACE
+    infra::core
+    infra::memory
+    infra::concurrency
+    infra::observability
+    infra::execution
+    infra::codec
+    infra::hash
+    infra::filter
+    infra::cache
+    infra::containers
+    infra::compression
+    infra::encoding)
+target_compile_features(infra_core_bundle INTERFACE cxx_std_23)
+
+add_library(infra_io_bundle INTERFACE)
+add_library(infra::io_bundle ALIAS infra_io_bundle)
+set_target_properties(infra_io_bundle PROPERTIES EXPORT_NAME io_bundle)
+target_link_libraries(infra_io_bundle INTERFACE infra::io infra::async_io)
+target_compile_features(infra_io_bundle INTERFACE cxx_std_23)
+
 add_library(infra_all INTERFACE)
 add_library(infra::infra ALIAS infra_all)
 set_target_properties(infra_all PROPERTIES EXPORT_NAME infra)
-target_link_libraries(infra_all INTERFACE
-    infra::core infra::memory infra::concurrency infra::io infra::async_io infra::native_async_io infra::observability infra::execution infra::codec infra::hash infra::filter infra::cache infra::containers infra::compression infra::encoding)
+target_link_libraries(infra_all INTERFACE infra::core_bundle infra::io_bundle)
 target_compile_features(infra_all INTERFACE cxx_std_23)
 
 if(INFRA_BUILD_TESTS)
@@ -287,7 +314,7 @@ if(INFRA_BUILD_EXAMPLES)
 endif()
 
 install(DIRECTORY include/ DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
-install(TARGETS infra_core infra_memory infra_concurrency infra_io infra_async_io infra_native_async_io infra_observability infra_execution infra_codec infra_hash infra_filter infra_cache infra_containers infra_compression infra_encoding infra_all
+install(TARGETS infra_core infra_memory infra_concurrency infra_io infra_async_io infra_native_async_io infra_observability infra_execution infra_codec infra_hash infra_filter infra_cache infra_containers infra_compression infra_encoding infra_core_bundle infra_io_bundle infra_all
     EXPORT infraTargets)
 install(EXPORT infraTargets FILE infraTargets.cmake NAMESPACE infra::
     DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/infra)

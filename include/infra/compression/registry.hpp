@@ -12,6 +12,8 @@
 // ============================================================================
 
 
+#include "infra/core/error.hpp"
+
 #include <cstddef>
 #include <expected>
 #include <memory>
@@ -38,6 +40,33 @@ enum class ErrorCode {
 struct Error {
     ErrorCode code;
     std::string message;
+
+    // 投影到库级 Errc，便于和 I/O / 限速等 Result 使用同一套失败通道。
+    // 压缩模块仍保留更细的 ErrorCode，不把尺寸不匹配和输出上限折叠成同一个字符串。
+    [[nodiscard]] infra::Error AsInfraError() const {
+        infra::Errc mapped = infra::Errc::internal_error;
+        switch (code) {
+            case ErrorCode::invalid_argument:
+                mapped = infra::Errc::invalid_argument;
+                break;
+            case ErrorCode::duplicate_codec:
+                mapped = infra::Errc::already_exists;
+                break;
+            case ErrorCode::codec_not_found:
+                mapped = infra::Errc::not_found;
+                break;
+            case ErrorCode::codec_failure:
+                mapped = infra::Errc::internal_error;
+                break;
+            case ErrorCode::output_limit_exceeded:
+                mapped = infra::Errc::resource_exhausted;
+                break;
+            case ErrorCode::size_mismatch:
+                mapped = infra::Errc::invalid_argument;
+                break;
+        }
+        return infra::Error{mapped, message, {}};
+    }
 };
 
 using Bytes = std::vector<std::byte>;
