@@ -24,6 +24,13 @@
 
 当前 `Counter`、`Gauge`、`Histogram` 属于基础层。本轮修复了 Counter 的无符号回绕和 Gauge 的有符号溢出问题：改为 CAS 饱和更新，并提供 Overflowed 标志；Histogram 对桶计数、样本数和总和执行饱和更新，并在快照中暴露 overflow。Reset 仍要求外部静默边界。
 
+基础层新增实现（本轮）：
+
+- `sharded_metrics.hpp` 提供通用 `ShardedCounter` 与 `ShardedExponentialHistogram`，默认 64 个 Producer 独立槽，超额 Producer 使用共享 CAS 槽；普通槽为单写者 relaxed 更新，所有累计值饱和并暴露溢出。
+- 指数直方图采用 `bit_width` 定位，采集路径固定数组、无动态分配和边界二分查找；快照提供固定桶数组、count/sum、弱一致标记与共享槽使用标记。
+- 新增独立测试覆盖多 Producer 溢出槽并发计数、固定指数桶边界和快照聚合。
+- 该基础层目前已可独立使用，但 `PerformanceRecorder` 尚未迁移为组合这些类型；迁移前不宣称完成分层目标。
+
 基础层后续审查项：
 
 1. 评估固定指数桶 Histogram，避免每个样本进行通用边界二分查找。

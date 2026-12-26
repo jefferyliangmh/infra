@@ -31,3 +31,4 @@ infra/observability/metrics.hpp
 infra/observability/performance.hpp
 infra/observability/trace_context.hpp
 infra/observability/tracing.hpp
+infra/observability/sharded_metrics.hpp
