@@ -2,8 +2,10 @@
 // ============================================================================
 // 文件: include/infra/observability/sharded_metrics.hpp
 // 模块: 通用分片指标基础原语
-// 设计: 预注册 Producer；普通槽单写者 relaxed 更新；超额 Producer 共享 CAS 槽。
-// 约束: 句柄不可并发共享；Reset 不提供；Snapshot 为弱一致逐项观测，不用于业务同步。
+// 设计: 预注册 Producer；普通槽与无碰撞 Overflow 槽单写者 relaxed 更新；
+//       只有多个 Producer 映射到同一 Overflow 槽时才使用 CAS。
+// 约束: 句柄不可并发共享；所有注册必须在 Producer 开始更新前完成；
+//       Reset 不提供；Snapshot 为弱一致逐项观测，不用于业务同步。
 // ============================================================================
 #include <algorithm>
 #include <array>
@@ -23,6 +25,9 @@ class ShardedCounter final {
     struct alignas(64) Shard final {
         std::atomic<std::uint64_t> value{0};
         std::atomic<bool> overflow{false};
+        // 仅 Overflow 槽使用：注册阶段统计写者数，注册完成后决定是否需要 CAS。
+        std::atomic<std::uint32_t> overflow_producers{0};
+        std::atomic<bool> shared_overflow{false};
     };
     static void AddSaturating(std::atomic<std::uint64_t>& target,
                               std::uint64_t amount,
@@ -62,7 +67,8 @@ public:
         void Increment(std::uint64_t amount = 1) noexcept {
             if (!owner_ || amount == 0) return;
             auto& shard = owner_->shards_[slot_];
-            if (slot_ >= ProducerSlots) {
+            if (slot_ >= ProducerSlots &&
+                shard.shared_overflow.load(std::memory_order_relaxed)) {
                 AddSaturating(shard.value, amount, shard.overflow);
             } else {
                 const auto current = shard.value.load(std::memory_order_relaxed);
@@ -87,6 +93,9 @@ public:
         overflow_used_.store(true, std::memory_order_relaxed);
         const auto overflow_slot = ProducerSlots +
             static_cast<std::size_t>((slot - ProducerSlots) % OverflowSlots);
+        auto& shard = shards_[overflow_slot];
+        if (shard.overflow_producers.fetch_add(1, std::memory_order_relaxed) != 0)
+            shard.shared_overflow.store(true, std::memory_order_relaxed);
         return Producer(this, overflow_slot);
     }
     [[nodiscard]] SnapshotType Snapshot() const noexcept {
@@ -126,6 +135,9 @@ class ShardedExponentialHistogram final {
         std::atomic<std::uint64_t> count{0};
         std::atomic<std::uint64_t> sum{0};
         std::atomic<bool> overflow{false};
+        // 仅 Overflow 槽使用；同一分片有多个 Producer 时必须走 CAS。
+        std::atomic<std::uint32_t> overflow_producers{0};
+        std::atomic<bool> shared_overflow{false};
     };
     static void AddSaturating(std::atomic<std::uint64_t>& target,
                               std::uint64_t amount,
@@ -181,7 +193,8 @@ public:
             if (!owner_) return;
             auto& shard = owner_->shards_[slot_];
             const auto bucket = BucketFor(value);
-            if (slot_ >= ProducerSlots) {
+            if (slot_ >= ProducerSlots &&
+                shard.shared_overflow.load(std::memory_order_relaxed)) {
                 AddSaturating(shard.buckets[bucket], 1, shard.overflow);
                 AddSaturating(shard.count, 1, shard.overflow);
                 AddSaturating(shard.sum, value, shard.overflow);
@@ -205,6 +218,9 @@ public:
         overflow_used_.store(true, std::memory_order_relaxed);
         const auto overflow_slot = ProducerSlots +
             static_cast<std::size_t>((slot - ProducerSlots) % OverflowSlots);
+        auto& shard = shards_[overflow_slot];
+        if (shard.overflow_producers.fetch_add(1, std::memory_order_relaxed) != 0)
+            shard.shared_overflow.store(true, std::memory_order_relaxed);
         return Producer(this, overflow_slot);
     }
     [[nodiscard]] SnapshotType Snapshot() const noexcept {

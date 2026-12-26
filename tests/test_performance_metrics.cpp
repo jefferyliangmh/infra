@@ -115,10 +115,11 @@ int main() {
         CHECK_PERF(final.latency_eligible == final.latency_samples);
     }
     {
-        // 超过独立槽位后使用共享溢出槽；CAS 更新保证多个 overflow producer 不丢计数。
+        // 先覆盖 8 个无碰撞 Overflow 分片，再让额外 Producer 与前两片碰撞。
+        // 无碰撞分片走单写者路径；碰撞分片走 CAS，二者均不得丢计数。
         PerformanceRecorder recorder(1);
         std::vector<PerformanceRecorder::Producer> producers;
-        for (std::size_t i = 0; i < 66; ++i) producers.push_back(recorder.RegisterProducer());
+        for (std::size_t i = 0; i < 74; ++i) producers.push_back(recorder.RegisterProducer());
         std::vector<std::thread> workers;
         for (std::size_t i = 64; i < producers.size(); ++i) {
             workers.emplace_back([p = std::move(producers[i])]() mutable {
@@ -131,11 +132,11 @@ int main() {
         }
         for (auto& worker : workers) worker.join();
         const auto final = recorder.SnapshotQuiescent();
-        CHECK_PERF(final.operations == 10000);
-        CHECK_PERF(final.latency_eligible == 10000 && final.latency_samples == 10000);
-        CHECK_PERF(final.latency_total_ns == 1000000 && final.latency_buckets[6] == 10000);
-        CHECK_PERF(final.stage_calls[1] == 10000);
-        CHECK_PERF(final.stage_total_ns[1] == 1000000 && final.stage_max_ns[1] == 100);
+        CHECK_PERF(final.operations == 50000);
+        CHECK_PERF(final.latency_eligible == 50000 && final.latency_samples == 50000);
+        CHECK_PERF(final.latency_total_ns == 5000000 && final.latency_buckets[6] == 50000);
+        CHECK_PERF(final.stage_calls[1] == 50000);
+        CHECK_PERF(final.stage_total_ns[1] == 5000000 && final.stage_max_ns[1] == 100);
         CHECK_PERF(final.overflow_slot_used);
         CHECK_PERF(!final.counter_overflow);
     }

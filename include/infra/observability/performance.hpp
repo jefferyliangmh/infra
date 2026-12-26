@@ -6,7 +6,8 @@
 // 设计约束:
 //   - 纯观测数据，不得参与业务同步、事务提交、资源生命周期或正确性决策。
 //   - 每个 Producer 句柄同一时刻只能由一个线程调用；不同 Producer 使用独立缓存行。
-//   - 注册生产者在初始化阶段完成；正常热路径不分配内存、不获取互斥锁。
+//   - RegisterProducer 由单一初始化线程串行调用，且必须先于所有 Producer 更新；
+//     正常热路径不分配内存、不获取互斥锁；无碰撞 Overflow 槽不执行 CAS。
 //   - Snapshot 是弱一致观测；SnapshotQuiescent 仅在调用方已停止并 join 全部生产者后使用。
 //   - 采样间隔为 0 时只增加 eligible，不读取时钟、不记录直方图样本。
 // ============================================================================
@@ -95,6 +96,9 @@ private:
         std::array<std::atomic<std::uint64_t>, kPerformanceStageSlots> stage_total_ns{};
         std::array<std::atomic<std::uint64_t>, kPerformanceStageSlots> stage_max_ns{};
         std::atomic<bool> overflow{false};
+        // Overflow 分片的注册写者计数；同片多写者才需要 CAS。
+        std::atomic<std::uint32_t> overflow_producers{0};
+        std::atomic<bool> shared_overflow{false};
     };
 
     static void AddSaturating(std::atomic<std::uint64_t>& target,
@@ -185,9 +189,9 @@ public:
                                                std::uint64_t elapsed_ns) noexcept {
             if (!owner_ || stage_id >= kPerformanceStageSlots) return false;
             auto& shard = owner_->shards_[slot_];
-            owner_->Add(shard, shard.stage_calls[stage_id], 1);
-            owner_->Add(shard, shard.stage_total_ns[stage_id], elapsed_ns);
-            owner_->UpdateMaximumForSlot(shard.stage_max_ns[stage_id], elapsed_ns, slot_);
+            owner_->Add(shard, slot_, shard.stage_calls[stage_id], 1);
+            owner_->Add(shard, slot_, shard.stage_total_ns[stage_id], elapsed_ns);
+            owner_->UpdateMaximumForSlot(shard, shard.stage_max_ns[stage_id], elapsed_ns, slot_);
             return true;
         }
 
@@ -248,7 +252,7 @@ public:
         [[nodiscard]] bool BeginSample() noexcept {
             if (!owner_) return false;
             auto& shard = owner_->shards_[slot_];
-            owner_->Add(shard, shard.latency_eligible, 1);
+            owner_->Add(shard, slot_, shard.latency_eligible, 1);
             const auto interval = owner_->sampling_interval_;
             if (interval == 0) return false;
             // 使用比较与回绕代替每次调用的取模；interval 可为任意正整数。
@@ -260,7 +264,7 @@ public:
         void RecordSample(std::uint64_t elapsed_ns) noexcept {
             auto& shard = owner_->shards_[slot_];
             histogram_producer_.Observe(elapsed_ns);
-            owner_->UpdateMaximumForSlot(shard.latency_max_ns, elapsed_ns, slot_);
+            owner_->UpdateMaximumForSlot(shard, shard.latency_max_ns, elapsed_ns, slot_);
         }
         PerformanceRecorder* owner_{nullptr};
         std::size_t slot_{0};
@@ -279,8 +283,10 @@ public:
     PerformanceRecorder(const PerformanceRecorder&) = delete;
     PerformanceRecorder& operator=(const PerformanceRecorder&) = delete;
 
-    // 在工作线程启动前注册。超过 64 个生产者后，按注册序号轮转到 8 个
-    // 有界溢出分片；同一分片仍允许多个写者，使用 CAS 保证不丢计数。
+    // 必须由一个初始化线程串行注册，并在启动任何 Producer 更新前完成。
+    // 六类计数器与直方图各自分配槽位；串行注册保证它们与本层 Shard 的
+    // Producer 序号一致。超过 64 个后轮转到 8 个 Overflow 分片；只有同片
+    // 存在多个 Producer 时才启用 CAS，单写者 Overflow 与普通槽使用相同快路径。
     [[nodiscard]] Producer RegisterProducer() noexcept {
         const auto index = next_slot_.fetch_add(1, std::memory_order_relaxed);
         if (index < kPerformanceProducerSlots)
@@ -289,6 +295,9 @@ public:
         const auto overflow_slot = kPerformanceProducerSlots +
             static_cast<std::size_t>((index - kPerformanceProducerSlots) %
                                      kPerformanceOverflowSlots);
+        auto& shard = shards_[overflow_slot];
+        if (shard.overflow_producers.fetch_add(1, std::memory_order_relaxed) != 0)
+            shard.shared_overflow.store(true, std::memory_order_relaxed);
         return MakeProducer(overflow_slot);
     }
     [[nodiscard]] PerformanceSnapshot Snapshot() const noexcept {
@@ -306,17 +315,19 @@ private:
             failures_.RegisterProducer(), submitted_.RegisterProducer(),
             started_.RegisterProducer(), completed_.RegisterProducer());
     }
-    void Add(Shard& shard, std::atomic<std::uint64_t>& target,
-             std::uint64_t amount) noexcept {
+    void Add(Shard& shard, std::size_t slot,
+             std::atomic<std::uint64_t>& target, std::uint64_t amount) noexcept {
         if (amount == 0) return;
-        if (&shard >= &shards_[kPerformanceProducerSlots])
+        if (slot >= kPerformanceProducerSlots &&
+            shard.shared_overflow.load(std::memory_order_relaxed))
             AddSaturating(target, amount, shard.overflow);
         else
             AddSingleWriter(target, amount, shard.overflow);
     }
-    void UpdateMaximumForSlot(std::atomic<std::uint64_t>& target,
+    void UpdateMaximumForSlot(Shard& shard, std::atomic<std::uint64_t>& target,
                               std::uint64_t value, std::size_t slot) noexcept {
-        if (slot >= kPerformanceProducerSlots) {
+        if (slot >= kPerformanceProducerSlots &&
+            shard.shared_overflow.load(std::memory_order_relaxed)) {
             UpdateMaximum(target, value);
         } else {
             const auto current = target.load(std::memory_order_relaxed);
