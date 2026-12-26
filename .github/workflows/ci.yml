@@ -94,6 +94,42 @@ jobs:
         if: runner.os != 'Windows'
         run: ${{ env.INFRA_CXX_COMPILER || matrix.compiler }} --version
 
+  performance-metrics-benchmark:
+    name: Performance recorder benchmark smoke (Linux GCC)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install Linux io_uring dependency
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y liburing-dev pkg-config
+      - name: Configure benchmark-only build
+        run: cmake -S . -B build-performance -DCMAKE_CXX_COMPILER=g++ -DCMAKE_BUILD_TYPE=Release -DINFRA_BUILD_TESTS=OFF -DINFRA_BUILD_EXAMPLES=OFF -DINFRA_BUILD_BENCHMARKS=ON
+      - name: Build performance recorder benchmark
+        run: cmake --build build-performance --target infra_performance_metrics_benchmarks --parallel 2
+      - name: Run paired measurement-overhead calibration
+        run: ./build-performance/infra_performance_metrics_benchmarks | tee build-performance/performance-metrics.csv
+      - name: Validate benchmark report structure and numeric samples
+        run: |
+          python3 - <<'PY'
+          import csv
+
+          with open("build-performance/performance-metrics.csv", newline="") as stream:
+              rows = list(csv.DictReader(stream))
+          expected = {"disabled", "counters_only", "sample_1_64", "sample_1_1"}
+          assert {row["mode"] for row in rows} == expected, rows
+          assert len(rows) == 4, rows
+          for row in rows:
+              assert row["threads"] == "4", row
+              assert row["repeats"] == "7", row
+              assert float(row["median_ns_per_op"]) > 0, row
+              assert float(row["mad_ns_per_op"]) >= 0, row
+              assert float(row["cv_pct"]) >= 0, row
+              assert "incremental_sampling_vs_counters_pct" in row, row
+          print("performance recorder benchmark report: PASS")
+          PY
+
   sanitizers:
     needs: cancel-superseded
     name: 'Sanitizers (${{ matrix.sanitizer }})'

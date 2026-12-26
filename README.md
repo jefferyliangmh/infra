@@ -11,7 +11,7 @@
 | `infra::concurrency` | 有界 ThreadPool、BoundedMpscQueue、SnapshotStore、EpochDomain/QSBR | P0/P7 已验收；P8 新增 |
 | `infra::io` | 文件句柄、路径级文件操作、目录操作、进程锁、portable AsyncIoService | P1a/P7 已验收 |
 | `infra::native_async_io` | Linux io_uring / Windows IOCP native completion backend | P8 新增 |
-| `infra::observability` | Logger sinks、Counter、Gauge、Histogram、W3C trace context、RAII spans | P1b/P5 已实现；集成回归见验证记录 |
+| `infra::observability` | Logger sinks、Counter、Gauge、Histogram、W3C trace context、RAII spans、分片 PerformanceRecorder（采样延迟/队列/快照） | P1b/P5 已实现；性能测量组件在本分支提取验证 |
 | `infra::execution` | FIFO Token Bucket RateLimiter | P1c 验证通过 |
 | `infra::codec` | CRC32C（软件表驱动 + SSE4.2 自动分派） | P2a 验证通过 |
 | `infra::hash` | XXH64 单条与批量哈希 | P2b 全矩阵验证通过 |
@@ -37,7 +37,7 @@ cmake --build build --parallel
 ctest --test-dir build --output-on-failure
 ```
 
-可单独运行模块测试：`infra_core_tests`、`infra_memory_tests`、`infra_concurrency_tests`、`infra_mpsc_tests`、`infra_snapshot_tests`、`infra_epoch_domain_tests`、`infra_io_tests`、`infra_async_io_tests`、`infra_native_async_io_tests`、`infra_observability_tests`、`infra_trace_context_tests`、`infra_tracing_tests`、`infra_execution_tests`、`infra_codec_tests`、`infra_hash_tests`、`infra_filter_tests`、`infra_cache_tests`、`infra_containers_tests`、`infra_compression_tests`、`infra_encoding_tests`。
+可单独运行模块测试：`infra_core_tests`、`infra_memory_tests`、`infra_concurrency_tests`、`infra_mpsc_tests`、`infra_snapshot_tests`、`infra_epoch_domain_tests`、`infra_io_tests`、`infra_async_io_tests`、`infra_native_async_io_tests`、`infra_observability_tests`、`infra_performance_metrics_tests`、`infra_trace_context_tests`、`infra_tracing_tests`、`infra_execution_tests`、`infra_codec_tests`、`infra_hash_tests`、`infra_filter_tests`、`infra_cache_tests`、`infra_containers_tests`、`infra_compression_tests`、`infra_encoding_tests`。
 
 ## 下游集成
 
@@ -149,3 +149,20 @@ P10 对公共 API/ABI 边界、native I/O 请求与文件资源生命周期、�
 Shutdown drain、Linux/Windows 平台边界及文档一致性进行最终审查。审查记录、
 已完成的代码级验收和仍需部署环境验证的事项见
 [ P10 final production-readiness review ](docs/46-p10-final-production-readiness-review.md)。
+
+
+## 通用性能测量组件（feature/performance-measurement-20261226）
+
+本分支从 LSM-Tree correctness integrity-gate 测量模型提取独立的
+`infra::observability::PerformanceRecorder`，不携带 DB/WAL/Flush/Compaction 领域概念。
+
+- 每生产者独立缓存行分片，注册在热路径之外；单写者槽使用 relaxed load/store。
+- 64 桶指数延迟直方图，支持 eligible/sample 分母、每生产者采样、RAII 计时。
+- 任务 submitted/started/completed、队列深度、in-flight 与最老排队年龄。
+- 弱一致运行快照与调用方保证静止后的 quiescent 快照分离；只有有效静止快照可导出近似分位数。
+- 计数饱和显式标记；超过 64 个生产者时使用共享溢出槽并暴露状态。
+- `infra_performance_metrics_tests` 覆盖正确性和并发；启用 `INFRA_BUILD_BENCHMARKS` 后可运行
+  `infra_performance_metrics_benchmarks`，比较 disabled/counters-only/1:64/1:1 模式。
+- 基准报告多轮中位数、MAD 和 CV，不设置跨机器绝对性能阈值。
+
+API 与统计口径见 [通用性能测量组件设计与验收](docs/45-performance-measurement-component.md)。

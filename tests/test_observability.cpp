@@ -200,6 +200,16 @@ void TestCounterAndGauge() {
     gauge.Set(10);
     gauge.Add(-3);
     INFRA_CHECK(gauge.Value() == 7);
+
+    Counter saturating_counter(UINT64_MAX - 1);
+    saturating_counter.Increment(2);
+    INFRA_CHECK(saturating_counter.Value() == UINT64_MAX);
+    INFRA_CHECK(saturating_counter.Overflowed());
+
+    Gauge saturating_gauge(INT64_MAX - 1);
+    saturating_gauge.Add(2);
+    INFRA_CHECK(saturating_gauge.Value() == INT64_MAX);
+    INFRA_CHECK(saturating_gauge.Overflowed());
 }
 
 void TestHistogramConcurrentObserve() {
@@ -244,6 +254,7 @@ void TestHistogramBuckets() {
     INFRA_CHECK(empty.count == 0);
     INFRA_CHECK(empty.sum == 0);
     INFRA_CHECK(empty.bucket_counts == std::vector<std::uint64_t>({0, 0, 0, 0}));
+    INFRA_CHECK(!empty.overflow);
 }
 } // namespace
 
