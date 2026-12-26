@@ -6,6 +6,13 @@ project version and tagged as `vX.Y.Z`.
 
 ## [Unreleased]
 
+### Added
+
+- Add `BoundedSpscQueue`, a bounded single-producer/single-consumer ring with cache-line separated indexes. It does not accept multiple producers; use `BoundedMpscQueue` for that contract.
+- Add `Arena::Rewind` and `BytesUsed`. Rewind invalidates outstanding pointers but keeps reserved blocks for the next batch. Allocate now reuses leftover space in an earlier block when the active block cannot satisfy the request.
+- Add `PublishFileAtomically`, composing the existing narrow file, path, and directory interfaces into the documented same-volume publish protocol without widening `IWritableFile` or `NativeFileSystem`.
+- Add `HistogramSnapshot::UpperBoundAtQuantile` for bucket-upper-bound latency estimates. Overflow and empty snapshots return no finite bound.
+
 ## [0.1.0] - 2026-12-20
 
 ### Added

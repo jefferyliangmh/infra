@@ -47,6 +47,7 @@
 
 - AtomicReplace 对同一文件系统/卷内文件执行原子可见性替换；跨设备操作失败，不复制回退。
 - 原子替换与掉电持久性是两件事。调用者需要在替换后显式 SyncDirectory；跨目录替换需要考虑源、目标两个父目录的持久化。
+- `PublishFileAtomically` 把上述顺序固定下来，但依赖 `IFileAccess`、`IFileOperations`、`IDirectoryAccess` 三个窄接口，不把协议方法加进 `IWritableFile` 或 `NativeFileSystem`。它先同步暂存文件并关闭句柄，再原子替换；替换前失败不改写目标。替换成功后目录同步失败会返回错误，并说明内容已经可见。`DirectoryDurability::best_effort` 接受 `not_supported`；`required` 将其作为耐久性降级错误。
 - TruncateFile 先执行平台截断，再请求 fsync/FlushFileBuffers。若截断成功而后续耐久性同步失败，函数会返回错误，但不会回滚已经改变的文件长度；错误返回不等于文件内容未变。
 - CreateHardLink 只建立第二个目录项，要求同卷/文件系统支持；不支持或跨卷失败应由上层明确回退复制。
 - RemoveFile 不递归，不接受目录。

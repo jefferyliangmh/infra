@@ -5,10 +5,11 @@
 // 模块: 内存组件：单调增长 Arena 分配器
 // 职责: 为批量生命周期对象提供按块分配和整体回收，减少小对象反复 malloc/free 的开销。
 // 设计要点:
-//   - Allocate 使用当前块的对齐游标作为快路径；空间不足时分配新块或独立大块。
-//   - Allocate/Reset 不逐个释放对象；Create 仅允许 trivially_destructible 类型，避免整体回收漏调析构。
+//   - Allocate 优先使用当前块的对齐游标；放不下时再复用已有块的剩余空间，最后才申请新块。
+//   - Rewind 使全部旧指针失效，但保留已申请的块以便下一轮复用；Reset 才把块归还系统。
+//   - Allocate/Rewind/Reset 不逐个析构对象；Create 仅允许 trivially_destructible 类型。
 //   - 对齐要求为非零 2 的幂；所有大小计算先检查溢出，失败返回 Result 而不是返回未对齐内存。
-// 线程安全与生命周期: Arena 线程亲和/非线程安全，调用方需外部串行化 Allocate/Create/Reset。Reset 或析构会立即使此前返回的所有指针和 span 失效。
+// 线程安全与生命周期: Arena 线程亲和/非线程安全，调用方需外部串行化 Allocate/Create/Rewind/Reset。Rewind、Reset 或析构会立即使此前返回的所有指针和 span 失效。
 // ============================================================================
 
 #include "infra/core/error.hpp"
@@ -21,6 +22,7 @@
 #include <limits>
 #include <memory>
 #include <new>
+#include <optional>
 #include <stdexcept>
 #include <type_traits>
 #include <utility>
@@ -28,8 +30,9 @@
 
 namespace infra {
 
-// 单调增长 Arena。线程亲和/非线程安全：Allocate/Create/Reset 必须由调用方外部串行化。
-// Reset 和析构会释放全部块，立即使此前返回的所有指针/span 失效。
+// 单调增长 Arena。线程亲和/非线程安全：Allocate/Create/Rewind/Reset 必须由调用方外部串行化。
+// Rewind、Reset 和析构都会立即使此前返回的所有指针/span 失效。
+// Rewind 只把各块游标归零并保留容量，适合重复的批量分配；Reset 释放全部块。
 // Arena 不会逐个调用对象析构函数；Create 仅允许平凡可析构类型，确保整体释放内存块时不会跳过
 // 必须执行的资源释放逻辑。含有文件句柄、锁、智能指针等 RAII 成员的对象不得通过 Create 创建。
 class Arena final {
@@ -46,8 +49,8 @@ public:
     Arena(Arena&&) = delete;
     Arena& operator=(Arena&&) = delete;
 
-    // 分配至少 bytes 字节并满足 alignment 对齐。alignment 必须为非零 2 的幂；
-    // 当前块有足够空间时仅推进游标（快路径），否则申请新块/大块（慢路径）。
+    // 分配至少 bytes 字节并满足 alignment 对齐。alignment 必须为非零 2 的幂。
+    // 先尝试当前块；放不下时扫描其他已保留块的剩余空间，仍不够才申请新块。
     // 返回的 span 不拥有内存，生命周期由 Arena 管理；失败以 Errc 返回，不抛出分配失败异常。
     [[nodiscard]] Result<MutableByteView> Allocate(
         std::size_t bytes,
@@ -62,14 +65,12 @@ public:
             return Fail(Errc::resource_exhausted, "allocation size overflow");
         }
 
-        if (!blocks_.empty()) {
-            Block& block = blocks_.back();
-            void* candidate = block.data + block.used;
-            std::size_t space = block.size - block.used;
-            if (void* aligned = std::align(alignment, bytes, candidate, space)) {
-                auto* begin = static_cast<std::byte*>(aligned);
-                block.used = static_cast<std::size_t>(begin - block.data) + bytes;
-                return MutableByteView{begin, bytes};
+        if (auto placed = TryPlace(active_, bytes, alignment)) return *placed;
+        for (std::size_t index = 0; index < blocks_.size(); ++index) {
+            if (index == active_) continue;
+            if (auto placed = TryPlace(index, bytes, alignment)) {
+                active_ = index;
+                return *placed;
             }
         }
 
@@ -87,6 +88,7 @@ public:
             ::operator delete(raw, std::align_val_t{allocation_alignment});
             return Fail(Errc::out_of_memory, "Arena bookkeeping allocation failed");
         }
+        active_ = blocks_.size() - 1;
         return MutableByteView{data, bytes};
     }
 
@@ -108,6 +110,13 @@ public:
         }
     }
 
+    // Rewind 立即使此前返回的指针和视图失效，但不把块归还操作系统。
+    // 下一轮 Allocate 从已保留容量重新开始，避免重复批量分配时反复向系统申请内存。
+    void Rewind() noexcept {
+        for (Block& block : blocks_) block.used = 0;
+        active_ = 0;
+    }
+
     // Reset 会立即使此前通过 Allocate/Create 返回的所有指针和视图失效，调用方不得继续访问。
     // 释放所有标准块和大块并清零账本；不运行对象析构，所有先前返回的指针立即失效。
     void Reset() noexcept {
@@ -115,6 +124,14 @@ public:
             ::operator delete(block.data, std::align_val_t{block.alignment});
         }
         blocks_.clear();
+        active_ = 0;
+    }
+
+    // 已提交给调用方的字节数，包含为满足对齐而跳过的块内填充，不含块尾未使用容量。
+    [[nodiscard]] std::size_t BytesUsed() const noexcept {
+        std::size_t total = 0;
+        for (const Block& block : blocks_) total += block.used;
+        return total;
     }
 
     // 返回已向系统申请的总容量（包含块内尚未使用空间），不是已分配对象字节数。
@@ -135,6 +152,22 @@ private:
 
     std::size_t block_size_;
     std::vector<Block> blocks_;
+    std::size_t active_{0};
+
+    [[nodiscard]] std::optional<MutableByteView> TryPlace(
+        std::size_t index, std::size_t bytes, std::size_t alignment) {
+        if (index >= blocks_.size()) return std::nullopt;
+        Block& block = blocks_[index];
+        if (block.used > block.size) return std::nullopt;
+        void* candidate = block.data + block.used;
+        std::size_t space = block.size - block.used;
+        if (void* aligned = std::align(alignment, bytes, candidate, space)) {
+            auto* begin = static_cast<std::byte*>(aligned);
+            block.used = static_cast<std::size_t>(begin - block.data) + bytes;
+            return MutableByteView{begin, bytes};
+        }
+        return std::nullopt;
+    }
 };
 
 } // namespace infra

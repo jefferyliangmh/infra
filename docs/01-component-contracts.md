@@ -21,7 +21,7 @@ ByteView 和 MutableByteView 是借用视图，不拥有内存。所有者必须
 
 ## Arena
 
-Arena 是 thread-confined；Allocate/Create/Reset 不能并发调用。返回 span 在 Reset 或析构后立即失效。Arena 不调用对象析构；Create<T> 只允许 trivially destructible。对齐需为非零二次幂；尺寸溢出与 block OOM 返回错误。调用者不得跨 Arena 释放。
+Arena 是 thread-confined；Allocate/Create/Rewind/Reset 不能并发调用。返回 span 在 Rewind、Reset 或析构后立即失效。Rewind 保留已申请的块并把游标归零；Reset 将块归还系统。BytesUsed 统计已提交字节（含对齐填充），BytesReserved 统计向系统申请的容量。当前块放不下时，Allocate 会复用其他块里已经保留的剩余空间，再申请新块。Arena 不调用对象析构；Create<T> 只允许 trivially destructible。对齐需为非零二次幂；尺寸溢出与 block OOM 返回错误。调用者不得跨 Arena 释放。
 
 ## ThreadPool
 

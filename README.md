@@ -7,11 +7,11 @@
 | 模块 | 内容 | 状态 |
 |---|---|---|
 | `infra::core` | Error / Result、ByteView、Buffer | 首批验证通过 |
-| `infra::memory` | Arena | P0 验证通过 |
-| `infra::concurrency` | 有界 ThreadPool、BoundedMpscQueue、SnapshotStore、EpochDomain/QSBR | P0/P7 已验收；P8 新增 |
-| `infra::io` | 文件句柄、路径级文件操作、目录操作、进程锁、portable AsyncIoService | P1a/P7 已验收 |
+| `infra::memory` | Arena，支持 Rewind 复用块容量 | P0 验证通过 |
+| `infra::concurrency` | 有界 ThreadPool、BoundedMpscQueue、BoundedSpscQueue、SnapshotStore、EpochDomain/QSBR | P0/P7 已验收；P8 新增 |
+| `infra::io` | 文件句柄、路径级文件操作、目录操作、进程锁、同卷 `PublishFileAtomically`、portable AsyncIoService | P1a/P7 已验收 |
 | `infra::native_async_io` | Linux io_uring / Windows IOCP native completion backend | P8 新增 |
-| `infra::observability` | Logger sinks、Counter、Gauge、Histogram、W3C trace context、RAII spans | P1b/P5 已实现；集成回归见验证记录 |
+| `infra::observability` | Logger sinks、Counter、Gauge、Histogram（含桶上界分位）、W3C trace context、RAII spans | P1b/P5 已实现；集成回归见验证记录 |
 | `infra::execution` | FIFO Token Bucket RateLimiter | P1c 验证通过 |
 | `infra::codec` | CRC32C（软件表驱动 + SSE4.2 自动分派） | P2a 验证通过 |
 | `infra::hash` | XXH64 单条与批量哈希 | P2b 全矩阵验证通过 |
@@ -37,7 +37,7 @@ cmake --build build --parallel
 ctest --test-dir build --output-on-failure
 ```
 
-可单独运行模块测试：`infra_core_tests`、`infra_memory_tests`、`infra_concurrency_tests`、`infra_mpsc_tests`、`infra_snapshot_tests`、`infra_epoch_domain_tests`、`infra_io_tests`、`infra_async_io_tests`、`infra_native_async_io_tests`、`infra_observability_tests`、`infra_trace_context_tests`、`infra_tracing_tests`、`infra_execution_tests`、`infra_codec_tests`、`infra_hash_tests`、`infra_filter_tests`、`infra_cache_tests`、`infra_containers_tests`、`infra_compression_tests`、`infra_encoding_tests`。
+可单独运行模块测试：`infra_core_tests`、`infra_memory_tests`、`infra_concurrency_tests`、`infra_mpsc_tests`、`infra_spsc_tests`、`infra_snapshot_tests`、`infra_epoch_domain_tests`、`infra_io_tests`、`infra_durable_publish_tests`、`infra_async_io_tests`、`infra_native_async_io_tests`、`infra_observability_tests`、`infra_trace_context_tests`、`infra_tracing_tests`、`infra_execution_tests`、`infra_codec_tests`、`infra_hash_tests`、`infra_filter_tests`、`infra_cache_tests`、`infra_containers_tests`、`infra_compression_tests`、`infra_encoding_tests`。
 
 ## 下游集成
 

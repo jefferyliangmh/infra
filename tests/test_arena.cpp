@@ -1,6 +1,7 @@
 #include "infra/memory/arena.hpp"
 #include "test_support.hpp"
 
+#include <cstddef>
 #include <cstdint>
 #include <iostream>
 #include <limits>
@@ -40,6 +41,7 @@ void TestArenaReset() {
     arena.Reset();
     INFRA_CHECK(arena.BlockCount() == 0);
     INFRA_CHECK(arena.BytesReserved() == 0);
+    INFRA_CHECK(arena.BytesUsed() == 0);
 
     auto empty = arena.Allocate(0);
     INFRA_CHECK(empty && empty->empty());
@@ -48,12 +50,49 @@ void TestArenaReset() {
     INFRA_CHECK(!empty_invalid_alignment &&
                 empty_invalid_alignment.error().code == infra::Errc::invalid_alignment);
 }
+
+void TestArenaRewindReusesCapacity() {
+    infra::Arena arena(128);
+    auto first = arena.Allocate(32, 16);
+    INFRA_CHECK(first);
+    const auto* address = first->data();
+    first->data()[0] = std::byte{0x11};
+    INFRA_CHECK(arena.BlockCount() == 1);
+    INFRA_CHECK(arena.BytesUsed() >= 32);
+    const auto reserved = arena.BytesReserved();
+
+    arena.Rewind();
+    INFRA_CHECK(arena.BlockCount() == 1);
+    INFRA_CHECK(arena.BytesReserved() == reserved);
+    INFRA_CHECK(arena.BytesUsed() == 0);
+
+    auto second = arena.Allocate(32, 16);
+    INFRA_CHECK(second && second->data() == address);
+    second->data()[0] = std::byte{0x22};
+    INFRA_CHECK(arena.BytesUsed() >= 32);
+
+    auto large = arena.Allocate(128, 16);
+    INFRA_CHECK(large);
+    INFRA_CHECK(arena.BlockCount() == 2);
+    const auto reserved_after_large = arena.BytesReserved();
+    auto reused = arena.Allocate(16, 8);
+    INFRA_CHECK(reused);
+    INFRA_CHECK(arena.BlockCount() == 2);
+    INFRA_CHECK(arena.BytesReserved() == reserved_after_large);
+
+    arena.Rewind();
+    INFRA_CHECK(arena.BytesUsed() == 0);
+    INFRA_CHECK(arena.BlockCount() == 2);
+    auto again = arena.Allocate(8, 8);
+    INFRA_CHECK(again && again->data() == address);
+}
 } // namespace
 
 int main() {
     try {
         TestArenaAllocationAndAlignment();
         TestArenaReset();
+        TestArenaRewindReusesCapacity();
         std::cout << "infra_memory_tests: PASS\n";
         return 0;
     } catch (const std::exception& exception) {
