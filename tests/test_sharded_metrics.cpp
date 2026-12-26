@@ -1,49 +1,134 @@
 #include "infra/observability/sharded_metrics.hpp"
+
 #include <cstdint>
 #include <iostream>
 #include <limits>
 #include <thread>
-#include <vector>
-#define CHECK_SHARDED(x) do { if (!(x)) { std::cerr << "check failed: " #x << " at " << __LINE__ << '\n'; return 1; } } while (false)
+#include <utility>
+
+#define CHECK_SHARDED(condition) do { \
+    if (!(condition)) { \
+        std::cerr << "check failed: " #condition " at " << __LINE__ << '\\n'; \
+        return 1; \
+    } \
+} while (false)
+
 int main() {
     using infra::observability::ShardedCounter;
     using infra::observability::ShardedExponentialHistogram;
+    constexpr auto kMax = std::numeric_limits<std::uint64_t>::max();
+
+    // 每个 Producer 独占普通槽时，快照应汇总各槽计数。
     {
         ShardedCounter<2> counter;
-        auto a = counter.RegisterProducer();
-        auto b = counter.RegisterProducer();
-        a.Increment(4); b.Increment(7);
-        CHECK_SHARDED(counter.Snapshot().value == 11);
+        auto first = counter.RegisterProducer();
+        auto second = counter.RegisterProducer();
+        first.Increment(4);
+        second.Increment(7);
+        const auto snapshot = counter.Snapshot();
+        CHECK_SHARDED(snapshot.value == 11);
+        CHECK_SHARDED(!snapshot.overflow);
+        CHECK_SHARDED(!snapshot.shared_overflow_slot_used);
     }
+
+    // 超额 Producer 进入共享 CAS 槽；并发更新不能丢失。
     {
         ShardedCounter<1> counter;
-        auto a = counter.RegisterProducer();
-        auto b = counter.RegisterProducer();
-        std::thread x([p = std::move(a)]() mutable { for (int i=0;i<10000;++i) p.Increment(); });
-        std::thread y([p = std::move(b)]() mutable { for (int i=0;i<10000;++i) p.Increment(); });
-        x.join(); y.join();
-        const auto s = counter.Snapshot();
-        CHECK_SHARDED(s.value == 20000 && s.shared_overflow_slot_used && !s.overflow);
+        auto first = counter.RegisterProducer();
+        auto second = counter.RegisterProducer();
+        std::thread a([producer = std::move(first)]() mutable {
+            for (int i = 0; i < 10000; ++i) producer.Increment();
+        });
+        std::thread b([producer = std::move(second)]() mutable {
+            for (int i = 0; i < 10000; ++i) producer.Increment();
+        });
+        a.join();
+        b.join();
+        const auto snapshot = counter.Snapshot();
+        CHECK_SHARDED(snapshot.value == 20000);
+        CHECK_SHARDED(snapshot.shared_overflow_slot_used);
+        CHECK_SHARDED(!snapshot.overflow);
     }
+
+    // 第二个模板参数才是桶数；两个桶时所有 >= 2 的样本进入末桶。
     {
-        ShardedExponentialHistogram<2> histogram;
-        auto p = histogram.RegisterProducer();
-        p.Observe(0); p.Observe(1); p.Observe(2); p.Observe(7); p.Observe(UINT64_MAX);
-        const auto s = histogram.Snapshot();
-        CHECK_SHARDED(s.count == 5 && s.sum == UINT64_MAX);
-        CHECK_SHARDED(s.buckets[0] == 2 && s.buckets[1] == 3);
-        CHECK_SHARDED(s.overflow); // sum 超过 uint64_t，必须饱和并显式标记
+        ShardedExponentialHistogram<2, 2> histogram;
+        auto producer = histogram.RegisterProducer();
+        producer.Observe(0);
+        producer.Observe(1);
+        producer.Observe(2);
+        producer.Observe(7);
+        producer.Observe(kMax);
+        const auto snapshot = histogram.Snapshot();
+        CHECK_SHARDED(snapshot.count == 5);
+        CHECK_SHARDED(snapshot.sum == kMax);
+        CHECK_SHARDED(snapshot.buckets[0] == 2);
+        CHECK_SHARDED(snapshot.buckets[1] == 3);
+        CHECK_SHARDED(snapshot.overflow); // 总和饱和必须显式标记。
     }
+
+    // BucketCount=1 时所有样本归入唯一桶，边界上界为 UINT64_MAX。
     {
-        ShardedExponentialHistogram<1,64> histogram;
-        auto p = histogram.RegisterProducer();
-        p.Observe(UINT64_MAX);
-        const auto s = histogram.Snapshot();
-        CHECK_SHARDED(s.count == 1 && s.buckets[63] == 1);
-        constexpr auto last_bucket_upper =
-            ShardedExponentialHistogram<1,64>::BucketUpperBound(63);
-        CHECK_SHARDED(last_bucket_upper == UINT64_MAX);
+        ShardedExponentialHistogram<1, 1> histogram;
+        auto producer = histogram.RegisterProducer();
+        producer.Observe(0);
+        producer.Observe(1);
+        producer.Observe(2);
+        producer.Observe(kMax);
+        const auto snapshot = histogram.Snapshot();
+        CHECK_SHARDED(snapshot.count == 4);
+        CHECK_SHARDED(snapshot.buckets[0] == 4);
+        CHECK_SHARDED(ShardedExponentialHistogram<1, 1>::BucketUpperBound(0) == kMax);
     }
-    std::cout << "infra_sharded_metrics_tests: PASS\n";
+
+    // 64 桶的指数边界：0/1、2/3、4..7、8..15，最高桶覆盖高位区间。
+    {
+        using Histogram = ShardedExponentialHistogram<1, 64>;
+        Histogram histogram;
+        auto producer = histogram.RegisterProducer();
+        producer.Observe(0);
+        producer.Observe(1);
+        producer.Observe(2);
+        producer.Observe(3);
+        producer.Observe(4);
+        producer.Observe(7);
+        producer.Observe(8);
+        producer.Observe(kMax);
+        const auto snapshot = histogram.Snapshot();
+        CHECK_SHARDED(snapshot.count == 8);
+        CHECK_SHARDED(snapshot.buckets[0] == 2);
+        CHECK_SHARDED(snapshot.buckets[1] == 2);
+        CHECK_SHARDED(snapshot.buckets[2] == 2);
+        CHECK_SHARDED(snapshot.buckets[3] == 1);
+        CHECK_SHARDED(snapshot.buckets[63] == 1);
+        CHECK_SHARDED(Histogram::BucketUpperBound(0) == 1);
+        CHECK_SHARDED(Histogram::BucketUpperBound(1) == 3);
+        CHECK_SHARDED(Histogram::BucketUpperBound(62) == (std::uint64_t{1} << 63) - 1);
+        CHECK_SHARDED(Histogram::BucketUpperBound(63) == kMax);
+    }
+
+    // 直方图超额 Producer 共用 CAS 槽，桶计数、样本数与总和均应准确。
+    {
+        ShardedExponentialHistogram<1, 2> histogram;
+        auto first = histogram.RegisterProducer();
+        auto second = histogram.RegisterProducer();
+        std::thread a([producer = std::move(first)]() mutable {
+            for (int i = 0; i < 5000; ++i) producer.Observe(2);
+        });
+        std::thread b([producer = std::move(second)]() mutable {
+            for (int i = 0; i < 5000; ++i) producer.Observe(2);
+        });
+        a.join();
+        b.join();
+        const auto snapshot = histogram.Snapshot();
+        CHECK_SHARDED(snapshot.count == 10000);
+        CHECK_SHARDED(snapshot.sum == 20000);
+        CHECK_SHARDED(snapshot.buckets[0] == 0);
+        CHECK_SHARDED(snapshot.buckets[1] == 10000);
+        CHECK_SHARDED(snapshot.shared_overflow_slot_used);
+        CHECK_SHARDED(!snapshot.overflow);
+    }
+
+    std::cout << "infra_sharded_metrics_tests: PASS\\n";
     return 0;
 }
