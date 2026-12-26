@@ -46,12 +46,12 @@
 
 补充维度包括：
 
-- `counter_dedicated_scaling`：1/2/4/8 个线程，每线程独占一个普通槽 Producer；`counter_overflow_striped`：先占满 64 个普通槽，再让 1/2/4/8/16/32 个线程写轮转分配的 8 个 Overflow 分片；前 8 个写者各自独占分片，超过 8 个后才有分片内竞争。两组均在计时前完成注册，计时窗口不包含注册、线程创建、join 和静止快照；计时后校验操作总数及 Overflow 标志，避免把错误路径当成有效样本。
+- `counter_dedicated_scaling`：1/2/4/8/16/32 个线程，每线程独占一个普通槽 Producer；`counter_overflow_striped`：先占满 64 个普通槽，再让 1/2/4/8/16/32 个线程写轮转分配的 8 个 Overflow 分片；前 8 个写者各自独占分片，超过 8 个后才有分片内竞争。两组均在计时前完成注册，计时窗口不包含注册、线程创建、join 和静止快照；计时后校验操作总数及 Overflow 标志，避免把错误路径当成有效样本。
 - `registration_per_producer`：1/4/16/64/65 个 Producer，计时只覆盖注册调用；65 个 Producer 用于显式触达共享溢出槽。
 - `snapshot_weak` 与 `snapshot_quiescent`：在无并发写者条件下测量两种快照 API，分别报告 1/4/16/64/65 个 Producer 的成本。这里比较的是调用路径成本，不代表并发快照干扰写入的代价。
 - 每组补充测量报告重复次数、中位数、MAD 和 CV。对象注册、快照循环的结果消费与计时边界应保持明确；所有结果均为当前 CI 机器/编译器环境下的观测值。
 
-当前补充基准已加入单写者/碰撞 Overflow 分片多线程竞争对照，但尚未覆盖硬件缓存未命中/缓存行迁移计数、动态分配次数或真实 RSS。不能将 Producer 数量扩展曲线解释为 CPU 核数扩展曲线，也不能仅凭这些数据判断 `ShardedCounterGroup` 的收益。
+最近一次 CI 性能基准（run `51940437114`，Linux GCC，每组 5 次重复）中，`counter_overflow_striped` 在 1/2/4/8/16/32 个写者下的中位数分别为 1.65/1.01/0.90/1.24/2.95/3.62 ns/op；对应 CV 为 11.49%/1.63%/18.13%/9.75%/18.14%/29.75%。超过 8 个写者后发生分片内碰撞，开销上升；32 写者 CV 较高，结果只作回归线索，不作跨机器结论。相同 CI 的 Recorder 主路径（4 线程、7 次重复）中，disabled 为 0.63 ns/op（CV 19.51%）、counters_only 为 2.66 ns/op（CV 17.91%）、sample_1_64 为 3.09 ns/op（CV 16.73%）、sample_1_1 为 19.12 ns/op（CV 6.02%）。对象尺寸为 Recorder 101888 B、Producer 136 B、Stopwatch 16 B。上述结果来自单一 CI runner，波动较大；特别是主路径 CV 较高，不据此调整生产默认值。\n\n当前补充基准尚未覆盖硬件缓存未命中/缓存行迁移计数、动态分配次数或真实 RSS。不能将 Producer 数量扩展曲线解释为 CPU 核数扩展曲线，也不能仅凭这些数据判断 `ShardedCounterGroup` 的收益。
 
 ## 专用组件层
 
@@ -94,5 +94,5 @@ Tracing 用于需要 TraceContext、父子关系、Sink 分发和跨组件关联
 - 已实现：`PerformanceRecorder` 的六类累计计数、延迟直方图和 RAII 计时组合基础组件；专用层保留队列状态、阶段统计、采样策略和快照解释。
 - 已验证（以最近一次 CI 对应提交为准）：Linux GCC、Linux Clang、Windows MSVC x64、ASan/UBSan、TSan、Clang-Tidy、Linux io_uring 专项、Performance recorder benchmark smoke，以及 Linux GCC/Clang 和 Windows MSVC x64 API Compatibility Gate 均通过。
 - 当前已知取舍：六类 Counter 独立分片会增加常驻内存；尚无实测证据支持引入 `ShardedCounterGroup`，因此不以估算代替实测，也不引入未经验证的布局改造。
-- 待完成：本轮新增的线程扩展、注册和快照基准需经 CI 实际运行并审查结果；Overflow 分片竞争、硬件缓存事件、动态分配次数和真实 RSS 仍未测量。Smoke 不作为生产默认参数的依据。
+- 已验证：本轮线程扩展、注册和快照补充基准已在 CI run `51940437114` 实际运行；每个辅助维度 5 次重复，输出包含 median/MAD/CV，结构校验通过。Overflow 竞争数据见上文；硬件缓存事件、动态分配次数和真实 RSS 仍未测量。Smoke 不作为生产默认参数的依据。
 - PR 保持 Draft；本文件状态随代码和 CI 证据更新，不将待测项目描述为已完成。

@@ -36,7 +36,7 @@ int main() {
 
     // 超额 Producer 进入共享 CAS 槽；并发更新不能丢失。
     {
-        ShardedCounter<1> counter;
+        ShardedCounter<1, 1> counter;
         auto first = counter.RegisterProducer();
         auto second = counter.RegisterProducer();
         std::thread a([producer = std::move(first)]() mutable {
@@ -152,7 +152,7 @@ int main() {
 
     // 直方图超额 Producer 共用 CAS 槽，桶计数、样本数与总和均应准确。
     {
-        ShardedExponentialHistogram<1, 2> histogram;
+        ShardedExponentialHistogram<1, 2, 1> histogram;
         auto first = histogram.RegisterProducer();
         auto second = histogram.RegisterProducer();
         std::thread a([producer = std::move(first)]() mutable {
