@@ -122,8 +122,18 @@ void PrintDistribution(std::string_view name, std::size_t threads,
               << '\n';
 }
 
-double RunCounterScaling(std::size_t thread_count) {
+double RunCounterScaling(std::size_t thread_count, bool force_overflow) {
     infra::observability::PerformanceRecorder recorder(0);
+    // 预先占满 64 个普通槽；随后注册的 worker Producer 必须全部使用共享溢出槽。
+    // 预留句柄和 worker 注册均在计时窗口外，且不与 worker 并发注册。
+    std::vector<infra::observability::PerformanceRecorder::Producer> reservations;
+    if (force_overflow) {
+        reservations.reserve(infra::observability::kPerformanceProducerSlots);
+        for (std::size_t i = 0;
+             i < infra::observability::kPerformanceProducerSlots; ++i)
+            reservations.push_back(recorder.RegisterProducer());
+    }
+
     std::vector<infra::observability::PerformanceRecorder::Producer> producers;
     producers.reserve(thread_count);
     for (std::size_t i = 0; i < thread_count; ++i)
@@ -145,22 +155,38 @@ double RunCounterScaling(std::size_t thread_count) {
     gate.arrive_and_wait();
     const auto end = Clock::now();
     for (auto& worker : workers) worker.join();
+
     const auto snapshot = recorder.SnapshotQuiescent();
+    const auto expected = thread_count * kScalingOperationsPerThread;
+    const bool correct_count = snapshot.operations == expected;
+    const bool correct_slot = snapshot.overflow_slot_used == force_overflow;
     g_sink.fetch_xor(snapshot.operations, std::memory_order_relaxed);
+    if (!correct_count || !correct_slot) {
+        std::cerr << "counter benchmark validation failed: expected_operations="
+                  << expected << ",actual_operations=" << snapshot.operations
+                  << ",expected_overflow=" << force_overflow
+                  << ",actual_overflow=" << snapshot.overflow_slot_used << '\n';
+        return 0.0;
+    }
     return std::chrono::duration<double, std::nano>(end - begin).count() /
-        static_cast<double>(thread_count * kScalingOperationsPerThread);
+        static_cast<double>(expected);
 }
 
 void RunAuxiliaryBenchmarks() {
     std::cerr << "aux_metric,dimension_count,repeats,median_ns,mad_ns,cv_pct\n";
 
-    // 扩展性：每个线程独占 Producer，计时窗口不包含注册、线程创建和 join。
+    // 正常路径与共享溢出路径成对比较；所有 Producer 在计时前注册完成。
     for (const auto thread_count : {1U, 2U, 4U, 8U}) {
-        std::vector<double> samples;
-        samples.reserve(kAuxRepeats);
-        for (std::size_t repeat = 0; repeat < kAuxRepeats; ++repeat)
-            samples.push_back(RunCounterScaling(thread_count));
-        PrintDistribution("counter_scaling", thread_count, samples);
+        std::vector<double> dedicated_samples;
+        std::vector<double> overflow_samples;
+        dedicated_samples.reserve(kAuxRepeats);
+        overflow_samples.reserve(kAuxRepeats);
+        for (std::size_t repeat = 0; repeat < kAuxRepeats; ++repeat) {
+            dedicated_samples.push_back(RunCounterScaling(thread_count, false));
+            overflow_samples.push_back(RunCounterScaling(thread_count, true));
+        }
+        PrintDistribution("counter_dedicated_scaling", thread_count, dedicated_samples);
+        PrintDistribution("counter_overflow_contention", thread_count, overflow_samples);
     }
 
     // 注册成本：计时仅覆盖 RegisterProducer；65 个句柄中的第 65 个进入共享溢出槽。

@@ -109,7 +109,7 @@ jobs:
       - name: Build performance recorder benchmark
         run: cmake --build build-performance --target infra_performance_metrics_benchmarks --parallel 2
       - name: Run paired measurement-overhead calibration
-        run: ./build-performance/infra_performance_metrics_benchmarks | tee build-performance/performance-metrics.csv
+        run: ./build-performance/infra_performance_metrics_benchmarks > build-performance/performance-metrics.csv 2> build-performance/performance-aux.csv
       - name: Validate benchmark report structure and numeric samples
         run: |
           python3 - <<'PY'
@@ -127,6 +127,28 @@ jobs:
               assert float(row["mad_ns_per_op"]) >= 0, row
               assert float(row["cv_pct"]) >= 0, row
               assert "incremental_sampling_vs_counters_pct" in row, row
+          with open("build-performance/performance-aux.csv", newline="") as stream:
+              auxiliary = list(csv.DictReader(stream))
+          expected_aux = {
+              "counter_dedicated_scaling": 4,
+              "counter_overflow_contention": 4,
+              "registration_per_producer": 5,
+              "snapshot_weak": 5,
+              "snapshot_quiescent": 5,
+          }
+          for metric, expected_count in expected_aux.items():
+              metric_rows = [row for row in auxiliary if row.get("aux_metric") == metric]
+              assert len(metric_rows) == expected_count, (metric, metric_rows)
+              for row in metric_rows:
+                  assert row["repeats"] == "5", row
+                  assert float(row["median_ns"]) > 0, row
+                  assert float(row["mad_ns"]) >= 0, row
+                  assert float(row["cv_pct"]) >= 0, row
+          dedicated = {int(row["dimension_count"]) for row in auxiliary
+                       if row.get("aux_metric") == "counter_dedicated_scaling"}
+          overflow = {int(row["dimension_count"]) for row in auxiliary
+                      if row.get("aux_metric") == "counter_overflow_contention"}
+          assert dedicated == overflow == {1, 2, 4, 8}, (dedicated, overflow)
           print("performance recorder benchmark report: PASS")
           PY
 

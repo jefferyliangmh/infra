@@ -46,12 +46,12 @@
 
 补充维度包括：
 
-- `counter_scaling`：1/2/4/8 个线程，每线程独占一个预注册 Producer；计时窗口不包含注册、线程创建、join 和静止快照。
+- `counter_dedicated_scaling`：1/2/4/8 个线程，每线程独占一个普通槽 Producer；`counter_overflow_contention`：先占满 64 个普通槽，再让 1/2/4/8 个线程同时写共享 Overflow 槽。两组均在计时前完成注册，计时窗口不包含注册、线程创建、join 和静止快照；计时后校验操作总数及 Overflow 标志，避免把错误路径当成有效样本。
 - `registration_per_producer`：1/4/16/64/65 个 Producer，计时只覆盖注册调用；65 个 Producer 用于显式触达共享溢出槽。
 - `snapshot_weak` 与 `snapshot_quiescent`：在无并发写者条件下测量两种快照 API，分别报告 1/4/16/64/65 个 Producer 的成本。这里比较的是调用路径成本，不代表并发快照干扰写入的代价。
 - 每组补充测量报告重复次数、中位数、MAD 和 CV。对象注册、快照循环的结果消费与计时边界应保持明确；所有结果均为当前 CI 机器/编译器环境下的观测值。
 
-当前补充基准尚未覆盖共享 Overflow 槽的多线程竞争、硬件缓存未命中/缓存行迁移计数、动态分配次数或真实 RSS。不能将 Producer 数量扩展曲线解释为 CPU 核数扩展曲线，也不能仅凭这些数据判断 `ShardedCounterGroup` 的收益。
+当前补充基准已加入共享 Overflow 槽多线程竞争对照，但尚未覆盖硬件缓存未命中/缓存行迁移计数、动态分配次数或真实 RSS。不能将 Producer 数量扩展曲线解释为 CPU 核数扩展曲线，也不能仅凭这些数据判断 `ShardedCounterGroup` 的收益。
 
 ## 专用组件层
 
