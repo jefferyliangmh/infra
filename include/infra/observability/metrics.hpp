@@ -71,7 +71,7 @@ public:
     void Add(std::int64_t delta) noexcept {
         auto current = value_.load(std::memory_order_relaxed);
         for (;;) {
-            std::int64_t next = current;
+            std::int64_t next;
             bool saturated = false;
             if (delta > 0 && current > INT64_MAX - delta) {
                 next = INT64_MAX;

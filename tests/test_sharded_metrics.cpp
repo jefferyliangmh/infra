@@ -40,7 +40,9 @@ int main() {
         p.Observe(UINT64_MAX);
         const auto s = histogram.Snapshot();
         CHECK_SHARDED(s.count == 1 && s.buckets[63] == 1);
-        CHECK_SHARDED(ShardedExponentialHistogram<1,64>::BucketUpperBound(63) == UINT64_MAX);
+        constexpr auto last_bucket_upper =
+            ShardedExponentialHistogram<1,64>::BucketUpperBound(63);
+        CHECK_SHARDED(last_bucket_upper == UINT64_MAX);
     }
     std::cout << "infra_sharded_metrics_tests: PASS\n";
     return 0;
