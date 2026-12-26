@@ -7,13 +7,17 @@
 // 设计要点:
 //   - 不为每个定时器创建线程、timerfd 或 IOCP 定时器。高频多路超时共享一个时间轮。
 //   - 驱动线程是时间轮的唯一修改者。其它线程只投递可无异常移动的命令。
-//   - Arm 不等待；队列满返回 queue_full，回调被丢弃且不会运行。
+//   - Arm 不等待。队列满返回 queue_full，只丢弃这次新回调；已经入队或已在轮上的登记仍会触发。
+//   - 回调直接放在命令里，不额外堆分配。命令可无异常移动，满足 MPSC 约束。
 //   - Cancel/析构会作废尚未开始的回调。非驱动线程会等到驱动线程处理完这次取消；
 //     已经在执行的回调不会被打断，调用在它返回后结束。
 //   - 驱动线程上的 Arm/Cancel 直接操作时间轮，避免自己等待自己的队列。
+//   - 驱动循环和关闭收尾都吞掉意外异常，并仍然发布 stopped、唤醒等待取消的线程。
+//     一个分配失败或回调外的异常不能让驱动线程终止，否则后续定时器再也不触发。
 // 线程安全与生命周期: CreateTimer/Arm/Cancel 可并发。回调只在驱动线程运行。
 //   回调不得调用 Shutdown，也不得析构 TimerService（Shutdown 返回 would_deadlock）。
-//   回调里可以 Arm/Cancel 其它定时器，也可以重新登记自己。
+//   回调里可以 Arm/Cancel 其它定时器，也可以重新登记自己。回调抛出的异常只计入 FailureCount，
+//   同一次推进里的其它定时器继续触发。
 //   不承诺硬实时、wait-free，到期粒度仍然是时间轮的一个 tick。
 // ============================================================================
 
@@ -24,6 +28,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
+#include <exception>
 #include <functional>
 #include <limits>
 #include <memory>
@@ -119,11 +124,11 @@ private:
         std::shared_ptr<Slot> slot;
         std::uint64_t epoch{0};
         TimePoint when{};
-        std::unique_ptr<Callback> callback;
+        Callback callback;
 
         Command() = default;
         Command(Kind kind_in, std::shared_ptr<Slot> slot_in, std::uint64_t epoch_in,
-                TimePoint when_in, std::unique_ptr<Callback> callback_in) noexcept
+                TimePoint when_in, Callback callback_in) noexcept
             : kind(kind_in),
               slot(std::move(slot_in)),
               epoch(epoch_in),
@@ -135,11 +140,14 @@ private:
         Command& operator=(const Command&) = delete;
     };
 
+    static_assert(std::is_nothrow_move_constructible_v<Command>);
+    static_assert(std::is_nothrow_destructible_v<Command>);
+
     struct DriverTimer final {
         std::shared_ptr<Slot> slot;
         TimingWheel<Clock>::Timer timer;
         std::uint64_t epoch{0};
-        std::unique_ptr<Callback> callback;
+        Callback callback;
     };
 
     struct Impl final : std::enable_shared_from_this<Impl> {
@@ -170,6 +178,25 @@ private:
         std::atomic<bool> stopped{false};
         bool work{false};
         std::atomic<std::uint64_t> failures{0};
+        std::exception_ptr init_error;
+
+        void NoteFailure(std::exception_ptr error) noexcept {
+            failures.fetch_add(1, std::memory_order_relaxed);
+            if (!handler) return;
+            try {
+                handler(std::move(error));
+            } catch (...) {
+            }
+        }
+
+        void InvokeIsolated(Callback callback) noexcept {
+            if (!callback) return;
+            try {
+                callback();
+            } catch (...) {
+                NoteFailure(std::current_exception());
+            }
+        }
 
         [[nodiscard]] bool OnDriverThread() const noexcept {
             return ready.load(std::memory_order_acquire) &&
@@ -186,16 +213,24 @@ private:
             registry.push_back(slot);
         }
 
-        void NotifySlots() {
-            std::vector<std::shared_ptr<Slot>> live;
-            {
+        void NotifySlots() noexcept {
+            std::vector<std::weak_ptr<Slot>> snapshot;
+            try {
                 std::lock_guard lock(registry_mu);
-                live.reserve(registry.size());
-                for (auto& weak : registry) {
-                    if (auto slot = weak.lock()) live.push_back(std::move(slot));
+                snapshot = registry;
+            } catch (...) {
+                try {
+                    std::lock_guard lock(registry_mu);
+                    for (auto& weak : registry) {
+                        if (auto slot = weak.lock()) slot->wait_cv.notify_all();
+                    }
+                } catch (...) {
                 }
+                return;
             }
-            for (auto& slot : live) slot->wait_cv.notify_all();
+            for (auto& weak : snapshot) {
+                if (auto slot = weak.lock()) slot->wait_cv.notify_all();
+            }
         }
 
         void Settle(const std::shared_ptr<Slot>& slot, std::uint64_t epoch) {
@@ -245,29 +280,47 @@ private:
             slot->armed.store(false, std::memory_order_release);
             if (auto found = active.find(slot.get()); found != active.end()) {
                 found->second.timer.Cancel();
-                found->second.callback.reset();
+                found->second.callback = nullptr;
             }
         }
 
         void ArmOnDriver(const std::shared_ptr<Slot>& slot, std::uint64_t epoch, TimePoint when,
-                         std::unique_ptr<Callback> callback) {
+                         Callback callback) {
             if (!wheel || slot->retired.load(std::memory_order_acquire) ||
                 slot->epoch.load(std::memory_order_acquire) > epoch) {
                 return;
             }
-            auto& entry = active[slot.get()];
-            if (!entry.slot) {
-                entry.slot = slot;
-                entry.timer = wheel->CreateTimer();
+            try {
+                auto& entry = active[slot.get()];
+                if (!entry.slot) {
+                    entry.slot = slot;
+                    entry.timer = wheel->CreateTimer();
+                }
+                entry.epoch = epoch;
+                entry.callback = std::move(callback);
+                auto self = shared_from_this();
+                auto status = entry.timer.ArmAt(when, [self, slot, epoch] {
+                    self->OnFire(slot, epoch);
+                });
+                if (!status) {
+                    Callback dropped = std::move(entry.callback);
+                    slot->armed.store(false, std::memory_order_release);
+                    failures.fetch_add(1, std::memory_order_relaxed);
+                    InvokeIsolated(std::move(dropped));
+                    return;
+                }
+                slot->armed.store(true, std::memory_order_release);
+            } catch (...) {
+                NoteFailure(std::current_exception());
+                Callback dropped = std::move(callback);
+                if (!dropped) {
+                    if (auto found = active.find(slot.get());
+                        found != active.end() && !found->second.timer.Armed()) {
+                        dropped = std::move(found->second.callback);
+                    }
+                }
+                InvokeIsolated(std::move(dropped));
             }
-            entry.epoch = epoch;
-            entry.callback = std::move(callback);
-            auto self = shared_from_this();
-            auto status = entry.timer.ArmAt(when, [self, slot, epoch] {
-                self->OnFire(slot, epoch);
-            });
-            if (!status) return;
-            slot->armed.store(true, std::memory_order_release);
         }
 
         void OnFire(const std::shared_ptr<Slot>& slot, std::uint64_t epoch) {
@@ -275,7 +328,7 @@ private:
                 slot->armed.store(false, std::memory_order_release);
                 return;
             }
-            std::unique_ptr<Callback> callback;
+            Callback callback;
             if (auto found = active.find(slot.get()); found != active.end())
                 callback = std::move(found->second.callback);
             if (slot->epoch.load(std::memory_order_acquire) > epoch) {
@@ -283,7 +336,7 @@ private:
                 return;
             }
             slot->armed.store(false, std::memory_order_release);
-            if (callback && *callback) (*callback)();
+            if (callback) callback();
         }
 
         void RetireOnDriver(const std::shared_ptr<Slot>& slot, std::uint64_t epoch) {
@@ -293,15 +346,26 @@ private:
         }
 
         void Apply(Command cmd) {
-            if (!cmd.slot) return;
-            if (cmd.kind == Command::Kind::Arm) {
-                ArmOnDriver(cmd.slot, cmd.epoch, cmd.when, std::move(cmd.callback));
+            try {
+                if (!cmd.slot) return;
+                if (cmd.kind == Command::Kind::Arm) {
+                    ArmOnDriver(cmd.slot, cmd.epoch, cmd.when, std::move(cmd.callback));
+                    Settle(cmd.slot, cmd.epoch);
+                    return;
+                }
+                Disarm(cmd.slot);
+                if (cmd.kind == Command::Kind::Retire) active.erase(cmd.slot.get());
                 Settle(cmd.slot, cmd.epoch);
-                return;
+            } catch (...) {
+                NoteFailure(std::current_exception());
+                InvokeIsolated(std::move(cmd.callback));
+                if (cmd.slot) {
+                    try {
+                        Settle(cmd.slot, cmd.epoch);
+                    } catch (...) {
+                    }
+                }
             }
-            Disarm(cmd.slot);
-            if (cmd.kind == Command::Kind::Retire) active.erase(cmd.slot.get());
-            Settle(cmd.slot, cmd.epoch);
         }
 
         void Drain() {
@@ -313,7 +377,7 @@ private:
             slots.reserve(active.size());
             for (auto& entry : active) {
                 entry.second.timer.Cancel();
-                entry.second.callback.reset();
+                entry.second.callback = nullptr;
                 if (entry.second.slot) {
                     entry.second.slot->armed.store(false, std::memory_order_release);
                     slots.push_back(entry.second.slot);
@@ -325,18 +389,25 @@ private:
         }
 
         void Run() {
-            TimingWheel<Clock>::Options wheel_options;
-            wheel_options.tick = tick;
-            wheel_options.error_handler = [this](std::exception_ptr error) {
-                failures.fetch_add(1, std::memory_order_relaxed);
-                if (handler) {
-                    try {
-                        handler(std::move(error));
-                    } catch (...) {
-                    }
+            try {
+                TimingWheel<Clock>::Options wheel_options;
+                wheel_options.tick = tick;
+                wheel_options.error_handler = [this](std::exception_ptr error) {
+                    NoteFailure(std::move(error));
+                };
+                wheel = std::make_unique<TimingWheel<Clock>>(std::move(wheel_options), Clock::now());
+            } catch (...) {
+                init_error = std::current_exception();
+                {
+                    std::lock_guard lock(mu);
+                    ready.store(true, std::memory_order_release);
+                    closed.store(true, std::memory_order_release);
+                    stopped.store(true, std::memory_order_release);
                 }
-            };
-            wheel = std::make_unique<TimingWheel<Clock>>(std::move(wheel_options), Clock::now());
+                cv.notify_all();
+                return;
+            }
+
             {
                 std::lock_guard lock(mu);
                 driver_id = std::this_thread::get_id();
@@ -344,44 +415,65 @@ private:
             }
             cv.notify_all();
 
-            while (!stopping.load(std::memory_order_acquire)) {
-                Drain();
-                const auto now = Clock::now();
-                const auto next = wheel->NextDeadline();
-                if (next && *next <= now) {
-                    wheel->AdvanceTo(now);
-                    continue;
+            struct Exit {
+                Impl* self;
+                ~Exit() {
+                    try {
+                        for (;;) {
+                            self->Drain();
+                            std::lock_guard lock(self->admit_mu);
+                            if (self->queue.ApproximateSize() == 0) {
+                                self->closed.store(true, std::memory_order_release);
+                                break;
+                            }
+                        }
+                        self->ReleaseAll();
+                    } catch (...) {
+                        self->closed.store(true, std::memory_order_release);
+                        try {
+                            self->NoteFailure(std::current_exception());
+                        } catch (...) {
+                        }
+                        try {
+                            self->ReleaseAll();
+                        } catch (...) {
+                        }
+                    }
+                    self->wheel.reset();
+                    self->stopped.store(true, std::memory_order_release);
+                    self->NotifySlots();
+                    self->cv.notify_all();
                 }
-                std::unique_lock lock(mu);
-                if (work || stopping.load(std::memory_order_acquire)) {
-                    work = false;
-                    continue;
-                }
-                if (next) {
-                    cv.wait_until(lock, *next, [&] {
-                        return work || stopping.load(std::memory_order_acquire);
-                    });
-                } else {
-                    cv.wait(lock, [&] {
-                        return work || stopping.load(std::memory_order_acquire);
-                    });
-                }
-                work = false;
-            }
+            } exit{this};
 
-            for (;;) {
-                Drain();
-                std::lock_guard lock(admit_mu);
-                if (queue.ApproximateSize() == 0) {
-                    closed.store(true, std::memory_order_release);
-                    break;
+            while (!stopping.load(std::memory_order_acquire)) {
+                try {
+                    Drain();
+                    const auto now = Clock::now();
+                    const auto next = wheel->NextDeadline();
+                    if (next && *next <= now) {
+                        wheel->AdvanceTo(now);
+                        continue;
+                    }
+                    std::unique_lock lock(mu);
+                    if (work || stopping.load(std::memory_order_acquire)) {
+                        work = false;
+                        continue;
+                    }
+                    if (next) {
+                        cv.wait_until(lock, *next, [&] {
+                            return work || stopping.load(std::memory_order_acquire);
+                        });
+                    } else {
+                        cv.wait(lock, [&] {
+                            return work || stopping.load(std::memory_order_acquire);
+                        });
+                    }
+                    work = false;
+                } catch (...) {
+                    NoteFailure(std::current_exception());
                 }
             }
-            ReleaseAll();
-            wheel.reset();
-            stopped.store(true, std::memory_order_release);
-            NotifySlots();
-            cv.notify_all();
         }
     };
 
@@ -430,7 +522,7 @@ inline void TimerService::Timer::Reset() {
             return;
         }
     }
-    if (!impl->Enqueue(Command(Command::Kind::Retire, slot, epoch, TimePoint{}, nullptr), true))
+    if (!impl->Enqueue(Command(Command::Kind::Retire, slot, epoch, TimePoint{}, Callback{}), true))
         return;
     impl->Wait(slot, epoch);
 }
@@ -444,7 +536,7 @@ inline Status TimerService::Timer::ArmAfter(Duration delay, Callback callback) {
 inline Status TimerService::Timer::ArmAt(TimePoint when, Callback callback) {
     if (!impl_ || !slot_) return Fail(Errc::closed, "timer service is closed");
     if (!callback) return Fail(Errc::invalid_argument, "timer callback is empty");
-    auto owned = std::make_unique<Callback>(std::move(callback));
+    Callback owned = std::move(callback);
     std::uint64_t epoch = 0;
     {
         std::lock_guard lock(slot_->api_mu);
@@ -489,7 +581,7 @@ inline void TimerService::Timer::Cancel() {
             return;
         }
     }
-    if (!impl_->Enqueue(Command(Command::Kind::Cancel, slot_, epoch, TimePoint{}, nullptr), true))
+    if (!impl_->Enqueue(Command(Command::Kind::Cancel, slot_, epoch, TimePoint{}, Callback{}), true))
         return;
     impl_->Wait(slot_, epoch);
 }
@@ -503,8 +595,16 @@ inline TimerService::TimerService() : TimerService(Options{}) {}
 inline TimerService::TimerService(Options options)
     : impl_(std::make_shared<Impl>(std::move(options))) {
     thread_ = std::thread([impl = impl_] { impl->Run(); });
-    std::unique_lock lock(impl_->mu);
-    impl_->cv.wait(lock, [&] { return impl_->ready.load(std::memory_order_acquire); });
+    std::exception_ptr error;
+    {
+        std::unique_lock lock(impl_->mu);
+        impl_->cv.wait(lock, [&] { return impl_->ready.load(std::memory_order_acquire); });
+        error = impl_->init_error;
+    }
+    if (error) {
+        if (thread_.joinable()) thread_.join();
+        std::rethrow_exception(error);
+    }
 }
 
 inline TimerService::~TimerService() {

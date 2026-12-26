@@ -91,6 +91,7 @@ public:
             int level{0};
             int slot{0};
             Where where{Where::none};
+            std::uint64_t wave{0};
             bool sentinel{false};
         };
 
@@ -106,7 +107,9 @@ public:
 
     // 把逻辑时间推进到 now。到期回调在这次调用里按 (deadline, 登记顺序) 同步执行。
     // 回调里可以再次 Arm/Cancel，也可以嵌套调用 AdvanceTo；嵌套请求会在当前回调批次之后继续推进。
-    // 同一 tick 上由回调再次登记的零延迟定时器，最多再链式触发 64 轮，然后留给后续 AdvanceTo。
+    // 同一 tick 的零延迟再登记最多链式触发 1024 轮。达到上限后停在当前 tick，剩余到期项留给后续
+    // AdvanceTo，已经请求过的目标会被记住。之后哪怕传入同一个或更早的时间，也会先跑完剩余到期项，
+    // 再补走到该目标，不会提前触发更晚的定时器。溢出表分配失败时改在当前 tick 到期，不丢弃定时器。
     void AdvanceTo(TimePoint now);
 
     [[nodiscard]] std::optional<TimePoint> NextDeadline() const;
@@ -170,7 +173,7 @@ private:
         static constexpr int kMask = kSize - 1;
         static constexpr int kLevels = 4;
         static constexpr std::uint64_t kHorizon = std::uint64_t{1} << (kBits * kLevels);
-        static constexpr int kMaxDueRounds = 64;
+        static constexpr int kMaxDueRounds = 1024;
         static constexpr std::uint64_t kMaxSteps = 1000000;
 
         explicit State(Options options, TimePoint start)
@@ -198,7 +201,7 @@ private:
         Node due_head;
         std::vector<Node*> overflow;
         std::deque<Node> nodes;
-        std::vector<Node*> free_nodes;
+        Node* free_head{nullptr};
         std::uint64_t last_tick{0};
         std::uint64_t next_order{1};
         std::uint64_t failures{0};
@@ -207,27 +210,41 @@ private:
         bool in_advance{false};
         std::uint64_t pending_target{0};
         bool have_pending_target{false};
+        std::uint64_t paused_target{0};
+        bool have_paused{false};
+        std::uint64_t due_wave{1};
 
         [[nodiscard]] Node* AcquireNode() {
-            if (!free_nodes.empty()) {
-                Node* node = free_nodes.back();
-                free_nodes.pop_back();
-                node->callback = nullptr;
-                node->where = Where::none;
-                node->next = nullptr;
-                node->prev = nullptr;
-                return node;
+            Node* node = free_head;
+            if (node != nullptr) {
+                free_head = node->next;
+            } else {
+                nodes.emplace_back();
+                node = &nodes.back();
             }
-            nodes.emplace_back();
-            return &nodes.back();
+            node->callback = nullptr;
+            node->next = nullptr;
+            node->prev = nullptr;
+            node->deadline_tick = 0;
+            node->order = 0;
+            node->level = 0;
+            node->slot = 0;
+            node->where = Where::none;
+            node->wave = 0;
+            node->sentinel = false;
+            return node;
         }
 
         void Recycle(Node* node) noexcept {
             node->callback = nullptr;
             node->where = Where::none;
-            node->next = nullptr;
             node->prev = nullptr;
-            free_nodes.push_back(node);
+            node->deadline_tick = 0;
+            node->order = 0;
+            node->wave = 0;
+            node->sentinel = false;
+            node->next = free_head;
+            free_head = node;
         }
 
         [[nodiscard]] std::uint64_t TickOf(TimePoint when) const noexcept {
@@ -303,6 +320,23 @@ private:
             head->prev = node;
             node->where = Where::due;
             node->level = -1;
+            node->wave = due_wave;
+        }
+
+        // Link 只有溢出表插入可能抛 bad_alloc。失败时改记到当前 tick，保证定时器不会从结构里消失。
+        void Schedule(Node* node) noexcept {
+            try {
+                Link(node);
+            } catch (...) {
+                if (node->where != Where::none) Unlink(node);
+                if (node->where == Where::none) PushDue(node);
+                ++failures;
+                if (!error_handler) return;
+                try {
+                    error_handler(std::current_exception());
+                } catch (...) {
+                }
+            }
         }
 
         void Link(Node* node) {
@@ -352,7 +386,7 @@ private:
             node->callback = std::move(callback);
             node->deadline_tick = TickOf(when);
             node->order = next_order++;
-            Link(node);
+            Schedule(node);
             if (!was_armed) ++size;
             return {};
         }
@@ -406,18 +440,36 @@ private:
             size = 0;
         }
 
+        void SpliceOut(Node& sentinel, Node& scratch) noexcept {
+            scratch.sentinel = true;
+            if (sentinel.next == &sentinel) {
+                scratch.next = &scratch;
+                scratch.prev = &scratch;
+                return;
+            }
+            scratch.next = sentinel.next;
+            scratch.prev = sentinel.prev;
+            scratch.next->prev = &scratch;
+            scratch.prev->next = &scratch;
+            sentinel.next = &sentinel;
+            sentinel.prev = &sentinel;
+        }
+
         void ExpireSlot(std::uint64_t tick_index) {
             const unsigned slot = static_cast<unsigned>(tick_index & kMask);
             if (!bits[0].Test(slot)) return;
             Bucket& bucket = levels[0][slot];
-            std::vector<Node*> taken;
-            for (Node* node = bucket.head.next; node != &bucket.head; node = node->next)
-                taken.push_back(node);
-            for (Node* node : taken) {
-                if (node->where != Where::bucket) continue;
-                Unlink(node);
+            Node scratch;
+            SpliceOut(bucket.head, scratch);
+            bucket.count = 0;
+            bucket.earliest = 0;
+            bits[0].Clear(slot);
+            while (scratch.next != &scratch) {
+                Node* node = scratch.next;
+                Detach(node);
+                node->where = Where::none;
                 if (node->deadline_tick <= last_tick) PushDue(node);
-                else Link(node);
+                else Schedule(node);
             }
         }
 
@@ -426,13 +478,16 @@ private:
             const unsigned slot = static_cast<unsigned>((tick_index >> shift) & kMask);
             if (!bits[static_cast<std::size_t>(level)].Test(slot)) return;
             Bucket& bucket = levels[static_cast<std::size_t>(level)][slot];
-            std::vector<Node*> taken;
-            for (Node* node = bucket.head.next; node != &bucket.head; node = node->next)
-                taken.push_back(node);
-            for (Node* node : taken) {
-                if (node->where != Where::bucket || node->level != level) continue;
-                Unlink(node);
-                Link(node);
+            Node scratch;
+            SpliceOut(bucket.head, scratch);
+            bucket.count = 0;
+            bucket.earliest = 0;
+            bits[static_cast<std::size_t>(level)].Clear(slot);
+            while (scratch.next != &scratch) {
+                Node* node = scratch.next;
+                Detach(node);
+                node->where = Where::none;
+                Schedule(node);
             }
         }
 
@@ -460,21 +515,33 @@ private:
             overflow.erase(overflow.begin(),
                            overflow.begin() + static_cast<std::ptrdiff_t>(ready_count));
             for (Node* node : ready) node->where = Where::none;
-            for (Node* node : ready) Link(node);
+            for (Node* node : ready) Schedule(node);
         }
 
         [[nodiscard]] std::vector<Node*> ExtractAll() {
+            std::size_t count = overflow.size();
+            for (const auto& level : levels)
+                for (const auto& bucket : level) count += bucket.count;
+            for (Node* node = due_head.next; node != &due_head; node = node->next) ++count;
+
             std::vector<Node*> all;
+            all.reserve(count);
             for (auto& level : levels) {
                 for (auto& bucket : level) {
-                    for (Node* node = bucket.head.next; node != &bucket.head;) {
-                        Node* next = node->next;
-                        node->next = nullptr;
-                        node->prev = nullptr;
-                        node->where = Where::none;
+                    for (Node* node = bucket.head.next; node != &bucket.head; node = node->next)
                         all.push_back(node);
-                        node = next;
-                    }
+                }
+            }
+            for (Node* node = due_head.next; node != &due_head; node = node->next) all.push_back(node);
+            for (Node* node : overflow) all.push_back(node);
+
+            for (Node* node : all) {
+                node->next = nullptr;
+                node->prev = nullptr;
+                node->where = Where::none;
+            }
+            for (auto& level : levels) {
+                for (auto& bucket : level) {
                     bucket.head.next = &bucket.head;
                     bucket.head.prev = &bucket.head;
                     bucket.count = 0;
@@ -482,22 +549,8 @@ private:
                 }
             }
             for (auto& bit : bits) bit = Bits{};
-            for (Node* node = due_head.next; node != &due_head;) {
-                Node* next = node->next;
-                node->next = nullptr;
-                node->prev = nullptr;
-                node->where = Where::none;
-                all.push_back(node);
-                node = next;
-            }
             due_head.next = &due_head;
             due_head.prev = &due_head;
-            for (Node* node : overflow) {
-                node->where = Where::none;
-                node->next = nullptr;
-                node->prev = nullptr;
-                all.push_back(node);
-            }
             overflow.clear();
             return all;
         }
@@ -513,7 +566,7 @@ private:
             logical_now = std::max(logical_now, TimeOf(last_tick));
             for (Node* node : all) {
                 if (node->deadline_tick <= target) PushDue(node);
-                else Link(node);
+                else Schedule(node);
             }
         }
 
@@ -579,13 +632,15 @@ private:
             return stop;
         }
 
-        void DrainDue() {
+        // 返回 false 表示零延迟链达到上限，到期链表里还有本 tick 的定时器。
+        // 每一轮只消耗链表头上的同一 wave。回调里新登记的零延迟定时器带下一 wave，
+        // 不会插进本轮，也不会因为 wave 不匹配被永久跳过。
+        [[nodiscard]] bool DrainDue() {
             for (int round = 0; round < kMaxDueRounds && due_head.next != &due_head; ++round) {
-                std::vector<Node*> batch;
-                for (Node* node = due_head.next; node != &due_head; node = node->next)
-                    batch.push_back(node);
-                for (Node* node : batch) {
-                    if (node->where != Where::due) continue;
+                const auto wave = due_head.next->wave;
+                if (due_wave <= wave) due_wave = wave + 1;
+                while (due_head.next != &due_head && due_head.next->wave == wave) {
+                    Node* node = due_head.next;
                     Unlink(node);
                     if (size > 0) --size;
                     Callback callback = std::move(node->callback);
@@ -603,14 +658,18 @@ private:
                     }
                 }
             }
+            return due_head.next == &due_head;
         }
 
         void DoAdvance(std::uint64_t target) {
+            // 时间没有向前时也要先排空已经到期的链表。否则链式上限把 last_tick
+            // 停住之后，下一次同一个时刻的 AdvanceTo 会直接返回，剩余定时器再也不触发。
+            if (!DrainDue()) return;
             std::uint64_t steps = 0;
             while (last_tick < target) {
                 if (!overflow.empty() && overflow.front()->deadline_tick <= last_tick)
                     PromoteOverflow();
-                DrainDue();
+                if (!DrainDue()) return;
                 const std::uint64_t stop = NextStop(target);
                 if (stop <= last_tick || stop > target) {
                     last_tick = target;
@@ -626,16 +685,21 @@ private:
                 PromoteOverflow();
                 if (expire) ExpireSlot(last_tick);
                 Cascade(last_tick);
-                DrainDue();
+                if (!DrainDue()) return;
             }
+            if (!DrainDue()) return;
             if (last_tick < target) last_tick = target;
             logical_now = std::max(logical_now, TimeOf(last_tick));
             PromoteOverflow();
-            DrainDue();
+            if (!DrainDue()) return;
         }
 
         void AdvanceTo(TimePoint now) {
-            const std::uint64_t target = TickOf(now);
+            std::uint64_t target = TickOf(now);
+            if (have_paused) {
+                target = std::max(target, paused_target);
+                have_paused = false;
+            }
             if (in_advance) {
                 if (!have_pending_target || target > pending_target) {
                     pending_target = target;
@@ -645,12 +709,19 @@ private:
             }
             in_advance = true;
             DoAdvance(target);
-            while (have_pending_target) {
+            while (have_pending_target && due_head.next == &due_head) {
                 const std::uint64_t nested = pending_target;
                 have_pending_target = false;
                 if (nested > last_tick) DoAdvance(nested);
             }
-            logical_now = std::max(logical_now, now);
+            if (due_head.next != &due_head) {
+                const std::uint64_t owed = have_pending_target ? std::max(target, pending_target) : target;
+                paused_target = have_paused ? std::max(paused_target, owed) : owed;
+                have_paused = true;
+                have_pending_target = false;
+            } else {
+                logical_now = std::max(logical_now, now);
+            }
             in_advance = false;
         }
 

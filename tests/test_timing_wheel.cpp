@@ -4,9 +4,11 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
+#include <functional>
 #include <iostream>
 #include <iterator>
 #include <memory>
+#include <random>
 #include <stdexcept>
 #include <utility>
 #include <vector>
@@ -268,6 +270,169 @@ void TestManyTimersAgainstSortedOracle() {
     INFRA_CHECK(fired == expected);
     INFRA_CHECK(wheel.Size() == 0);
 }
+
+void TestExceptionIsolationAcrossSameTick() {
+    int handler_calls = 0;
+    auto options = WheelOptions();
+    options.error_handler = [&](std::exception_ptr) {
+        ++handler_calls;
+        throw std::runtime_error("handler");
+    };
+    Wheel wheel(std::move(options), At(0));
+    std::vector<Wheel::Timer> timers;
+    std::vector<int> fired;
+    for (int id = 0; id < 50; ++id) {
+        timers.push_back(wheel.CreateTimer());
+        Require(timers.back().ArmAt(At(2), [&, id] {
+            if (id == 7) throw std::runtime_error("timer");
+            fired.push_back(id);
+        }));
+    }
+    wheel.AdvanceTo(At(2));
+    INFRA_CHECK(fired.size() == 49);
+    INFRA_CHECK(fired.front() == 0);
+    INFRA_CHECK(fired.back() == 49);
+    INFRA_CHECK(std::find(fired.begin(), fired.end(), 7) == fired.end());
+    INFRA_CHECK(wheel.FailureCount() == 1);
+    INFRA_CHECK(handler_calls == 1);
+    INFRA_CHECK(wheel.Size() == 0);
+}
+
+void TestCancelNeighborFromSameTickCallback() {
+    Wheel wheel(WheelOptions(), At(0));
+    std::vector<Wheel::Timer> timers;
+    std::vector<int> fired;
+    for (int id = 0; id < 5; ++id) timers.push_back(wheel.CreateTimer());
+    for (int id = 0; id < 5; ++id) {
+        Require(timers[static_cast<std::size_t>(id)].ArmAt(At(3), [&, id] {
+            fired.push_back(id);
+            if (id == 1) timers[3].Cancel();
+        }));
+    }
+    wheel.AdvanceTo(At(3));
+    INFRA_CHECK((fired == std::vector<int>{0, 1, 2, 4}));
+    INFRA_CHECK(wheel.Size() == 0);
+}
+
+void ArmZeroDelayChain(const std::shared_ptr<Wheel::Timer>& timer, int* remaining, int* fires) {
+    Require(timer->ArmAfter(std::chrono::microseconds(0), [timer, remaining, fires] {
+        ++*fires;
+        if (--*remaining <= 0) return;
+        ArmZeroDelayChain(timer, remaining, fires);
+    }));
+}
+
+void TestShortRearmChainRunsBeforeLaterTimer() {
+    Wheel wheel(WheelOptions(), At(0));
+    auto chain = std::make_shared<Wheel::Timer>(wheel.CreateTimer());
+    auto later = wheel.CreateTimer();
+    int remaining = 200;
+    int fires = 0;
+    bool later_fired = false;
+    ArmZeroDelayChain(chain, &remaining, &fires);
+    Require(later.ArmAt(At(1), [&] { later_fired = true; }));
+    wheel.AdvanceTo(At(1));
+    INFRA_CHECK(fires == 200);
+    INFRA_CHECK(later_fired);
+    INFRA_CHECK(wheel.Size() == 0);
+    INFRA_CHECK(wheel.LogicalNow() >= At(1));
+}
+
+void TestLongRearmChainResumesWithoutSkipping() {
+    Wheel wheel(WheelOptions(), At(0));
+    auto chain = std::make_shared<Wheel::Timer>(wheel.CreateTimer());
+    auto later = wheel.CreateTimer();
+    int remaining = 2000;
+    int fires = 0;
+    int later_fires = 0;
+    ArmZeroDelayChain(chain, &remaining, &fires);
+    Require(later.ArmAt(At(1), [&] { ++later_fires; }));
+
+    wheel.AdvanceTo(At(1));
+    INFRA_CHECK(fires == 1024);
+    INFRA_CHECK(later_fires == 0);
+    INFRA_CHECK(later.Armed());
+    INFRA_CHECK(wheel.LogicalNow() < At(1));
+
+    // 同一个甚至更早的时间也必须把链跑完，并补上第一次已经请求过的目标。
+    wheel.AdvanceTo(At(0));
+    INFRA_CHECK(fires == 2000);
+    INFRA_CHECK(later_fires == 1);
+    INFRA_CHECK(wheel.Size() == 0);
+    INFRA_CHECK(wheel.LogicalNow() >= At(1));
+}
+
+void TestEveryTickMatchesOneShot() {
+    constexpr std::uint64_t kLast = 2000;
+    std::vector<std::uint64_t> stepped;
+    std::vector<std::uint64_t> jumped;
+    {
+        Wheel wheel(WheelOptions(), At(0));
+        std::vector<Wheel::Timer> timers;
+        timers.reserve(static_cast<std::size_t>(kLast) + 1);
+        for (std::uint64_t tick = 0; tick <= kLast; ++tick) {
+            timers.push_back(wheel.CreateTimer());
+            Require(timers.back().ArmAt(At(tick), [&, tick] { stepped.push_back(tick); }));
+        }
+        for (std::uint64_t tick = 0; tick <= kLast; ++tick) wheel.AdvanceTo(At(tick));
+    }
+    {
+        Wheel wheel(WheelOptions(), At(0));
+        std::vector<Wheel::Timer> timers;
+        timers.reserve(static_cast<std::size_t>(kLast) + 1);
+        for (std::uint64_t tick = 0; tick <= kLast; ++tick) {
+            timers.push_back(wheel.CreateTimer());
+            Require(timers.back().ArmAt(At(tick), [&, tick] { jumped.push_back(tick); }));
+        }
+        wheel.AdvanceTo(At(kLast));
+    }
+    INFRA_CHECK(stepped.size() == static_cast<std::size_t>(kLast) + 1);
+    INFRA_CHECK(stepped == jumped);
+}
+
+void TestSeededArmCancelOracle() {
+    Wheel wheel(WheelOptions(), At(0));
+    std::mt19937 rng(123456u);
+    std::uniform_int_distribution<int> deadline_dist(0, 2000);
+    std::uniform_int_distribution<int> action_dist(0, 9);
+    struct Item {
+        std::uint64_t deadline;
+        std::uint64_t order;
+        int id;
+        bool live;
+    };
+    std::vector<Item> items;
+    std::vector<Wheel::Timer> timers;
+    std::vector<int> fired;
+    int next_id = 0;
+    for (int step = 0; step < 3000; ++step) {
+        const bool arm = timers.empty() || action_dist(rng) < 7;
+        if (arm) {
+            const auto deadline = static_cast<std::uint64_t>(deadline_dist(rng));
+            const int id = next_id++;
+            timers.push_back(wheel.CreateTimer());
+            items.push_back(Item{deadline, static_cast<std::uint64_t>(id), id, true});
+            Require(timers.back().ArmAt(At(deadline), [&, id] { fired.push_back(id); }));
+        } else {
+            std::uniform_int_distribution<std::size_t> pick(0, timers.size() - 1);
+            const auto index = pick(rng);
+            timers[index].Cancel();
+            items[index].live = false;
+        }
+    }
+    std::vector<Item> expected;
+    for (const auto& item : items) {
+        if (item.live) expected.push_back(item);
+    }
+    std::stable_sort(expected.begin(), expected.end(), [](const Item& left, const Item& right) {
+        if (left.deadline != right.deadline) return left.deadline < right.deadline;
+        return left.order < right.order;
+    });
+    wheel.AdvanceTo(At(2000));
+    INFRA_CHECK(fired.size() == expected.size());
+    for (std::size_t i = 0; i < expected.size(); ++i) INFRA_CHECK(fired[i] == expected[i].id);
+    INFRA_CHECK(wheel.Size() == 0);
+}
 } // namespace
 
 int main() {
@@ -281,6 +446,12 @@ int main() {
         TestMoveHandleAndClosedWheel();
         TestMoveOnlyCallbackAndSameTickFifoAfterCascade();
         TestManyTimersAgainstSortedOracle();
+        TestExceptionIsolationAcrossSameTick();
+        TestCancelNeighborFromSameTickCallback();
+        TestShortRearmChainRunsBeforeLaterTimer();
+        TestLongRearmChainResumesWithoutSkipping();
+        TestEveryTickMatchesOneShot();
+        TestSeededArmCancelOracle();
         std::cout << "infra_timing_wheel_tests: PASS\n";
         return 0;
     } catch (const std::exception& exception) {

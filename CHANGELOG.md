@@ -12,6 +12,12 @@ project version and tagged as `vX.Y.Z`.
 - Add `infra::timer_service`: one driver thread owns the wheel and accepts arm/cancel commands from many producers through a bounded MPSC queue. `Arm` returns `queue_full` instead of blocking. `Shutdown` from the driver thread returns `would_deadlock`. Cancelling from another thread waits until a not-yet-started callback has been dropped; a callback that has already started runs to completion.
 - Add functional tests for cascade boundaries, overflow horizon, cancel/reschedule, callback re-arm, and a multiplexed service, plus `infra_timing_wheel_benchmarks` comparing the wheel with a binary heap. Benchmarks report throughput only and are not an absolute CI gate.
 
+### Fixed
+
+- Keep later timers behind a zero-delay rearm chain. After 1024 generations, `AdvanceTo` stops at the current tick, remembers the requested target, and a later call — even with the same or an earlier timestamp — finishes that chain before moving time forward.
+- Do not drop a timer when the overflow list cannot allocate; it is scheduled at the current tick instead. Rebucketing collects pointers before unlinking, so a failed allocation leaves the wheel unchanged. Cancelling recycles nodes on an intrusive freelist and cannot throw out of a destructor.
+- Isolate driver-thread failures in `TimerService`. Unexpected exceptions are counted and the loop continues; shutdown still publishes `stopped` and wakes threads waiting on cancel. A failed service startup reports the exception from the constructor instead of waiting forever. `queue_full` still discards only the new callback. Callbacks are stored in the command itself, without a per-arm heap allocation.
+
 ## [0.1.0] - 2026-12-20
 
 ### Added
