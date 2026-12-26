@@ -21,12 +21,17 @@ int main() {
         CHECK_PERF(!timer.Running() && timer.ElapsedNanoseconds() == 0);
         timer.Start();
         CHECK_PERF(timer.Running());
-        (void)timer.Stop();
-        CHECK_PERF(!timer.Running());
+        auto moved_timer = std::move(timer);
+        CHECK_PERF(!timer.Running() && moved_timer.Running());
+        (void)moved_timer.Stop();
+        CHECK_PERF(!moved_timer.Running());
     }
     {
         PerformanceRecorder recorder(1);
+        auto abandoned = recorder.RegisterProducer();
         auto producer = recorder.RegisterProducer();
+        producer = std::move(abandoned);
+        CHECK_PERF(!abandoned && static_cast<bool>(producer));
         producer.RecordOperation(128);
         producer.RecordOperation(64, false);
         producer.RecordSubmitted();

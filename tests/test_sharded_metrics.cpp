@@ -23,7 +23,9 @@ int main() {
         ShardedCounter<2> counter;
         auto first = counter.RegisterProducer();
         auto second = counter.RegisterProducer();
-        first.Increment(4);
+        auto moved = std::move(first);
+        CHECK_SHARDED(!first && static_cast<bool>(moved));
+        moved.Increment(4);
         second.Increment(7);
         const auto snapshot = counter.Snapshot();
         CHECK_SHARDED(snapshot.value == 11);

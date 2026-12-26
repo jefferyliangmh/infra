@@ -29,14 +29,16 @@
 - `sharded_metrics.hpp` 提供通用 `ShardedCounter` 与 `ShardedExponentialHistogram`，默认 64 个 Producer 独立槽，超额 Producer 使用共享 CAS 槽；普通槽为单写者 relaxed 更新，所有累计值饱和并暴露溢出。
 - 指数直方图采用 `bit_width` 定位，采集路径固定数组、无动态分配和边界二分查找；快照提供固定桶数组、count/sum、弱一致标记与共享槽使用标记。
 - 新增独立测试覆盖多 Producer 溢出槽并发计数、固定指数桶边界和快照聚合。
-- `PerformanceRecorder` 已开始组合基础层：operations/bytes/failures 与 submitted/started/completed 使用 `ShardedCounter`；延迟分布使用 `ShardedExponentialHistogram`；RAII 延迟测量使用 `SteadyStopwatch`。专用层仍保留 queue gauge、stage slots、采样策略及快照解释，因为这些属于测量模型而非通用计数原语。
+- `PerformanceRecorder` 已组合基础层：operations/bytes/failures 与 submitted/started/completed 使用独立的 `ShardedCounter`；延迟分布使用 `ShardedExponentialHistogram`；RAII 延迟测量使用 `SteadyStopwatch`。专用层仍保留 queue gauge、stage slots、采样序号及快照解释，因为这些属于测量模型而非通用计数原语。
+- 当前六个计数器各自维护一套分片槽，Histogram 独立维护一套桶槽；这种布局保留每指标的缓存行隔离，但增加 Recorder 常驻内存。暂不引入 `ShardedCounterGroup`：必须先用目标平台 `sizeof`、多线程吞吐与缓存竞争数据证明收益，且不能破坏单写者约束。
+- 性能基准报告 Recorder、Producer 和 Stopwatch 的实际 `sizeof`；该值是当前编译器/ABI 的对象尺寸，不等同于动态分配总量或 RSS。
 
 基础层后续审查项：
 
-1. 评估固定指数桶 Histogram，避免每个样本进行通用边界二分查找。
-2. 评估分片 Histogram/Counter 的通用实现，使多个 Producer 不争用同一组原子变量。
-3. 评估可复用的单调计时器原语；计时器必须支持零采样成本路径。
-4. 通过多线程吞吐、扩展性、饱和边界和快照一致性测试决定是否替换现有实现，不以 API 表面复用作为验收。
+1. 继续评估分片 Counter/Histogram 的缓存行占用和共享溢出槽竞争；默认 64 个普通 Producer 槽，超额 Producer 共享 CAS 槽是有意的退化路径。
+2. 评估是否需要多计数器共享 Producer 分片的通用原语；只有在实际对象尺寸与多线程基准均证明有净收益、且单写者语义及指标隔离不退化时才实施。
+3. 基准补齐单线程/多线程扩展数据、注册成本、快照成本、样本数、中位数、MAD、CV；Smoke 结果仅用于回归观察，不用于生产默认参数决策。
+4. 通过多线程吞吐、扩展性、饱和边界和快照语义测试决定是否替换现有实现，不以 API 表面复用作为验收。
 
 ## 专用组件层
 
@@ -73,8 +75,11 @@ Tracing 用于需要 TraceContext、父子关系、Sink 分发和跨组件关联
 3. 实用性：API 能否被日志、缓存、I/O、执行器和数据库等不同模块复用。
 4. 低扰动：disabled、仅计数、采样 1/N、全量采样对照；报告样本数、中位数、MAD、CV，不以单次微基准或跨机器绝对阈值下结论。
 
-## 本轮状态
+## 当前状态
 
-- 已完成：基础 Counter/Gauge/Histogram 溢出行为的修复；补充 Counter、Gauge 饱和边界测试。
-- 待完成：将 PerformanceRecorder 的专用分片采集改为组合基础层分片指标原语；固定指数直方图和通用 Stopwatch 的设计、实现与基准；重新测量基础组件改进前后的扰动。
-- 当前不宣称 PerformanceRecorder 已完成基础组件复用重构；在上述待完成项验证前，PR 继续保持 Draft。
+- 已实现：基础 `Counter`、`Gauge`、`Histogram` 的饱和溢出可观测行为；通用 `ShardedCounter`、`ShardedExponentialHistogram` 与 `SteadyStopwatch`；对应独立测试。
+- 已实现：`PerformanceRecorder` 的六类累计计数、延迟直方图和 RAII 计时组合基础组件；专用层保留队列状态、阶段统计、采样策略和快照解释。
+- 已验证（以最近一次 CI 对应提交为准）：Linux GCC、Linux Clang、Windows MSVC x64、ASan/UBSan、TSan、Clang-Tidy、Linux io_uring 专项、Performance recorder benchmark smoke，以及 Linux GCC/Clang 和 Windows MSVC x64 API Compatibility Gate 均通过。
+- 当前已知取舍：六类 Counter 独立分片会增加常驻内存；尚无实测证据支持引入 `ShardedCounterGroup`，因此不以估算代替实测，也不引入未经验证的布局改造。
+- 待完成：基准覆盖单线程与多线程扩展、注册/快照成本及缓存竞争；跨平台 `sizeof` 数据需由 CI 日志实际采集后归档。Smoke 不作为生产默认参数的依据。
+- PR 保持 Draft；本文件状态随代码和 CI 证据更新，不将待测项目描述为已完成。

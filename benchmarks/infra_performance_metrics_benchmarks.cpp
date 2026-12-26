@@ -110,6 +110,14 @@ double RunOne(const Mode& mode) {
 } // namespace
 
 int main() {
+    // 报告当前编译器/ABI 的实际对象尺寸，不以字段估算代替实测。
+    std::cerr << "sizeof_performance_recorder_bytes="
+              << sizeof(infra::observability::PerformanceRecorder)
+              << ",sizeof_performance_producer_bytes="
+              << sizeof(infra::observability::PerformanceRecorder::Producer)
+              << ",sizeof_steady_stopwatch_bytes="
+              << sizeof(infra::observability::SteadyStopwatch) << '\n';
+
     const std::array<Mode, 4> modes{{
         {"disabled", 0, false},
         {"counters_only", 0, true},
