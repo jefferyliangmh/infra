@@ -88,7 +88,7 @@ int main() {
         const auto snapshot = histogram.Snapshot();
         CHECK_SHARDED(snapshot.count == 12000);
         CHECK_SHARDED(snapshot.sum == 84000);
-        CHECK_SHARDED(snapshot.buckets[3] == 12000);
+        CHECK_SHARDED(snapshot.buckets[2] == 12000);
         CHECK_SHARDED(snapshot.shared_overflow_slot_used);
         CHECK_SHARDED(!snapshot.overflow);
     }
