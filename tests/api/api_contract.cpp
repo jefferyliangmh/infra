@@ -3,6 +3,7 @@
 #include <infra/compression/registry.hpp>
 #include <infra/concurrency/thread_pool.hpp>
 #include <infra/concurrency/mpsc_queue.hpp>
+#include <infra/concurrency/spsc_queue.hpp>
 #include <infra/concurrency/epoch_domain.hpp>
 #include <infra/concurrency/snapshot_store.hpp>
 #include <infra/io/async_io_service.hpp>
@@ -17,6 +18,7 @@
 #include <infra/filter/bloom_filter.hpp>
 #include <infra/hash/xxh64.hpp>
 #include <infra/io/directory_access.hpp>
+#include <infra/io/durable_publish.hpp>
 #include <infra/io/file.hpp>
 #include <infra/io/file_access.hpp>
 #include <infra/io/file_lock.hpp>
@@ -34,6 +36,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <expected>
+#include <filesystem>
 #include <memory>
 #include <optional>
 #include <span>
@@ -71,6 +74,22 @@ static_assert(std::same_as<decltype(std::declval<ApiMpscQueue&>().TryPop()),
                            std::optional<std::uint64_t>>);
 static_assert(std::same_as<decltype(std::declval<ApiMpscQueue&>().TryPush(std::uint64_t{})),
                            infra::Status>);
+using ApiSpscQueue = infra::concurrency::BoundedSpscQueue<std::uint64_t>;
+static_assert(!std::copy_constructible<ApiSpscQueue> && !std::move_constructible<ApiSpscQueue>);
+static_assert(std::same_as<decltype(std::declval<ApiSpscQueue&>().TryPop()),
+                           std::optional<std::uint64_t>>);
+static_assert(std::same_as<decltype(std::declval<ApiSpscQueue&>().TryPush(std::uint64_t{})),
+                           infra::Status>);
+static_assert(std::same_as<
+    decltype(infra::io::PublishFileAtomically(
+        std::declval<infra::io::IFileAccess&>(),
+        std::declval<infra::io::IFileOperations&>(),
+        std::declval<infra::io::IDirectoryAccess&>(),
+        std::declval<const std::filesystem::path&>(),
+        std::declval<infra::ByteView>(),
+        std::declval<const std::filesystem::path&>(),
+        infra::io::DirectoryDurability::required)),
+    infra::Result<infra::io::DurablePublishResult>>);
 static_assert(!std::copy_constructible<ApiSnapshotStore> && !std::move_constructible<ApiSnapshotStore>);
 static_assert(std::same_as<decltype(std::declval<const ApiSnapshotStore&>().Read()),
                            infra::concurrency::Snapshot<std::uint64_t>>);
@@ -198,6 +217,9 @@ static_assert(std::same_as<decltype(std::declval<infra::Arena&>().Allocate(1)), 
 static_assert(std::same_as<decltype(&infra::observability::Counter::Value), std::uint64_t (infra::observability::Counter::*)() const noexcept>);
 static_assert(std::same_as<decltype(&infra::observability::Gauge::Value), std::int64_t (infra::observability::Gauge::*)() const noexcept>);
 static_assert(!std::copy_constructible<infra::observability::Histogram>);
+static_assert(std::same_as<
+    decltype(std::declval<const infra::observability::HistogramSnapshot&>().UpperBoundAtQuantile(1.0)),
+    std::optional<std::uint64_t>>);
 static_assert(std::is_abstract_v<infra::observability::ILogSink>);
 static_assert(std::has_virtual_destructor_v<infra::observability::ILogSink>);
 static_assert(!std::copy_constructible<infra::observability::Logger>);

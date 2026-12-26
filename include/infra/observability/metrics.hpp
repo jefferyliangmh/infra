@@ -13,11 +13,12 @@
 
 
 #include <algorithm>
-#include <array>
 #include <atomic>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <stdexcept>
 #include <vector>
 #include <utility>
@@ -72,6 +73,29 @@ struct HistogramSnapshot final {
     std::vector<std::uint64_t> bucket_counts;
     std::uint64_t count{0};
     std::uint64_t sum{0};
+
+    // 返回覆盖该分位的桶上界，而不是插值后的样本估计。
+    // quantile 取 (0, 1]；空快照、非法分位，或该分位落在没有有限上界的 overflow 桶时返回空。
+    // 阈值使用 ceil(quantile * count)，因此这是桶边界上的观测估计，不是精确样本分位数。
+    [[nodiscard]] std::optional<std::uint64_t> UpperBoundAtQuantile(
+        double quantile) const {
+        if (!(quantile > 0.0) || quantile > 1.0 || count == 0 ||
+            bucket_counts.size() != upper_bounds.size() + 1) {
+            return std::nullopt;
+        }
+        const auto needed = static_cast<std::uint64_t>(
+            std::ceil(quantile * static_cast<double>(count)));
+        const auto rank = needed == 0 ? std::uint64_t{1} : needed;
+        std::uint64_t cumulative = 0;
+        for (std::size_t index = 0; index < bucket_counts.size(); ++index) {
+            cumulative += bucket_counts[index];
+            if (cumulative >= rank) {
+                if (index >= upper_bounds.size()) return std::nullopt;
+                return upper_bounds[index];
+            }
+        }
+        return std::nullopt;
+    }
 };
 
 // 固定边界直方图。构造时一次性分配桶原子；Observe 在构造后不分配内存，可被多个线程并发调用。

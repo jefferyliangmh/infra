@@ -244,6 +244,34 @@ void TestHistogramBuckets() {
     INFRA_CHECK(empty.count == 0);
     INFRA_CHECK(empty.sum == 0);
     INFRA_CHECK(empty.bucket_counts == std::vector<std::uint64_t>({0, 0, 0, 0}));
+    INFRA_CHECK(!empty.UpperBoundAtQuantile(0.95).has_value());
+}
+
+void TestHistogramQuantileUpperBound() {
+    using namespace infra::observability;
+    Histogram histogram({10, 100, 1000});
+    histogram.Observe(1);
+    histogram.Observe(2);
+    histogram.Observe(50);
+    histogram.Observe(60);
+    histogram.Observe(200);
+    histogram.Observe(300);
+    histogram.Observe(5000);
+    const auto snapshot = histogram.Snapshot();
+    const auto median = snapshot.UpperBoundAtQuantile(0.50);
+    INFRA_CHECK(median && *median == 100);
+    const auto sixth = snapshot.UpperBoundAtQuantile(0.80);
+    INFRA_CHECK(sixth && *sixth == 1000);
+    INFRA_CHECK(!snapshot.UpperBoundAtQuantile(1.0).has_value());
+    INFRA_CHECK(!snapshot.UpperBoundAtQuantile(0.0).has_value());
+    INFRA_CHECK(!snapshot.UpperBoundAtQuantile(1.1).has_value());
+
+    Histogram low({10, 100});
+    low.Observe(1);
+    low.Observe(2);
+    low.Observe(3);
+    const auto high = low.Snapshot().UpperBoundAtQuantile(0.99);
+    INFRA_CHECK(high && *high == 10);
 }
 } // namespace
 
@@ -255,6 +283,7 @@ int main() {
         TestFileLogSinkAllocationFailureDoesNotCreateOrModifyFiles();
         TestCounterAndGauge();
         TestHistogramBuckets();
+        TestHistogramQuantileUpperBound();
         TestHistogramConcurrentObserve();
         std::cout << "infra_observability_tests: PASS\n";
         return 0;

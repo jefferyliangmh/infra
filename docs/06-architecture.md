@@ -4,7 +4,7 @@
 
 Applications
 - infra::observability / execution / cache / containers
-- infra::concurrency：ThreadPool、BoundedMpscQueue、SnapshotStore、EpochDomain、EpochParticipant、EpochGuard
+- infra::concurrency：ThreadPool、BoundedMpscQueue、BoundedSpscQueue、SnapshotStore、EpochDomain、EpochParticipant、EpochGuard
 - infra::io：Linux POSIX / Windows native file handles
 - infra::async_io：portable ThreadPool offload facade
 - infra::native_async_io：Linux liburing/io_uring SQE -> CQE dispatcher；Windows FILE_FLAG_OVERLAPPED / IOCP -> GQCS workers
