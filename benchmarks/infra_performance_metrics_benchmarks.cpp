@@ -11,6 +11,7 @@
 #include <iomanip>
 #include <iostream>
 #include <numeric>
+#include <memory>
 #include <string_view>
 #include <thread>
 #include <utility>
@@ -107,9 +108,125 @@ double RunOne(const Mode& mode) {
     return elapsed_ns /
         static_cast<double>(kOperationsPerThread * kThreadCount);
 }
+
+
+// 补充测量：扩展性、注册和快照。初始化/线程创建均排除在热路径计时之外。
+constexpr std::uint64_t kScalingOperationsPerThread = 250000;
+constexpr std::size_t kAuxRepeats = 5;
+
+void PrintDistribution(std::string_view name, std::size_t threads,
+                       const std::vector<double>& samples) {
+    std::cerr << name << ',' << threads << ',' << samples.size() << ','
+              << std::fixed << std::setprecision(2) << Median(samples) << ','
+              << Mad(samples) << ',' << CoefficientOfVariationPct(samples)
+              << '\n';
+}
+
+double RunCounterScaling(std::size_t thread_count) {
+    infra::observability::PerformanceRecorder recorder(0);
+    std::vector<infra::observability::PerformanceRecorder::Producer> producers;
+    producers.reserve(thread_count);
+    for (std::size_t i = 0; i < thread_count; ++i)
+        producers.push_back(recorder.RegisterProducer());
+
+    std::barrier gate(static_cast<std::ptrdiff_t>(thread_count + 1));
+    std::vector<std::thread> workers;
+    workers.reserve(thread_count);
+    for (std::size_t i = 0; i < thread_count; ++i) {
+        workers.emplace_back([producer = std::move(producers[i]), &gate]() mutable {
+            gate.arrive_and_wait();
+            for (std::uint64_t n = 0; n < kScalingOperationsPerThread; ++n)
+                producer.RecordOperation(64);
+            gate.arrive_and_wait();
+        });
+    }
+    const auto begin = Clock::now();
+    gate.arrive_and_wait();
+    gate.arrive_and_wait();
+    const auto end = Clock::now();
+    for (auto& worker : workers) worker.join();
+    const auto snapshot = recorder.SnapshotQuiescent();
+    g_sink.fetch_xor(snapshot.operations, std::memory_order_relaxed);
+    return std::chrono::duration<double, std::nano>(end - begin).count() /
+        static_cast<double>(thread_count * kScalingOperationsPerThread);
+}
+
+void RunAuxiliaryBenchmarks() {
+    std::cerr << "aux_metric,dimension_count,repeats,median_ns,mad_ns,cv_pct\n";
+
+    // 扩展性：每个线程独占 Producer，计时窗口不包含注册、线程创建和 join。
+    for (const auto thread_count : {1U, 2U, 4U, 8U}) {
+        std::vector<double> samples;
+        samples.reserve(kAuxRepeats);
+        for (std::size_t repeat = 0; repeat < kAuxRepeats; ++repeat)
+            samples.push_back(RunCounterScaling(thread_count));
+        PrintDistribution("counter_scaling", thread_count, samples);
+    }
+
+    // 注册成本：计时仅覆盖 RegisterProducer；65 个句柄中的第 65 个进入共享溢出槽。
+    for (const auto producer_count : {1U, 4U, 16U, 64U, 65U}) {
+        std::vector<double> samples;
+        samples.reserve(kAuxRepeats);
+        for (std::size_t repeat = 0; repeat < kAuxRepeats; ++repeat) {
+            auto recorder = std::make_unique<infra::observability::PerformanceRecorder>(0);
+            std::vector<infra::observability::PerformanceRecorder::Producer> producers;
+            producers.reserve(producer_count);
+            const auto begin = Clock::now();
+            for (std::size_t i = 0; i < producer_count; ++i)
+                producers.push_back(recorder->RegisterProducer());
+            const auto end = Clock::now();
+            samples.push_back(std::chrono::duration<double, std::nano>(
+                end - begin).count() / static_cast<double>(producer_count));
+        }
+        PrintDistribution("registration_per_producer", producer_count, samples);
+    }
+
+    // 快照成本：无并发写者；同时输出实时弱一致 Snapshot 与静止 Snapshot 的成本。
+    for (const auto producer_count : {1U, 4U, 16U, 64U, 65U}) {
+        auto recorder = std::make_unique<infra::observability::PerformanceRecorder>(0);
+        std::vector<infra::observability::PerformanceRecorder::Producer> producers;
+        producers.reserve(producer_count);
+        for (std::size_t i = 0; i < producer_count; ++i) {
+            producers.push_back(recorder->RegisterProducer());
+            producers.back().RecordOperation(64);
+        }
+        constexpr std::size_t kSnapshotIterations = 500;
+        std::vector<double> weak_samples;
+        std::vector<double> quiet_samples;
+        weak_samples.reserve(kAuxRepeats);
+        quiet_samples.reserve(kAuxRepeats);
+        for (std::size_t repeat = 0; repeat < kAuxRepeats; ++repeat) {
+            std::uint64_t consumed = 0;
+            auto begin = Clock::now();
+            for (std::size_t i = 0; i < kSnapshotIterations; ++i) {
+                const auto snapshot = recorder->Snapshot();
+                consumed ^= snapshot.operations;
+            }
+            auto end = Clock::now();
+            g_sink.fetch_xor(consumed, std::memory_order_relaxed);
+            weak_samples.push_back(std::chrono::duration<double, std::nano>(
+                end - begin).count() / kSnapshotIterations);
+
+            consumed = 0;
+            begin = Clock::now();
+            for (std::size_t i = 0; i < kSnapshotIterations; ++i) {
+                const auto snapshot = recorder->SnapshotQuiescent();
+                consumed ^= snapshot.operations;
+            }
+            end = Clock::now();
+            g_sink.fetch_xor(consumed, std::memory_order_relaxed);
+            quiet_samples.push_back(std::chrono::duration<double, std::nano>(
+                end - begin).count() / kSnapshotIterations);
+        }
+        PrintDistribution("snapshot_weak", producer_count, weak_samples);
+        PrintDistribution("snapshot_quiescent", producer_count, quiet_samples);
+    }
+}
+
 } // namespace
 
 int main() {
+    RunAuxiliaryBenchmarks();
     // 报告当前编译器/ABI 的实际对象尺寸，不以字段估算代替实测。
     std::cerr << "sizeof_performance_recorder_bytes="
               << sizeof(infra::observability::PerformanceRecorder)

@@ -40,6 +40,19 @@
 3. 基准补齐单线程/多线程扩展数据、注册成本、快照成本、样本数、中位数、MAD、CV；Smoke 结果仅用于回归观察，不用于生产默认参数决策。
 4. 通过多线程吞吐、扩展性、饱和边界和快照语义测试决定是否替换现有实现，不以 API 表面复用作为验收。
 
+### 性能基准覆盖与解释
+
+`infra_performance_metrics_benchmarks` 保留标准输出中的四种采集模式 CSV，供 CI Smoke 做结构和基本数值校验；补充测量通过标准错误输出独立 CSV，避免改变现有 Smoke 解析协议。
+
+补充维度包括：
+
+- `counter_scaling`：1/2/4/8 个线程，每线程独占一个预注册 Producer；计时窗口不包含注册、线程创建、join 和静止快照。
+- `registration_per_producer`：1/4/16/64/65 个 Producer，计时只覆盖注册调用；65 个 Producer 用于显式触达共享溢出槽。
+- `snapshot_weak` 与 `snapshot_quiescent`：在无并发写者条件下测量两种快照 API，分别报告 1/4/16/64/65 个 Producer 的成本。这里比较的是调用路径成本，不代表并发快照干扰写入的代价。
+- 每组补充测量报告重复次数、中位数、MAD 和 CV。对象注册、快照循环的结果消费与计时边界应保持明确；所有结果均为当前 CI 机器/编译器环境下的观测值。
+
+当前补充基准尚未覆盖共享 Overflow 槽的多线程竞争、硬件缓存未命中/缓存行迁移计数、动态分配次数或真实 RSS。不能将 Producer 数量扩展曲线解释为 CPU 核数扩展曲线，也不能仅凭这些数据判断 `ShardedCounterGroup` 的收益。
+
 ## 专用组件层
 
 ### PerformanceRecorder
@@ -81,5 +94,5 @@ Tracing 用于需要 TraceContext、父子关系、Sink 分发和跨组件关联
 - 已实现：`PerformanceRecorder` 的六类累计计数、延迟直方图和 RAII 计时组合基础组件；专用层保留队列状态、阶段统计、采样策略和快照解释。
 - 已验证（以最近一次 CI 对应提交为准）：Linux GCC、Linux Clang、Windows MSVC x64、ASan/UBSan、TSan、Clang-Tidy、Linux io_uring 专项、Performance recorder benchmark smoke，以及 Linux GCC/Clang 和 Windows MSVC x64 API Compatibility Gate 均通过。
 - 当前已知取舍：六类 Counter 独立分片会增加常驻内存；尚无实测证据支持引入 `ShardedCounterGroup`，因此不以估算代替实测，也不引入未经验证的布局改造。
-- 待完成：基准覆盖单线程与多线程扩展、注册/快照成本及缓存竞争；跨平台 `sizeof` 数据需由 CI 日志实际采集后归档。Smoke 不作为生产默认参数的依据。
+- 待完成：本轮新增的线程扩展、注册和快照基准需经 CI 实际运行并审查结果；共享 Overflow 槽竞争、硬件缓存事件、动态分配次数和真实 RSS 仍未测量。Smoke 不作为生产默认参数的依据。
 - PR 保持 Draft；本文件状态随代码和 CI 证据更新，不将待测项目描述为已完成。
