@@ -6,9 +6,9 @@
 #include <thread>
 #include <utility>
 
-#define CHECK_SHARDED(condition) do { \
-    if (!(condition)) { \
-        std::cerr << "check failed: " #condition " at " << __LINE__ << '\\n'; \
+#define CHECK_SHARDED(...) do { \
+    if (!(__VA_ARGS__)) { \
+        std::cerr << "check failed: " #__VA_ARGS__ " at " << __LINE__ << '\n'; \
         return 1; \
     } \
 } while (false)
@@ -78,7 +78,7 @@ int main() {
         const auto snapshot = histogram.Snapshot();
         CHECK_SHARDED(snapshot.count == 4);
         CHECK_SHARDED(snapshot.buckets[0] == 4);
-        CHECK_SHARDED(ShardedExponentialHistogram<1, 1>::BucketUpperBound(0) == kMax);
+        CHECK_SHARDED((ShardedExponentialHistogram<1, 1>::BucketUpperBound(0) == kMax));
     }
 
     // 64 桶的指数边界：0/1、2/3、4..7、8..15，最高桶覆盖高位区间。
@@ -129,6 +129,6 @@ int main() {
         CHECK_SHARDED(!snapshot.overflow);
     }
 
-    std::cout << "infra_sharded_metrics_tests: PASS\\n";
+    std::cout << "infra_sharded_metrics_tests: PASS\n";
     return 0;
 }
