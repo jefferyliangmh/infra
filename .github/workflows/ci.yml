@@ -150,6 +150,26 @@ jobs:
                       if row.get("aux_metric") == "counter_overflow_contention"}
           assert dedicated == overflow == {1, 2, 4, 8}, (dedicated, overflow)
           print("performance recorder benchmark report: PASS")
+          print("primary performance measurements:")
+          for row in rows:
+              print(
+                  f'{row["mode"]},threads={row["threads"]},'
+                  f'median_ns_per_op={row["median_ns_per_op"]},'
+                  f'mad_ns_per_op={row["mad_ns_per_op"]},'
+                  f'cv_pct={row["cv_pct"]},repeats={row["repeats"]}'
+              )
+          print("auxiliary performance measurements:")
+          for metric in expected_aux:
+              for row in [item for item in auxiliary if item.get("aux_metric") == metric]:
+                  print(
+                      f'{metric},dimension={row["dimension_count"]},'
+                      f'median_ns={row["median_ns"]},mad_ns={row["mad_ns"]},'
+                      f'cv_pct={row["cv_pct"]},repeats={row["repeats"]}'
+                  )
+          with open("build-performance/performance-aux.csv") as stream:
+              for line in stream:
+                  if line.startswith("sizeof_"):
+                      print(line.rstrip())
           PY
 
   sanitizers:
