@@ -20,6 +20,8 @@
 #include <cstdint>
 #include <limits>
 #include <utility>
+#include "infra/observability/sharded_metrics.hpp"
+#include "infra/observability/stopwatch.hpp"
 
 namespace infra::observability {
 
@@ -90,10 +92,8 @@ private:
         std::atomic<std::uint64_t> submitted{0}, started{0}, completed{0};
         std::atomic<std::uint64_t> queue_depth{0}, in_flight{0};
         std::atomic<std::uint64_t> oldest_queue_age_ns{0};
-        std::atomic<std::uint64_t> latency_eligible{0}, latency_samples{0};
-        std::atomic<std::uint64_t> latency_total_ns{0}, latency_max_ns{0};
-        std::array<std::atomic<std::uint64_t>, kPerformanceHistogramBuckets>
-            latency_buckets{};
+        std::atomic<std::uint64_t> latency_eligible{0};
+        std::atomic<std::uint64_t> latency_max_ns{0};
         std::array<std::atomic<std::uint64_t>, kPerformanceStageSlots> stage_calls{};
         std::array<std::atomic<std::uint64_t>, kPerformanceStageSlots> stage_total_ns{};
         std::array<std::atomic<std::uint64_t>, kPerformanceStageSlots> stage_max_ns{};
@@ -144,12 +144,14 @@ public:
         Producer& operator=(const Producer&) = delete;
         Producer(Producer&& other) noexcept
             : owner_(std::exchange(other.owner_, nullptr)),
-              slot_(other.slot_), sequence_(other.sequence_) {}
+              slot_(other.slot_), sequence_(other.sequence_),
+              histogram_producer_(std::move(other.histogram_producer_)) {}
         Producer& operator=(Producer&& other) noexcept {
             if (this != &other) {
                 owner_ = std::exchange(other.owner_, nullptr);
                 slot_ = other.slot_;
                 sequence_ = other.sequence_;
+                histogram_producer_ = std::move(other.histogram_producer_);
             }
             return *this;
         }
@@ -206,32 +208,31 @@ public:
             explicit ScopedLatency(Producer& producer) noexcept
                 : producer_(producer.owner_ ? &producer : nullptr),
                   sampled_(producer_ && producer_->BeginSample()),
-                  start_(sampled_ ? Clock::now() : Clock::time_point{}) {}
+                  stopwatch_(sampled_) {}
             ScopedLatency(const ScopedLatency&) = delete;
             ScopedLatency& operator=(const ScopedLatency&) = delete;
             ScopedLatency(ScopedLatency&& other) noexcept
                 : producer_(std::exchange(other.producer_, nullptr)),
-                  sampled_(std::exchange(other.sampled_, false)), start_(other.start_) {}
+                  sampled_(std::exchange(other.sampled_, false)),
+                  stopwatch_(std::move(other.stopwatch_)) {}
             ~ScopedLatency() {
                 if (producer_ && sampled_) {
-                    const auto elapsed = std::chrono::duration_cast<
-                        std::chrono::nanoseconds>(Clock::now() - start_).count();
-                    producer_->RecordSample(elapsed < 0 ? 0 :
-                        static_cast<std::uint64_t>(elapsed));
+                    producer_->RecordSample(stopwatch_.ElapsedNanoseconds());
                 }
             }
         private:
-            using Clock = std::chrono::steady_clock;
             Producer* producer_;
             bool sampled_;
-            Clock::time_point start_;
+            SteadyStopwatch stopwatch_;
         };
         [[nodiscard]] ScopedLatency Measure() noexcept { return ScopedLatency(*this); }
 
     private:
         friend class PerformanceRecorder;
-        Producer(PerformanceRecorder* owner, std::size_t slot) noexcept
-            : owner_(owner), slot_(slot) {}
+        Producer(PerformanceRecorder* owner, std::size_t slot,
+                 ShardedExponentialHistogram<>::Producer histogram_producer) noexcept
+            : owner_(owner), slot_(slot),
+              histogram_producer_(std::move(histogram_producer)) {}
         [[nodiscard]] bool BeginSample() noexcept {
             if (!owner_) return false;
             auto& shard = owner_->shards_[slot_];
@@ -246,14 +247,13 @@ public:
         }
         void RecordSample(std::uint64_t elapsed_ns) noexcept {
             auto& shard = owner_->shards_[slot_];
-            owner_->Add(shard, shard.latency_samples, 1);
-            owner_->Add(shard, shard.latency_total_ns, elapsed_ns);
+            histogram_producer_.Observe(elapsed_ns);
             owner_->UpdateMaximumForSlot(shard.latency_max_ns, elapsed_ns, slot_);
-            owner_->Add(shard, shard.latency_buckets[BucketFor(elapsed_ns)], 1);
         }
         PerformanceRecorder* owner_{nullptr};
         std::size_t slot_{0};
         std::uint64_t sequence_{0};
+        ShardedExponentialHistogram<>::Producer histogram_producer_{};
     };
 
     explicit PerformanceRecorder(std::uint32_t sampling_interval = 64) noexcept
@@ -266,9 +266,11 @@ public:
     [[nodiscard]] Producer RegisterProducer() noexcept {
         const auto index = next_slot_.fetch_add(1, std::memory_order_relaxed);
         if (index < kPerformanceProducerSlots)
-            return Producer(this, static_cast<std::size_t>(index));
+            return Producer(this, static_cast<std::size_t>(index),
+                            latency_histogram_.RegisterProducer());
         overflow_slot_used_.store(true, std::memory_order_relaxed);
-        return Producer(this, kPerformanceProducerSlots);
+        return Producer(this, kPerformanceProducerSlots,
+                        latency_histogram_.RegisterProducer());
     }
     [[nodiscard]] PerformanceSnapshot Snapshot() const noexcept {
         return TakeSnapshot(false);
@@ -323,15 +325,8 @@ private:
                 shard.oldest_queue_age_ns.load(std::memory_order_relaxed));
             sum(result.latency_eligible,
                 shard.latency_eligible.load(std::memory_order_relaxed));
-            sum(result.latency_samples,
-                shard.latency_samples.load(std::memory_order_relaxed));
-            sum(result.latency_total_ns,
-                shard.latency_total_ns.load(std::memory_order_relaxed));
             result.latency_max_ns = (std::max)(result.latency_max_ns,
                 shard.latency_max_ns.load(std::memory_order_relaxed));
-            for (std::size_t b = 0; b < kPerformanceHistogramBuckets; ++b)
-                sum(result.latency_buckets[b],
-                    shard.latency_buckets[b].load(std::memory_order_relaxed));
             for (std::size_t stage = 0; stage < kPerformanceStageSlots; ++stage) {
                 sum(result.stage_calls[stage],
                     shard.stage_calls[stage].load(std::memory_order_relaxed));
@@ -343,11 +338,17 @@ private:
             result.counter_overflow = result.counter_overflow ||
                 shard.overflow.load(std::memory_order_relaxed);
         }
+        const auto latency = latency_histogram_.Snapshot();
+        result.latency_samples = latency.count;
+        result.latency_total_ns = latency.sum;
+        result.latency_buckets = latency.buckets;
+        result.counter_overflow = result.counter_overflow || latency.overflow;
         result.overflow_slot_used = overflow_slot_used_.load(std::memory_order_relaxed);
         return result;
     }
 
     std::array<Shard, kPerformanceProducerSlots + 1> shards_{};
+    ShardedExponentialHistogram<> latency_histogram_{};
     const std::uint32_t sampling_interval_;
     std::atomic<std::uint64_t> next_slot_{0};
     std::atomic<bool> overflow_slot_used_{false};
