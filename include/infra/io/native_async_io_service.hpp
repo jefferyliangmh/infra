@@ -28,6 +28,8 @@
 #include <functional>
 #include <memory>
 #include <optional>
+#include <span>
+#include <vector>
 #include <utility>
 
 namespace infra::io {
@@ -62,7 +64,12 @@ struct NativeAsyncIoOptions final {
     std::size_t completion_batch_size{32};
 };
 
-// 只移动的完成句柄。它只负责观察结果和发出取消请求，不拥有后端 pending operation 的最终生命周期。
+// 一次批量读的偏移和长度。ReadAtBatch 会尽量把这些请求放进同一次内核提交。
+struct NativeAsyncReadSlice final {
+    std::uint64_t offset{0};
+    std::size_t length{0};
+};
+
 // 即使句柄被销毁/覆盖，后端仍须持有请求状态、文件/Socket 状态和 Buffer，直到原始 I/O 终态完成；
 // 对 SEND_ZC，还必须等待可能出现的通知 CQE，才能确认内核不再引用用户缓冲区。
 // 同一句柄的 Valid/Wait/WaitFor/Get 和移动操作需要单线程串行访问；Cancel 可独立发出 best-effort 请求。
@@ -122,6 +129,20 @@ private:
     std::future<Result<T>> future_;
     std::function<void()> cancel_;
 };
+
+// 等待一组同类请求。单个请求的失败不会丢弃其余结果；调用方按返回的 Result 逐项判断。
+template <class T>
+[[nodiscard]] inline Result<std::vector<Result<T>>> WaitAll(
+    std::vector<NativeAsyncIoRequest<T>>& requests) {
+    std::vector<Result<T>> results;
+    try {
+        results.reserve(requests.size());
+    } catch (const std::bad_alloc&) {
+        return Fail(Errc::out_of_memory, "native async batch result allocation failed");
+    }
+    for (auto& request : requests) results.push_back(request.Get());
+    return results;
+}
 
 // 不透明的异步文件句柄：封装平台文件状态，并绑定创建它的 NativeAsyncIoService 后端。
 // 不能交给其他服务提交；请求会额外持有内部状态，防止句柄 wrapper 销毁后底层文件提前关闭。
@@ -234,6 +255,13 @@ public:
     [[nodiscard]] Result<NativeAsyncIoRequest<Buffer>> ReadAt(
         const std::shared_ptr<NativeAsyncFile>& file,
         std::uint64_t offset, std::size_t length);
+
+    // 对同一文件提交一组 ReadAt。Linux 上这些 SQE 共用一次 io_uring_submit；
+    // Windows 上每个请求仍立即投递到 IOCP，返回值仍然是一组独立请求。
+    // 若中途某个切片无法接受，已经接受的前缀会随返回的错误一起被放弃（句柄析构不取消内核 I/O）。
+    [[nodiscard]] Result<std::vector<NativeAsyncIoRequest<Buffer>>> ReadAtBatch(
+        const std::shared_ptr<NativeAsyncFile>& file,
+        std::span<const NativeAsyncReadSlice> slices);
 
     // WriteAt 返回该内核操作实际写入字节数；短写由调用方按 offset + count 继续。
     // Append 会尝试写完整个 owning Buffer。提交成功即永久预留完整尾部区间；后续取消/失败或部分写入

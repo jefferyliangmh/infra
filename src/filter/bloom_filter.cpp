@@ -32,8 +32,8 @@ namespace {
     return std::clamp<std::size_t>(probes, 1, 30);
 }
 
-// 计算位数组长度并对齐到 64 位 word。所有乘法和 +63 的对齐运算都先做溢出检查，
-// 否则 size_t 回绕可能导致实际分配远小于预期，后续位索引越界。
+// 计算位数组长度，向上取到 2 的幂，查询用掩码代替取模。
+// 所有乘法与对齐都先做溢出检查，避免 size_t 回绕后分配过小的数组。
 [[nodiscard]] std::size_t CheckedBitCount(
     std::size_t key_count, std::uint32_t bits_per_key) {
     constexpr std::size_t kMinimumBits = 64;
@@ -42,10 +42,14 @@ namespace {
     }
     const std::size_t requested = key_count * bits_per_key;
     const std::size_t bits = std::max(kMinimumBits, requested);
-    if (bits > std::numeric_limits<std::size_t>::max() - 63) {
+    if (bits > (std::numeric_limits<std::size_t>::max)() / 2 + 1) {
         throw std::length_error("Bloom filter word count overflows size_t");
     }
-    return ((bits + 63) / 64) * 64;
+    const std::size_t rounded = std::bit_ceil(bits);
+    if (rounded > (std::numeric_limits<std::size_t>::max)() - 63) {
+        throw std::length_error("Bloom filter word count overflows size_t");
+    }
+    return rounded;
 }
 
 } // namespace
@@ -56,21 +60,26 @@ BloomFilter::BloomFilter(std::vector<std::uint64_t> words,
                          std::uint64_t seed) noexcept
     : words_(std::move(words)),
       bit_count_(bit_count),
+      bit_mask_(bit_count == 0 ? 0 : bit_count - 1),
       probe_count_(probe_count),
       seed_(seed) {}
 
-// 查询路径只读，因此同一个完成构建的 BloomFilter 可被多个线程并发访问。
-// 若任一探测位为 0，可确定该 Key 从未被插入；全部为 1 只代表可能存在（假阳性）。
 bool BloomFilter::MightContain(ByteView key) const noexcept {
     if (Empty()) return true;
+    return MightContainHash(infra::hash::XXH64::Compute(key, seed_));
+}
 
-    const std::uint64_t hash = infra::hash::XXH64::Compute(key, seed_);
+// 查询路径只读。位下标是 2 的幂掩码，避免热路径整数除法。
+// 若任一探测位为 0，可确定该 Key 从未被插入；全部为 1 只代表可能存在。
+bool BloomFilter::MightContainHash(std::uint64_t hash) const noexcept {
+    if (Empty()) return true;
+
     const std::uint64_t first = static_cast<std::uint32_t>(hash);
     const std::uint64_t delta = detail::BloomProbeDelta(hash);
     std::uint64_t position = first;
 
     for (std::size_t i = 0; i < probe_count_; ++i) {
-        const std::size_t bit = static_cast<std::size_t>(position % bit_count_);
+        const std::size_t bit = static_cast<std::size_t>(position) & bit_mask_;
         if ((words_[bit / 64] & (std::uint64_t{1} << (bit % 64))) == 0) {
             return false;
         }
@@ -123,7 +132,7 @@ BloomFilter BloomFilterBuilder::Finish() && {
         std::uint64_t position = static_cast<std::uint32_t>(hash);
         const std::uint64_t delta = detail::BloomProbeDelta(hash);
         for (std::size_t i = 0; i < probe_count_; ++i) {
-            const std::size_t bit = static_cast<std::size_t>(position % bit_count);
+            const std::size_t bit = static_cast<std::size_t>(position) & (bit_count - 1);
             words[bit / 64] |= std::uint64_t{1} << (bit % 64);
             position += delta;
         }

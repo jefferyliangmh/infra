@@ -2,41 +2,39 @@
 
 // ============================================================================
 // 文件: include/infra/containers/skip_list.hpp
-// 模块: 容器组件：通用 PMR 跳表
-// 职责: 提供按 Compare 排序的内存有序表，支持并发查找、串行修改和有序快照。
+// 模块: 容器组件：读侧无锁跳表
+// 职责: 按 Compare 排序的并发有序表。查找和快照不获取互斥锁；修改在短独占窗口内完成。
 // 设计要点:
-//   - 多层前向链表以随机层高降低平均查找步数，预期查找/插入/删除复杂度为 O(log N)。
-//   - Find/Snapshot 使用共享锁，Insert/Erase/Clear 使用独占锁；这不是无锁跳表。
-//   - 节点通过 PMR allocator 分配；resource 必须长于容器，且本容器单独串行化资源分配/释放。
-// 线程安全与生命周期: 比较器及在锁内调用的 Key/Value 代码不得重入容器；资源回调也不得重入。读写锁负责结构一致性，不承诺 lock-free/wait-free。
+//   - 读者只增加操作计数并沿原子指针遍历。写者把 pausing 置位后等待已在读的线程离开，
+//     因此读路径没有 mutex，也不会和写者互相抢同一把读写锁。
+//   - 比较器只在独占窗口内、且任何链接发布之前调用。比较器抛异常时独占窗口会先退出，结构不变。
+//   - 节点分配与 Key/Value 析构发生在独占窗口之外，回调可以重入本表而不会卡住写者自己的锁。
+//   - PMR allocate/deallocate 另有资源锁；该锁不覆盖构造和析构。
+// 线程安全: Find/Insert/Erase/Clear/Snapshot/Size 可并发。不宣称写者 wait-free。
+//   析构前调用方必须停止所有并发访问。比较器可以抛异常，但不要在比较器里重入本表。
 // ============================================================================
 
-
 #include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
-#include <mutex>
 #include <memory_resource>
+#include <mutex>
 #include <optional>
-#include <shared_mutex>
 #include <stdexcept>
+#include <thread>
 #include <type_traits>
 #include <utility>
 #include <vector>
 
 namespace infra::containers {
 
-// 通用有序跳表。Find/Snapshot 使用共享锁；Insert/Erase/Clear 使用独占锁，因此允许并发读，写操作串行。
-// Compare 必须满足严格弱序，且 const 调用可并发；比较器在列表锁内运行，不得重入本表。
-// 比较器、Key/Value 的构造/复制以及 memory_resource 回调均不得重入本表，否则会死锁；Key/Value 析构必须 noexcept。
-// 节点回收在 Erase/Clear 解锁后执行，容器析构时也会销毁所有元素；可抛析构会破坏 noexcept 回收路径。
-// memory_resource 必须比 SkipList 活得更久；本表单独串行化对 resource 的分配/释放，
-// 但同一 resource 被其他对象共享时，外部仍须负责同步。本容器不承诺 lock-free/wait-free。
 template <class Key, class Value, class Compare = std::less<Key>,
           std::size_t MaxHeight = 16>
 class SkipList final {
     static_assert(MaxHeight > 0);
+    static_assert(MaxHeight <= 32);
     static_assert(std::is_nothrow_destructible_v<Key>,
                   "SkipList keys must be nothrow destructible");
     static_assert(std::is_nothrow_destructible_v<Value>,
@@ -44,17 +42,49 @@ class SkipList final {
 
     struct Node {
         template <class K, class V>
-        Node(std::size_t node_height, K&& node_key, V&& node_value)
-            : height(node_height), key(std::forward<K>(node_key)),
-              value(std::forward<V>(node_value)) {}
+        Node(std::uint32_t node_height, K&& node_key, V&& node_value)
+            : key(std::forward<K>(node_key)),
+              value(std::forward<V>(node_value)),
+              height(node_height) {}
 
-        std::size_t height;
         Key key;
         Value value;
-        std::array<Node*, MaxHeight> next{};
+        std::uint32_t height;
+        std::array<std::atomic<Node*>, MaxHeight> next{};
+    };
+
+    struct Path {
+        std::array<Node*, MaxHeight> preds{};
+        std::array<Node*, MaxHeight> succs{};
     };
 
     using Allocator = std::pmr::polymorphic_allocator<Node>;
+
+    class ReaderGuard final {
+    public:
+        explicit ReaderGuard(const SkipList* list) noexcept : list_(list) {
+            list_->EnterRead();
+        }
+        ReaderGuard(const ReaderGuard&) = delete;
+        ReaderGuard& operator=(const ReaderGuard&) = delete;
+        ~ReaderGuard() { list_->ExitRead(); }
+
+    private:
+        const SkipList* list_;
+    };
+
+    class ExclusiveGuard final {
+    public:
+        explicit ExclusiveGuard(const SkipList* list) noexcept : list_(list) {
+            list_->EnterExclusive();
+        }
+        ExclusiveGuard(const ExclusiveGuard&) = delete;
+        ExclusiveGuard& operator=(const ExclusiveGuard&) = delete;
+        ~ExclusiveGuard() { list_->ExitExclusive(); }
+
+    private:
+        const SkipList* list_;
+    };
 
 public:
     explicit SkipList(std::pmr::memory_resource* resource =
@@ -62,114 +92,104 @@ public:
                       Compare compare = Compare{})
         : allocator_(CheckedResource(resource)), compare_(std::move(compare)) {}
 
-    // 析构要求调用方已确保没有线程继续访问容器；对象销毁阶段不再尝试取得内部锁。
-    ~SkipList() { DestroyChain(head_[0]); }
+    ~SkipList() {
+        Node* chain = head_[0].exchange(nullptr, std::memory_order_relaxed);
+        while (chain != nullptr) {
+            Node* next = chain->next[0].load(std::memory_order_relaxed);
+            DestroyNode(chain);
+            chain = next;
+        }
+    }
 
     SkipList(const SkipList&) = delete;
     SkipList& operator=(const SkipList&) = delete;
     SkipList(SkipList&&) = delete;
     SkipList& operator=(SkipList&&) = delete;
 
-    // 插入一个 Key/Value；若 Compare 判定存在等价 Key（双方均不小于对方），返回 false。
-    // 原理：从最高层向下找各层前驱，先完整构造新节点，再逐层改链；构造抛异常时不发布节点。
-    // 并发：独占锁保护查找前驱、随机层高和指针链接；节点构造及比较器调用期间也持锁。
     bool Insert(Key key, Value value) {
-        std::unique_lock lock(mutex_);
-        std::array<Node*, MaxHeight> predecessors{};
-        FindPredecessors(key, predecessors);
-        Node* candidate = predecessors[0] ? predecessors[0]->next[0] : head_[0];
-        if (candidate && Equivalent(candidate->key, key)) return false;
-
-        const auto height = RandomHeight();
-        Node* node = AllocateNode();
+        const std::size_t height = RandomHeight();
+        Node* staged = nullptr;
         try {
-            std::allocator_traits<Allocator>::construct(
-                allocator_, node, height, std::move(key), std::move(value));
+            for (;;) {
+                bool duplicate = false;
+                bool published = false;
+                {
+                    ExclusiveGuard exclusive(this);
+                    Path path{};
+                    const Key& probe = staged != nullptr ? staged->key : key;
+                    if (Locate(probe, path)) {
+                        duplicate = true;
+                    } else if (staged != nullptr) {
+                        LinkNewNode(staged, height, path);
+                        size_.fetch_add(1, std::memory_order_release);
+                        published = true;
+                    }
+                }
+                if (duplicate) {
+                    if (staged != nullptr) DestroyNode(staged);
+                    return false;
+                }
+                if (published) return true;
+                staged = CreateNode(static_cast<std::uint32_t>(height),
+                                    std::move(key), std::move(value));
+            }
         } catch (...) {
-            DeallocateNode(node);
+            if (staged != nullptr) DestroyNode(staged);
             throw;
         }
-
-        for (std::size_t level = 0; level < height; ++level) {
-            Node*& link = predecessors[level] ? predecessors[level]->next[level]
-                                               : head_[level];
-            node->next[level] = link;
-            link = node;
-        }
-        ++size_;
-        return true;
     }
 
-    // 查找等价 Key 并返回 Value 的副本；不存在返回 nullopt。共享锁允许多个读线程并行查找。
-    // 跳表从最高层向下跳过小于目标的节点，最底层确认等价性，期望查找复杂度 O(log N)。
     [[nodiscard]] std::optional<Value> Find(const Key& key) const {
-        std::shared_lock lock(mutex_);
-        Node* current = nullptr;
-        // 从最高层向下遍历；若当前层的 head 没有后继，说明该层为空，继续降低层级即可。
-        for (std::size_t level = MaxHeight; level-- > 0;) {
-            Node* next = current ? current->next[level] : head_[level];
-            while (next && compare_(next->key, key)) {
-                current = next;
-                next = current->next[level];
-            }
-            if (level == 0 && next && Equivalent(next->key, key))
-                return next->value;
-        }
-        return std::nullopt;
+        ReaderGuard guard(this);
+        Path path{};
+        if (!Locate(key, path)) return std::nullopt;
+        return path.succs[0]->value;
     }
 
-    // 删除等价 Key。先在独占锁内改写所有前驱链接并摘下节点，再解锁后析构 Key/Value，
-    // 避免用户析构逻辑在持有容器锁时执行；不存在时返回 false。
     bool Erase(const Key& key) {
-        Node* retired = nullptr;
+        Node* removed = nullptr;
         {
-            std::unique_lock lock(mutex_);
-            std::array<Node*, MaxHeight> predecessors{};
-            FindPredecessors(key, predecessors);
-            Node* target = predecessors[0] ? predecessors[0]->next[0] : head_[0];
-            if (!target || !Equivalent(target->key, key)) return false;
-
-            for (std::size_t level = 0; level < target->height; ++level) {
-                Node*& link = predecessors[level] ? predecessors[level]->next[level]
-                                                   : head_[level];
-                link = target->next[level];
-            }
-            --size_;
-            retired = target;
+            ExclusiveGuard exclusive(this);
+            Path path{};
+            if (!Locate(key, path)) return false;
+            removed = path.succs[0];
+            UnlinkNode(removed, path);
+            size_.fetch_sub(1, std::memory_order_release);
         }
-        // Key/Value 的用户析构函数仅在列表锁释放后运行，避免析构逻辑重入容器造成死锁。
-        DestroyNode(retired);
+        DestroyNode(removed);
         return true;
     }
 
-    // 原子地把整条底层链从结构中摘除并把 size 置零；节点链的实际析构在锁外完成。
-    // 调用后其他线程可看到空表，而旧节点只由本次 Clear 的局部链表持有。
     void Clear() {
-        Node* retired = nullptr;
+        Node* chain = nullptr;
         {
-            std::unique_lock lock(mutex_);
-            retired = head_[0];
-            head_.fill(nullptr);
-            size_ = 0;
+            ExclusiveGuard exclusive(this);
+            chain = head_[0].exchange(nullptr, std::memory_order_acq_rel);
+            for (std::size_t level = 1; level < MaxHeight; ++level)
+                head_[level].store(nullptr, std::memory_order_release);
+            size_.store(0, std::memory_order_release);
         }
-        DestroyChain(retired);
+        while (chain != nullptr) {
+            Node* next = chain->next[0].load(std::memory_order_relaxed);
+            DestroyNode(chain);
+            chain = next;
+        }
     }
 
-    [[nodiscard]] std::size_t Size() const {
-        std::shared_lock lock(mutex_);
-        return size_;
+    [[nodiscard]] std::size_t Size() const noexcept {
+        return size_.load(std::memory_order_acquire);
     }
 
-    [[nodiscard]] bool Empty() const { return Size() == 0; }
+    [[nodiscard]] bool Empty() const noexcept { return Size() == 0; }
 
-    // 返回按 Compare 顺序排列的独立副本；调用方不会得到内部 Node 指针或迭代器。
-    // 复制期间持共享锁，因此快照内部顺序和值来自同一个结构状态；复制异常向调用方传播。
     [[nodiscard]] std::vector<std::pair<Key, Value>> Snapshot() const {
-        std::shared_lock lock(mutex_);
+        ReaderGuard guard(this);
         std::vector<std::pair<Key, Value>> result;
-        result.reserve(size_);
-        for (Node* node = head_[0]; node; node = node->next[0])
+        result.reserve(size_.load(std::memory_order_relaxed));
+        for (Node* node = head_[0].load(std::memory_order_acquire); node != nullptr;
+             node = node->next[0].load(std::memory_order_acquire)) {
             result.emplace_back(node->key, node->value);
+        }
         return result;
     }
 
@@ -181,72 +201,134 @@ private:
         return resource;
     }
 
-    Node* AllocateNode() {
-        std::lock_guard resource_lock(resource_mutex_);
-        return allocator_.allocate(1);
+    void EnterRead() const noexcept {
+        for (;;) {
+            while (pausing_.load(std::memory_order_seq_cst))
+                std::this_thread::yield();
+            ops_.fetch_add(1, std::memory_order_seq_cst);
+            if (!pausing_.load(std::memory_order_seq_cst)) return;
+            ops_.fetch_sub(1, std::memory_order_seq_cst);
+        }
     }
 
-    void DeallocateNode(Node* node) noexcept {
-        std::lock_guard resource_lock(resource_mutex_);
-        allocator_.deallocate(node, 1);
+    void ExitRead() const noexcept {
+        ops_.fetch_sub(1, std::memory_order_seq_cst);
+    }
+
+    void EnterExclusive() const noexcept {
+        writer_mutex_.lock();
+        pausing_.store(true, std::memory_order_seq_cst);
+        while (ops_.load(std::memory_order_seq_cst) != 0)
+            std::this_thread::yield();
+    }
+
+    void ExitExclusive() const noexcept {
+        pausing_.store(false, std::memory_order_seq_cst);
+        writer_mutex_.unlock();
+    }
+
+    [[nodiscard]] std::size_t RandomHeight() noexcept {
+        std::uint32_t state = random_state_.load(std::memory_order_relaxed);
+        std::uint32_t next = 0;
+        do {
+            next = state;
+            next ^= next << 13;
+            next ^= next >> 17;
+            next ^= next << 5;
+            if (next == 0) next = 0x9e3779b9u;
+        } while (!random_state_.compare_exchange_weak(
+            state, next, std::memory_order_relaxed, std::memory_order_relaxed));
+        std::size_t height = 1;
+        while (height < MaxHeight && (next & 3u) == 0u) {
+            ++height;
+            next >>= 2;
+        }
+        return height;
+    }
+
+    // 调用方必须已经处于独占窗口或读侧保护区。比较器异常会原样传播，且不会改链。
+    [[nodiscard]] bool Locate(const Key& key, Path& path) const {
+        Node* pred = nullptr;
+        for (std::size_t level = MaxHeight; level-- > 0;) {
+            Node* curr = pred != nullptr
+                ? pred->next[level].load(std::memory_order_acquire)
+                : head_[level].load(std::memory_order_acquire);
+            while (curr != nullptr && compare_(curr->key, key)) {
+                pred = curr;
+                curr = curr->next[level].load(std::memory_order_acquire);
+            }
+            path.preds[level] = pred;
+            path.succs[level] = curr;
+        }
+        return path.succs[0] != nullptr && Equivalent(path.succs[0]->key, key);
     }
 
     [[nodiscard]] bool Equivalent(const Key& lhs, const Key& rhs) const {
         return !compare_(lhs, rhs) && !compare_(rhs, lhs);
     }
 
-    void FindPredecessors(const Key& key,
-                          std::array<Node*, MaxHeight>& predecessors) const {
-        Node* current = nullptr;
-        for (std::size_t level = MaxHeight; level-- > 0;) {
-            Node* next = current ? current->next[level] : head_[level];
-            while (next && compare_(next->key, key)) {
-                current = next;
-                next = current->next[level];
+    void LinkNewNode(Node* node, std::size_t height, const Path& path) noexcept {
+        for (std::size_t level = 0; level < height; ++level)
+            node->next[level].store(path.succs[level], std::memory_order_relaxed);
+        for (std::size_t level = 0; level < height; ++level) {
+            if (path.preds[level] != nullptr) {
+                path.preds[level]->next[level].store(
+                    node, std::memory_order_release);
+            } else {
+                head_[level].store(node, std::memory_order_release);
             }
-            predecessors[level] = current;
         }
     }
 
-    // 通过可复现的 xorshift32 生成几何分布层高；最低层必有节点，更高层概率逐级下降。
-    // 该状态只在 Insert 的独占锁内访问，固定种子便于测试复现，不影响持久化字节格式。
-    [[nodiscard]] std::size_t RandomHeight() noexcept {
-        // xorshift32 伪随机数更新；仅在 Insert 的独占锁内访问，避免随机状态发生数据竞争。
-        std::uint32_t x = random_state_;
-        x ^= x << 13;
-        x ^= x >> 17;
-        x ^= x << 5;
-        random_state_ = x ? x : 0x9e3779b9u;
-        std::size_t height = 1;
-        while (height < MaxHeight && (x & 3u) == 0u) {
-            ++height;
-            x >>= 2;
-        }
-        return height;
-    }
-
-    void DestroyChain(Node* current) noexcept {
-        while (current) {
-            Node* next = current->next[0];
-            DestroyNode(current);
-            current = next;
+    void UnlinkNode(Node* node, const Path& path) noexcept {
+        for (std::size_t level = node->height; level-- > 0;) {
+            Node* next = node->next[level].load(std::memory_order_relaxed);
+            if (path.preds[level] != nullptr) {
+                path.preds[level]->next[level].store(
+                    next, std::memory_order_release);
+            } else {
+                head_[level].store(next, std::memory_order_release);
+            }
         }
     }
 
-    void DestroyNode(Node* node) noexcept {
+    template <class K, class V>
+    [[nodiscard]] Node* CreateNode(std::uint32_t height, K&& key, V&& value) {
+        Node* raw = AllocateRaw();
+        try {
+            std::allocator_traits<Allocator>::construct(
+                allocator_, raw, height, std::forward<K>(key), std::forward<V>(value));
+        } catch (...) {
+            DeallocateRaw(raw);
+            throw;
+        }
+        return raw;
+    }
+
+    [[nodiscard]] Node* AllocateRaw() const {
+        std::lock_guard lock(resource_mutex_);
+        return allocator_.allocate(1);
+    }
+
+    void DeallocateRaw(Node* node) const noexcept {
+        std::lock_guard lock(resource_mutex_);
+        allocator_.deallocate(node, 1);
+    }
+
+    void DestroyNode(Node* node) const noexcept {
         std::allocator_traits<Allocator>::destroy(allocator_, node);
-        DeallocateNode(node);
+        DeallocateRaw(node);
     }
 
-    mutable std::shared_mutex mutex_;
-    // Erase/Clear 在释放结构互斥量后才销毁节点；Allocate 可能与节点销毁并行，因此对底层 memory_resource
-    // 另用 resource_mutex_ 串行化分配/释放，支持 unsynchronized_pool_resource 等非并发资源。
-    mutable std::mutex resource_mutex_;
-    Allocator allocator_;
+    mutable Allocator allocator_;
     Compare compare_;
-    std::array<Node*, MaxHeight> head_{};
-    std::size_t size_{0};
-    std::uint32_t random_state_{0x9e3779b9u};
+    std::array<std::atomic<Node*>, MaxHeight> head_{};
+    std::atomic<std::size_t> size_{0};
+    std::atomic<std::uint32_t> random_state_{0x9e3779b9u};
+    mutable std::atomic<bool> pausing_{false};
+    mutable std::atomic<std::uint64_t> ops_{0};
+    mutable std::mutex writer_mutex_;
+    mutable std::mutex resource_mutex_;
 };
 
 }  // namespace infra::containers

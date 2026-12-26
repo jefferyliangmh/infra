@@ -27,8 +27,10 @@ class BloomFilter final {
 public:
     BloomFilter() = default;
 
-    // 若任一探测位为 0，则确定不在集合中；所有位均为 1 只表示“可能存在”，需再查精确索引。
+    // 若任一探测位为 0，则确定不在集合中；所有位均为 1 只表示“可能存在”。
     [[nodiscard]] bool MightContain(ByteView key) const noexcept;
+    // 使用与构建相同的 64 位哈希探测。热路径可以先批量算哈希，再避免重复读 key。
+    [[nodiscard]] bool MightContainHash(std::uint64_t hash) const noexcept;
     [[nodiscard]] bool Empty() const noexcept { return bit_count_ == 0; }
     [[nodiscard]] std::size_t BitCount() const noexcept { return bit_count_; }
     [[nodiscard]] std::size_t ProbeCount() const noexcept { return probe_count_; }
@@ -42,6 +44,7 @@ private:
 
     std::vector<std::uint64_t> words_;
     std::size_t bit_count_ = 0;
+    std::size_t bit_mask_ = 0;
     std::size_t probe_count_ = 0;
     std::uint64_t seed_ = 0;
 };

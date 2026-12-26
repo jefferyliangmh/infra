@@ -21,7 +21,7 @@ Public header: infra/io/native_async_io_service.hpp; exported target: infra::nat
 
 ## Build / dependencies
 
-- Linux 配置要求 liburing-dev 2.5 或更新版本与 pkg-config；CMake 使用 imported target PkgConfig::LIBURING，安装包 config 会传递查找依赖。
+- Linux 配置要求 liburing-dev 2.5 或更新版本与 pkg-config。构建 infra 时用 pkg-config 找到 liburing，但安装后的 `infra::native_async_io` 只传播普通的头文件和库链接参数，`find_package(infra)` 不再为所有组件强制 `find_dependency(PkgConfig)`。`infra::infra` 也不再链接 native 后端。
 - Windows 使用系统 Win32 API，不引入额外第三方 runtime dependency。
 - 所有 Linux CI、API compatibility、release、soak、fuzz、benchmark job 在 CMake configure 前安装 liburing-dev/pkg-config。
 - Native async tests 在 Linux host 不允许把真正的 backend test 静默转成通过；若运行环境禁用 io_uring，测试输出显式 SKIP。另有专门 Linux job 采用 required 模式验证原生 io_uring 环境；若 hosted runner 的内核/安全策略阻止 io_uring，会明确失败而不是记为 backend PASS。

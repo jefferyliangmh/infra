@@ -226,6 +226,41 @@ Result<NativeAsyncIoRequest<Buffer>> NativeAsyncIoService::ReadAt(
     return backend_->ReadAt(file->state_, offset, length);
 }
 
+Result<std::vector<NativeAsyncIoRequest<Buffer>>> NativeAsyncIoService::ReadAtBatch(
+    const std::shared_ptr<NativeAsyncFile>& file,
+    std::span<const NativeAsyncReadSlice> slices) {
+    const Status valid = ValidateFile(file);
+    if (!valid) return std::unexpected(valid.error());
+    if (!file->state_->CanRead())
+        return Fail(Errc::permission_denied,
+                    "native async file was not opened for reading");
+    if (slices.empty()) return std::vector<NativeAsyncIoRequest<Buffer>>{};
+
+    backend_->BeginDeferredSubmit();
+    struct FlushGuard {
+        detail::NativeAsyncIoBackend* backend;
+        ~FlushGuard() {
+            if (backend != nullptr) (void)backend->FlushSubmissions();
+        }
+    } flush{backend_.get()};
+
+    std::vector<NativeAsyncIoRequest<Buffer>> requests;
+    try {
+        requests.reserve(slices.size());
+    } catch (const std::bad_alloc&) {
+        return Fail(Errc::out_of_memory, "native async batch request allocation failed");
+    }
+    for (const NativeAsyncReadSlice& slice : slices) {
+        auto read = backend_->ReadAt(file->state_, slice.offset, slice.length);
+        if (!read) return std::unexpected(read.error());
+        requests.push_back(std::move(*read));
+    }
+    auto flushed = backend_->FlushSubmissions();
+    flush.backend = nullptr;
+    if (!flushed) return std::unexpected(flushed.error());
+    return requests;
+}
+
 // Buffer 按值传入，随后 move 到后端；从成功提交开始，调用方不得再依赖其原始存储。
 Result<NativeAsyncIoRequest<std::size_t>> NativeAsyncIoService::WriteAt(
     const std::shared_ptr<NativeAsyncFile>& file,

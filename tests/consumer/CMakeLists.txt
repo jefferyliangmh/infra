@@ -3,7 +3,7 @@ project(infra_consumer_smoke LANGUAGES CXX)
 find_package(infra 0.1 CONFIG REQUIRED)
 
 add_executable(infra_consumer main.cpp)
-target_link_libraries(infra_consumer PRIVATE infra::infra)
+target_link_libraries(infra_consumer PRIVATE infra::infra infra::native_async_io)
 target_compile_features(infra_consumer PRIVATE cxx_std_23)
 set_target_properties(infra_consumer PROPERTIES
     CXX_STANDARD 23 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)

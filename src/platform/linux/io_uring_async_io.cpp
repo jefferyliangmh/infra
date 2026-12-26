@@ -48,6 +48,8 @@
 namespace infra::io::detail {
 namespace {
 
+thread_local NativeAsyncIoBackend* deferring_backend = nullptr;
+
 Errc MapErrno(int value) noexcept {
     if (value == ENOENT || value == ENOTDIR) return Errc::not_found;
     if (value == EACCES || value == EPERM) return Errc::permission_denied;
@@ -1343,6 +1345,8 @@ private:
         sqe->user_data = operation->id;
         in_flight_.fetch_add(1, std::memory_order_relaxed);
 
+        if (deferring_backend == this) return {};
+
         int result = 0;
         do {
             result = ::io_uring_submit(&ring_);
@@ -1356,6 +1360,23 @@ private:
             return LinuxError("io_uring_submit", -result);
         }
         return {};
+    }
+
+    void BeginDeferredSubmit() noexcept override { deferring_backend = this; }
+
+    [[nodiscard]] Status FlushSubmissions() override {
+        std::lock_guard lock(mutex_);
+        if (deferring_backend == this) deferring_backend = nullptr;
+        for (;;) {
+            int result = 0;
+            do {
+                result = ::io_uring_submit(&ring_);
+            } while (result == -EINTR);
+            if (result < 0) return LinuxError("io_uring_submit batch", -result);
+            // 0 可能是其他线程或 SQPOLL 已经取走 SQE。队列里仍有未提交项时继续让出。
+            if (result > 0 || ::io_uring_sq_ready(&ring_) == 0) return {};
+            std::this_thread::yield();
+        }
     }
 
     // 返回的闭包只弱引用 backend/operation，不延长请求生命周期；调用时重新 lock，防止悬空裸指针。

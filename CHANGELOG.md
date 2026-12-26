@@ -6,6 +6,17 @@ project version and tagged as `vX.Y.Z`.
 
 ## [Unreleased]
 
+### Changed
+
+- `infra::infra` 只聚合 `infra::core_bundle` 与 `infra::io_bundle`，不再链接 `infra::native_async_io`。只要缓存、容器或同步 I/O 的下游不必准备 liburing。native 后端改为传播普通 include/lib 参数，安装配置不再对所有组件 `find_dependency(PkgConfig)`。
+- `SnapshotStore::Publish` 改为 `atomic<shared_ptr>` CAS，不再使用写者互斥锁。旧值在返回前、且不持有锁时释放，析构函数可以重入 `Publish`。
+- `SkipList` 读路径不再使用 `shared_mutex`。写者只在改链的短窗口内暂停读者；比较器异常不会发布半截节点，PMR 分配和 Key/Value 析构都在该窗口之外。
+- `ShardedLRUCache` 改为侵入式 LRU 加链式桶，每个键在锁外哈希并只拷贝一次。`Insert` 返回带 `operator bool` 的 `CacheInsertResult`，失败时带 `Errc`。
+- Bloom Filter 的位数组向上取 2 的幂，查询用掩码代替取模，并增加 `MightContainHash`。
+- 令牌桶改为整数令牌加纳秒余数，避免 `double` 在高速率下丢字节。
+- `EpochDomain` 的回收回调优先放入 4 个指针大小的内联缓冲；`Collect` 只遍历仍然注册的 participant，participant 析构或移动赋值时解除注册。
+- Linux `ReadAtBatch` 把多次读放进同一次 `io_uring_submit`。每个请求仍用 `std::future` 取结果。io_uring 后端仍是一个翻译单元：ring、pending 表和提交锁是同一个类，按文件/socket/缓冲池硬拆会把这把锁拆散。
+
 ## [0.1.0] - 2026-12-20
 
 ### Added

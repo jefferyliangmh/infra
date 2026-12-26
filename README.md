@@ -8,16 +8,16 @@
 |---|---|---|
 | `infra::core` | Error / Result、ByteView、Buffer | 首批验证通过 |
 | `infra::memory` | Arena | P0 验证通过 |
-| `infra::concurrency` | 有界 ThreadPool、BoundedMpscQueue、SnapshotStore、EpochDomain/QSBR | P0/P7 已验收；P8 新增 |
+| `infra::concurrency` | 有界 ThreadPool、BoundedMpscQueue、无锁 SnapshotStore、EpochDomain/QSBR | P0/P7 已验收；Snapshot 为 CAS 发布 |
 | `infra::io` | 文件句柄、路径级文件操作、目录操作、进程锁、portable AsyncIoService | P1a/P7 已验收 |
-| `infra::native_async_io` | Linux io_uring / Windows IOCP native completion backend | P8 新增 |
+| `infra::native_async_io` | Linux io_uring / Windows IOCP；需显式链接，不在 `infra::infra` 里 | P8 新增；支持 ReadAtBatch |
 | `infra::observability` | Logger sinks、Counter、Gauge、Histogram、W3C trace context、RAII spans | P1b/P5 已实现；集成回归见验证记录 |
 | `infra::execution` | FIFO Token Bucket RateLimiter | P1c 验证通过 |
 | `infra::codec` | CRC32C（软件表驱动 + SSE4.2 自动分派） | P2a 验证通过 |
 | `infra::hash` | XXH64 单条与批量哈希 | P2b 全矩阵验证通过 |
-| `infra::filter` | 内存态 Bloom Filter 构建与并发查询 | P2c 已交付；退化探测边界、批量一致性及模型 Fuzz 已覆盖 |
-| `infra::cache` | 泛型分片 LRU 缓存 | P2d 已交付；事务边界、同键并发及模型 Fuzz 已覆盖 |
-| `infra::containers` | PMR 支持的泛型有序 SkipList | P2e 已交付；比较器异常、PMR 并发和 std::map 模型 Fuzz 已覆盖 |
+| `infra::filter` | 内存态 Bloom Filter；位数组为 2 的幂，查询可直接吃 64 位哈希 | P2c 已交付 |
+| `infra::cache` | 分片 LRU；侵入式链表 + 链式桶，分片容量不互借 | P2d 已交付 |
+| `infra::containers` | PMR SkipList；读侧无锁，写侧短独占窗口且析构在锁外 | P2e 已交付 |
 | `infra::compression` | 可插拔压缩 Codec Registry 与输出大小策略 | P2f 已交付；并发注册与共享 Codec 调用已验证 |
 | `infra::encoding` | 有界字节读写、LE 定宽整数、varint、长度前缀与重启式前缀压缩块 | P2i 已交付；ByteWriter 事务性、自引用追加和畸形 Block 验证已覆盖 |
 
@@ -43,8 +43,15 @@ ctest --test-dir build --output-on-failure
 
 ```cmake
 find_package(infra 0.1 CONFIG REQUIRED)
+# 算法、缓存、同步 I/O、线程池异步 I/O。不包含 io_uring/IOCP。
 target_link_libraries(app PRIVATE infra::infra)
+# 只要核心组件时可以更窄：
+# target_link_libraries(app PRIVATE infra::core_bundle)
+# 内核完成端口要单独链接：
+# target_link_libraries(app PRIVATE infra::native_async_io)
 ```
+
+组件怎么选，见 [组件选择](docs/48-component-selection.md)。
 
 ## P5：生产可观测性、兼容性与真实工作负载
 

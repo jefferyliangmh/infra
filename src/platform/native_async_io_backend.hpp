@@ -83,6 +83,11 @@ public:
     [[nodiscard]] virtual Status Shutdown() = 0;
     [[nodiscard]] virtual std::size_t InFlight() const noexcept = 0;
     [[nodiscard]] virtual std::size_t Capacity() const noexcept = 0;
+
+    // 同一线程上的批量提交。Begin 之后、Flush 之前，本后端的 Submit 只填充 SQE/重叠请求，
+    // 由 Flush 一次提交。其他线程的提交不受影响，它们的 submit 也会顺带冲掉已排队的 SQE。
+    virtual void BeginDeferredSubmit() noexcept {}
+    [[nodiscard]] virtual Status FlushSubmissions() { return {}; }
 };
 
 [[nodiscard]] Result<std::shared_ptr<NativeAsyncIoBackend>>
