@@ -24,6 +24,8 @@ set(_infra_component_headers
     "containers|infra/containers/skip_list.hpp"
     "compression|infra/compression/registry.hpp"
     "encoding|infra/encoding/byte_codec.hpp"
+    "time|infra/time/timing_wheel.hpp"
+    "timer_service|infra/time/timer_service.hpp"
 )
 
 set(_infra_exported_components)

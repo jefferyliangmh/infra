@@ -35,6 +35,26 @@ Arena 是 thread-confined；Allocate/Create/Reset 不能并发调用。返回 sp
 - worker 不得调用本池 Shutdown；池不得在自身 worker 内析构。
 - 析构前调用者必须停止生产者并确保没有其它线程仍调用对象方法。
 
+## TimingWheel
+
+- 线程限定。四层、每层 256 槽的分层时间轮；默认 tick 100 微秒，短于 1 微秒的 tick 在构造时抛出 `invalid_argument`。
+- `ArmAt` / `ArmAfter` 只登记，不在调用里执行回调。`delay == 0` 或已经落在当前 tick 内的截止时间，在下一次 `AdvanceTo` 到期，即使逻辑时间没有向前走。
+- 回调只在 `AdvanceTo` 的调用线程里执行，顺序是截止 tick，同一 tick 内保持登记顺序。回调可以再登记或取消，也可以嵌套 `AdvanceTo`；不得销毁时间轮。
+- 回调抛出的异常不打断后续定时器。`FailureCount` 增加，可选 `error_handler` 在同一线程被调用；handler 自己的异常被吞掉。
+- 同一轮零延迟再登记最多链式执行 64 轮，其余留给后续 `AdvanceTo`。
+- 超过 2^32 个 tick 的截止时间进入有序溢出表，靠近视界时再落入轮内。销毁时间轮会使尚未到期的定时器失效，之后的 `Arm` 返回 `closed`。
+- 不承诺硬实时、跨线程调用，也不承诺比一个 tick 更细的到期粒度。
+
+## TimerService
+
+- 一个驱动线程独占一个 `TimingWheel`。其它线程用有界 MPSC 命令登记和取消，默认队列容量 4096，容量必须是不小于 2 的 2 的幂。
+- `ArmAfter` 的起点是 `steady_clock::now()`，不是驱动线程可能正在追赶的逻辑时间。队列满返回 `queue_full`，回调不运行。
+- 非驱动线程的 `Cancel` 和定时器析构会等待驱动线程确认这次取消。已经开始的回调不会被打断；返回时该回调已经结束，且这次登记不会再开始。
+- 驱动线程上的登记和取消直接操作时间轮。在回调里调用 `Shutdown` 返回 `would_deadlock`，并且不会开始停止。
+- 回调异常只增加 `FailureCount` 并可选地交给构造时的 handler；handler 只在驱动线程运行。
+- 析构会请求停止并汇合驱动线程。不要在回调里析构服务。重复 `Shutdown` 是幂等的。
+- 不承诺硬实时、wait-free，也不为每个定时器分配线程或 timerfd。
+
 ## 未承诺
 
-无 future/task result、定时器、优先级、work-stealing、亲和性、动态扩缩容、硬实时、lock-free/wait-free 或强制中断运行任务。
+无 future/task result、优先级定时器、work-stealing、亲和性、动态扩缩容、硬实时、lock-free/wait-free 或强制中断运行任务。

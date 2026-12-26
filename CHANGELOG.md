@@ -6,6 +6,12 @@ project version and tagged as `vX.Y.Z`.
 
 ## [Unreleased]
 
+### Added
+
+- Add a thread-confined 4x256 hierarchical timing wheel (`infra::time`) for high-fanout timers. Arm, cancel, and expiry are O(1) per occupied slot; empty time is skipped with per-level bitmaps instead of a per-timer heap or a thread per timeout. Resolution defaults to 100us and is never finer than 1us. Deadlines beyond 2^32 ticks spill into an ordered overflow list. Callbacks run synchronously on `AdvanceTo`, in deadline then registration order. This is not a hard-realtime facility.
+- Add `infra::timer_service`: one driver thread owns the wheel and accepts arm/cancel commands from many producers through a bounded MPSC queue. `Arm` returns `queue_full` instead of blocking. `Shutdown` from the driver thread returns `would_deadlock`. Cancelling from another thread waits until a not-yet-started callback has been dropped; a callback that has already started runs to completion.
+- Add functional tests for cascade boundaries, overflow horizon, cancel/reschedule, callback re-arm, and a multiplexed service, plus `infra_timing_wheel_benchmarks` comparing the wheel with a binary heap. Benchmarks report throughput only and are not an absolute CI gate.
+
 ## [0.1.0] - 2026-12-20
 
 ### Added

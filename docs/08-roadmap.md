@@ -32,6 +32,10 @@ P9+ 候选：
 - Epoch participant 注册池、分段 epoch 和 QSBR heartbeat：需在 participant 规模及读写比例 profile 后优化。
 - database/network/serial(Modbus) 消费方适配依然在上层，不将领域模型引入 infra。
 
+分层时间轮与单驱动线程定时服务已作为 `infra::time` / `infra::timer_service` 落地，见
+[高频多路定时器](49-hierarchical-timing-wheel.md)。后续只在有跨平台延迟分布证据时再考虑
+timerfd/IOCP 后端或更细的 tick。
+
 
 ## P2 核心组件重构（当前工作）
 
