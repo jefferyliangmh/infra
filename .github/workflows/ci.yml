@@ -94,6 +94,84 @@ jobs:
         if: runner.os != 'Windows'
         run: ${{ env.INFRA_CXX_COMPILER || matrix.compiler }} --version
 
+  performance-metrics-benchmark:
+    name: Performance recorder benchmark smoke (Linux GCC)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install Linux io_uring dependency
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y liburing-dev pkg-config
+      - name: Configure benchmark-only build
+        run: cmake -S . -B build-performance -DCMAKE_CXX_COMPILER=g++ -DCMAKE_BUILD_TYPE=Release -DINFRA_BUILD_TESTS=OFF -DINFRA_BUILD_EXAMPLES=OFF -DINFRA_BUILD_BENCHMARKS=ON
+      - name: Build performance recorder benchmark
+        run: cmake --build build-performance --target infra_performance_metrics_benchmarks --parallel 2
+      - name: Run paired measurement-overhead calibration
+        run: ./build-performance/infra_performance_metrics_benchmarks > build-performance/performance-metrics.csv 2> build-performance/performance-aux.csv
+      - name: Validate benchmark report structure and numeric samples
+        run: |
+          python3 - <<'PY'
+          import csv
+
+          with open("build-performance/performance-metrics.csv", newline="") as stream:
+              rows = list(csv.DictReader(stream))
+          expected = {"disabled", "counters_only", "sample_1_64", "sample_1_1"}
+          assert {row["mode"] for row in rows} == expected, rows
+          assert len(rows) == 4, rows
+          for row in rows:
+              assert row["threads"] == "4", row
+              assert row["repeats"] == "7", row
+              assert float(row["median_ns_per_op"]) > 0, row
+              assert float(row["mad_ns_per_op"]) >= 0, row
+              assert float(row["cv_pct"]) >= 0, row
+              assert "incremental_sampling_vs_counters_pct" in row, row
+          with open("build-performance/performance-aux.csv", newline="") as stream:
+              auxiliary = list(csv.DictReader(stream))
+          expected_aux = {
+              "counter_dedicated_scaling": 6,
+              "counter_overflow_striped": 6,
+              "registration_per_producer": 5,
+              "snapshot_weak": 5,
+              "snapshot_quiescent": 5,
+          }
+          for metric, expected_count in expected_aux.items():
+              metric_rows = [row for row in auxiliary if row.get("aux_metric") == metric]
+              assert len(metric_rows) == expected_count, (metric, metric_rows)
+              for row in metric_rows:
+                  assert row["repeats"] == "5", row
+                  assert float(row["median_ns"]) > 0, row
+                  assert float(row["mad_ns"]) >= 0, row
+                  assert float(row["cv_pct"]) >= 0, row
+          dedicated = {int(row["dimension_count"]) for row in auxiliary
+                       if row.get("aux_metric") == "counter_dedicated_scaling"}
+          overflow = {int(row["dimension_count"]) for row in auxiliary
+                      if row.get("aux_metric") == "counter_overflow_striped"}
+          assert dedicated == overflow == {1, 2, 4, 8, 16, 32}, (dedicated, overflow)
+          print("performance recorder benchmark report: PASS")
+          print("primary performance measurements:")
+          for row in rows:
+              print(
+                  f'{row["mode"]},threads={row["threads"]},'
+                  f'median_ns_per_op={row["median_ns_per_op"]},'
+                  f'mad_ns_per_op={row["mad_ns_per_op"]},'
+                  f'cv_pct={row["cv_pct"]},repeats={row["repeats"]}'
+              )
+          print("auxiliary performance measurements:")
+          for metric in expected_aux:
+              for row in [item for item in auxiliary if item.get("aux_metric") == metric]:
+                  print(
+                      f'{metric},dimension={row["dimension_count"]},'
+                      f'median_ns={row["median_ns"]},mad_ns={row["mad_ns"]},'
+                      f'cv_pct={row["cv_pct"]},repeats={row["repeats"]}'
+                  )
+          with open("build-performance/performance-aux.csv") as stream:
+              for line in stream:
+                  if line.startswith("sizeof_"):
+                      print(line.rstrip())
+          PY
+
   sanitizers:
     needs: cancel-superseded
     name: 'Sanitizers (${{ matrix.sanitizer }})'

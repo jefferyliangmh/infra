@@ -28,5 +28,8 @@ infra/io/write_mode.hpp
 infra/memory/arena.hpp
 infra/observability/logger.hpp
 infra/observability/metrics.hpp
+infra/observability/performance.hpp
 infra/observability/trace_context.hpp
 infra/observability/tracing.hpp
+infra/observability/sharded_metrics.hpp
+infra/observability/stopwatch.hpp

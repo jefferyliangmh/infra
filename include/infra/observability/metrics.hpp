@@ -31,7 +31,19 @@ public:
     explicit Counter(std::uint64_t initial = 0) noexcept : value_(initial) {}
 
     void Increment(std::uint64_t amount = 1) noexcept {
-        value_.fetch_add(amount, std::memory_order_relaxed);
+        auto current = value_.load(std::memory_order_relaxed);
+        for (;;) {
+            const bool saturated = amount > UINT64_MAX - current;
+            const auto next = saturated ? UINT64_MAX : current + amount;
+            if (value_.compare_exchange_weak(current, next,
+                    std::memory_order_relaxed, std::memory_order_relaxed)) {
+                if (saturated) overflow_.store(true, std::memory_order_relaxed);
+                return;
+            }
+        }
+    }
+    [[nodiscard]] bool Overflowed() const noexcept {
+        return overflow_.load(std::memory_order_relaxed);
     }
     [[nodiscard]] std::uint64_t Value() const noexcept {
         return value_.load(std::memory_order_relaxed);
@@ -39,10 +51,12 @@ public:
     // 清零当前计数。必须确保没有并发 Increment，否则与 Reset 交错的增量可能被清零覆盖。
     void Reset() noexcept {
         value_.store(0, std::memory_order_relaxed);
+        overflow_.store(false, std::memory_order_relaxed);
     }
 
 private:
     std::atomic<std::uint64_t> value_;
+    std::atomic<bool> overflow_{false};
 };
 
 // relaxed 原子有符号 Gauge，具体含义和单位由调用方定义（例如队列深度、活动连接数）。
@@ -55,7 +69,28 @@ public:
         value_.store(value, std::memory_order_relaxed);
     }
     void Add(std::int64_t delta) noexcept {
-        value_.fetch_add(delta, std::memory_order_relaxed);
+        auto current = value_.load(std::memory_order_relaxed);
+        for (;;) {
+            std::int64_t next;
+            bool saturated = false;
+            if (delta > 0 && current > INT64_MAX - delta) {
+                next = INT64_MAX;
+                saturated = true;
+            } else if (delta < 0 && current < INT64_MIN - delta) {
+                next = INT64_MIN;
+                saturated = true;
+            } else {
+                next = current + delta;
+            }
+            if (value_.compare_exchange_weak(current, next,
+                    std::memory_order_relaxed, std::memory_order_relaxed)) {
+                if (saturated) overflow_.store(true, std::memory_order_relaxed);
+                return;
+            }
+        }
+    }
+    [[nodiscard]] bool Overflowed() const noexcept {
+        return overflow_.load(std::memory_order_relaxed);
     }
     [[nodiscard]] std::int64_t Value() const noexcept {
         return value_.load(std::memory_order_relaxed);
@@ -63,6 +98,7 @@ public:
 
 private:
     std::atomic<std::int64_t> value_;
+    std::atomic<bool> overflow_{false};
 };
 
 struct HistogramSnapshot final {
@@ -72,6 +108,7 @@ struct HistogramSnapshot final {
     std::vector<std::uint64_t> bucket_counts;
     std::uint64_t count{0};
     std::uint64_t sum{0};
+    bool overflow{false};
 };
 
 // 固定边界直方图。构造时一次性分配桶原子；Observe 在构造后不分配内存，可被多个线程并发调用。
@@ -107,9 +144,9 @@ public:
             upper_bounds_.begin(), upper_bounds_.end(), sample);
         const auto bucket = static_cast<std::size_t>(
             iterator - upper_bounds_.begin());
-        bucket_counts_[bucket].fetch_add(1, std::memory_order_relaxed);
-        count_.fetch_add(1, std::memory_order_relaxed);
-        sum_.fetch_add(sample, std::memory_order_relaxed);
+        AddSaturating(bucket_counts_[bucket], 1);
+        AddSaturating(count_, 1);
+        AddSaturating(sum_, sample);
     }
 
     // 复制当前边界、每桶计数、样本数和总和。导出逻辑应接受这是近似同时刻的观测值。
@@ -123,6 +160,7 @@ public:
         }
         result.count = count_.load(std::memory_order_relaxed);
         result.sum = sum_.load(std::memory_order_relaxed);
+        result.overflow = overflow_.load(std::memory_order_relaxed);
         return result;
     }
 
@@ -132,14 +170,30 @@ public:
         }
         count_.store(0, std::memory_order_relaxed);
         sum_.store(0, std::memory_order_relaxed);
+        overflow_.store(false, std::memory_order_relaxed);
     }
 
 private:
+    void AddSaturating(std::atomic<std::uint64_t>& target,
+                       std::uint64_t amount) noexcept {
+        auto current = target.load(std::memory_order_relaxed);
+        for (;;) {
+            const bool saturated = amount > UINT64_MAX - current;
+            const auto next = saturated ? UINT64_MAX : current + amount;
+            if (target.compare_exchange_weak(current, next,
+                    std::memory_order_relaxed, std::memory_order_relaxed)) {
+                if (saturated) overflow_.store(true, std::memory_order_relaxed);
+                return;
+            }
+        }
+    }
+
     const std::vector<std::uint64_t> upper_bounds_;
     std::unique_ptr<std::atomic<std::uint64_t>[]> bucket_counts_;
     const std::size_t bucket_count_;
     std::atomic<std::uint64_t> count_{0};
     std::atomic<std::uint64_t> sum_{0};
+    std::atomic<bool> overflow_{false};
 };
 
 } // namespace infra::observability
