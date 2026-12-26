@@ -16,9 +16,10 @@
 
 namespace infra::observability {
 
-template <std::size_t ProducerSlots = 64>
+template <std::size_t ProducerSlots = 64, std::size_t OverflowSlots = 8>
 class ShardedCounter final {
     static_assert(ProducerSlots > 0);
+    static_assert(OverflowSlots > 0);
     struct alignas(64) Shard final {
         std::atomic<std::uint64_t> value{0};
         std::atomic<bool> overflow{false};
@@ -61,7 +62,7 @@ public:
         void Increment(std::uint64_t amount = 1) noexcept {
             if (!owner_ || amount == 0) return;
             auto& shard = owner_->shards_[slot_];
-            if (slot_ == ProducerSlots) {
+            if (slot_ >= ProducerSlots) {
                 AddSaturating(shard.value, amount, shard.overflow);
             } else {
                 const auto current = shard.value.load(std::memory_order_relaxed);
@@ -84,12 +85,17 @@ public:
         const auto slot = next_slot_.fetch_add(1, std::memory_order_relaxed);
         if (slot < ProducerSlots) return Producer(this, static_cast<std::size_t>(slot));
         overflow_used_.store(true, std::memory_order_relaxed);
-        return Producer(this, ProducerSlots);
+        const auto overflow_slot = ProducerSlots +
+            static_cast<std::size_t>((slot - ProducerSlots) % OverflowSlots);
+        return Producer(this, overflow_slot);
     }
     [[nodiscard]] SnapshotType Snapshot() const noexcept {
         SnapshotType result;
-        const auto used = (std::min<std::uint64_t>)(
-            next_slot_.load(std::memory_order_relaxed), ProducerSlots + 1);
+        const auto registered = next_slot_.load(std::memory_order_relaxed);
+        const auto normal_used = (std::min<std::uint64_t>)(registered, ProducerSlots);
+        const auto overflow_used = registered > ProducerSlots
+            ? (std::min<std::uint64_t>)(registered - ProducerSlots, OverflowSlots) : 0;
+        const auto used = normal_used + overflow_used;
         for (std::uint64_t i = 0; i < used; ++i) {
             const auto& shard = shards_[static_cast<std::size_t>(i)];
             const auto value = shard.value.load(std::memory_order_relaxed);
@@ -104,15 +110,17 @@ public:
         return result;
     }
 private:
-    std::array<Shard, ProducerSlots + 1> shards_{};
+    std::array<Shard, ProducerSlots + OverflowSlots> shards_{};
     std::atomic<std::uint64_t> next_slot_{0};
     std::atomic<bool> overflow_used_{false};
 };
 
-template <std::size_t ProducerSlots = 64, std::size_t BucketCount = 64>
+template <std::size_t ProducerSlots = 64, std::size_t BucketCount = 64,
+          std::size_t OverflowSlots = 8>
 class ShardedExponentialHistogram final {
     static_assert(ProducerSlots > 0);
     static_assert(BucketCount > 0 && BucketCount <= 64);
+    static_assert(OverflowSlots > 0);
     struct alignas(64) Shard final {
         std::array<std::atomic<std::uint64_t>, BucketCount> buckets{};
         std::atomic<std::uint64_t> count{0};
@@ -173,7 +181,7 @@ public:
             if (!owner_) return;
             auto& shard = owner_->shards_[slot_];
             const auto bucket = BucketFor(value);
-            if (slot_ == ProducerSlots) {
+            if (slot_ >= ProducerSlots) {
                 AddSaturating(shard.buckets[bucket], 1, shard.overflow);
                 AddSaturating(shard.count, 1, shard.overflow);
                 AddSaturating(shard.sum, value, shard.overflow);
@@ -195,12 +203,17 @@ public:
         const auto slot = next_slot_.fetch_add(1, std::memory_order_relaxed);
         if (slot < ProducerSlots) return Producer(this, static_cast<std::size_t>(slot));
         overflow_used_.store(true, std::memory_order_relaxed);
-        return Producer(this, ProducerSlots);
+        const auto overflow_slot = ProducerSlots +
+            static_cast<std::size_t>((slot - ProducerSlots) % OverflowSlots);
+        return Producer(this, overflow_slot);
     }
     [[nodiscard]] SnapshotType Snapshot() const noexcept {
         SnapshotType result;
-        const auto used = (std::min<std::uint64_t>)(
-            next_slot_.load(std::memory_order_relaxed), ProducerSlots + 1);
+        const auto registered = next_slot_.load(std::memory_order_relaxed);
+        const auto normal_used = (std::min<std::uint64_t>)(registered, ProducerSlots);
+        const auto overflow_used = registered > ProducerSlots
+            ? (std::min<std::uint64_t>)(registered - ProducerSlots, OverflowSlots) : 0;
+        const auto used = normal_used + overflow_used;
         auto merge = [&result](std::uint64_t& dst, std::uint64_t value) {
             if (value > UINT64_MAX - dst) {
                 dst = UINT64_MAX;
@@ -226,7 +239,7 @@ public:
         return (std::uint64_t{1} << (bucket + 1)) - 1;
     }
 private:
-    std::array<Shard, ProducerSlots + 1> shards_{};
+    std::array<Shard, ProducerSlots + OverflowSlots> shards_{};
     std::atomic<std::uint64_t> next_slot_{0};
     std::atomic<bool> overflow_used_{false};
 };

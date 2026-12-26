@@ -24,6 +24,7 @@
 namespace infra::observability {
 
 inline constexpr std::size_t kPerformanceProducerSlots = 64;
+inline constexpr std::size_t kPerformanceOverflowSlots = 8;
 inline constexpr std::size_t kPerformanceHistogramBuckets = 64;
 inline constexpr std::size_t kPerformanceStageSlots = 16;
 
@@ -278,14 +279,17 @@ public:
     PerformanceRecorder(const PerformanceRecorder&) = delete;
     PerformanceRecorder& operator=(const PerformanceRecorder&) = delete;
 
-    // 在工作线程启动前注册。超过 64 个生产者后共享溢出槽仍保留计数，
-    // 但会增加竞争；注册本身只在初始化路径执行。
+    // 在工作线程启动前注册。超过 64 个生产者后，按注册序号轮转到 8 个
+    // 有界溢出分片；同一分片仍允许多个写者，使用 CAS 保证不丢计数。
     [[nodiscard]] Producer RegisterProducer() noexcept {
         const auto index = next_slot_.fetch_add(1, std::memory_order_relaxed);
         if (index < kPerformanceProducerSlots)
             return MakeProducer(static_cast<std::size_t>(index));
         overflow_slot_used_.store(true, std::memory_order_relaxed);
-        return MakeProducer(kPerformanceProducerSlots);
+        const auto overflow_slot = kPerformanceProducerSlots +
+            static_cast<std::size_t>((index - kPerformanceProducerSlots) %
+                                     kPerformanceOverflowSlots);
+        return MakeProducer(overflow_slot);
     }
     [[nodiscard]] PerformanceSnapshot Snapshot() const noexcept {
         return TakeSnapshot(false);
@@ -305,14 +309,14 @@ private:
     void Add(Shard& shard, std::atomic<std::uint64_t>& target,
              std::uint64_t amount) noexcept {
         if (amount == 0) return;
-        if (&shard == &shards_[kPerformanceProducerSlots])
+        if (&shard >= &shards_[kPerformanceProducerSlots])
             AddSaturating(target, amount, shard.overflow);
         else
             AddSingleWriter(target, amount, shard.overflow);
     }
     void UpdateMaximumForSlot(std::atomic<std::uint64_t>& target,
                               std::uint64_t value, std::size_t slot) noexcept {
-        if (slot == kPerformanceProducerSlots) {
+        if (slot >= kPerformanceProducerSlots) {
             UpdateMaximum(target, value);
         } else {
             const auto current = target.load(std::memory_order_relaxed);
@@ -324,8 +328,13 @@ private:
         result.sampling_interval = sampling_interval_;
         result.weakly_consistent = !quiescent;
         result.quiescent_snapshot = quiescent;
-        const auto count = (std::min<std::uint64_t>)(
-            next_slot_.load(std::memory_order_relaxed), kPerformanceProducerSlots + 1);
+        const auto registered = next_slot_.load(std::memory_order_relaxed);
+        const auto normal_count = (std::min<std::uint64_t>)(
+            registered, kPerformanceProducerSlots);
+        const auto overflow_count = registered > kPerformanceProducerSlots
+            ? (std::min<std::uint64_t>)(
+                registered - kPerformanceProducerSlots, kPerformanceOverflowSlots) : 0;
+        const auto count = normal_count + overflow_count;
         auto sum = [&result](std::uint64_t& destination, std::uint64_t value) {
             if (value > std::numeric_limits<std::uint64_t>::max() - destination) {
                 destination = std::numeric_limits<std::uint64_t>::max();
@@ -377,7 +386,7 @@ private:
         return result;
     }
 
-    std::array<Shard, kPerformanceProducerSlots + 1> shards_{};
+    std::array<Shard, kPerformanceProducerSlots + kPerformanceOverflowSlots> shards_{};
     ShardedCounter<> operations_{};
     ShardedCounter<> bytes_{};
     ShardedCounter<> failures_{};
