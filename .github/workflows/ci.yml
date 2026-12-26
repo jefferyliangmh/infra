@@ -130,7 +130,7 @@ jobs:
           with open("build-performance/performance-aux.csv", newline="") as stream:
               auxiliary = list(csv.DictReader(stream))
           expected_aux = {
-              "counter_dedicated_scaling": 4,
+              "counter_dedicated_scaling": 6,
               "counter_overflow_striped": 6,
               "registration_per_producer": 5,
               "snapshot_weak": 5,
@@ -148,7 +148,7 @@ jobs:
                        if row.get("aux_metric") == "counter_dedicated_scaling"}
           overflow = {int(row["dimension_count"]) for row in auxiliary
                       if row.get("aux_metric") == "counter_overflow_striped"}
-          assert dedicated == overflow == {1, 2, 4, 8}, (dedicated, overflow)
+          assert dedicated == overflow == {1, 2, 4, 8, 16, 32}, (dedicated, overflow)
           print("performance recorder benchmark report: PASS")
           print("primary performance measurements:")
           for row in rows:

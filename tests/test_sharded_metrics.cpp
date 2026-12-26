@@ -72,6 +72,27 @@ int main() {
         CHECK_SHARDED(!snapshot.overflow);
     }
 
+    // Histogram 的超额 Producer 同样轮转到多个 Overflow 分片。
+    {
+        ShardedExponentialHistogram<1, 4, 4> histogram;
+        constexpr int kWorkers = 12;
+        std::vector<std::thread> workers;
+        workers.reserve(kWorkers);
+        for (int worker = 0; worker < kWorkers; ++worker) {
+            auto producer = histogram.RegisterProducer();
+            workers.emplace_back([producer = std::move(producer)]() mutable {
+                for (int i = 0; i < 1000; ++i) producer.Observe(7);
+            });
+        }
+        for (auto& worker : workers) worker.join();
+        const auto snapshot = histogram.Snapshot();
+        CHECK_SHARDED(snapshot.count == 12000);
+        CHECK_SHARDED(snapshot.sum == 84000);
+        CHECK_SHARDED(snapshot.buckets[3] == 12000);
+        CHECK_SHARDED(snapshot.shared_overflow_slot_used);
+        CHECK_SHARDED(!snapshot.overflow);
+    }
+
     // 第二个模板参数才是桶数；两个桶时所有 >= 2 的样本进入末桶。
     {
         ShardedExponentialHistogram<2, 2> histogram;
