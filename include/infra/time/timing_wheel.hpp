@@ -12,6 +12,8 @@
 //   - 分辨率默认 100 微秒，最小 1 微秒。到期粒度是一个 tick，不承诺硬实时。
 // 线程安全与生命周期: 时间轮及其 Timer 都是线程限定的。回调在 AdvanceTo 调用线程执行，
 //   可以登记或取消定时器，但不得销毁时间轮，也不得并发调用同一个轮。
+//   分配失败不丢定时器，也不把推进状态卡住：溢出表插入失败时改到当前 tick；
+//   快照分配失败时结构不变，AdvanceTo 把异常传出之后仍然可以再推进。
 //   Timer 可以比时间轮活得更久；轮销毁后操作返回 closed，不再触碰已释放的节点。
 // ============================================================================
 
@@ -48,6 +50,9 @@ public:
         // 但过细的粒度仍会放大赶钟和级联次数。
         Duration tick{std::chrono::microseconds(100)};
         std::function<void(std::exception_ptr)> error_handler;
+        // 生产环境保持为空。非空时，在可能抛 bad_alloc 的分配之前调用，用来注入分配失败。
+        // 抛出的异常按分配失败处理，不得在这里做别的控制流。
+        void (*on_allocate)() = nullptr;
     };
 
     explicit TimingWheel(Options options = {}, TimePoint start = Clock::now());
@@ -110,6 +115,7 @@ public:
     // 同一 tick 的零延迟再登记最多链式触发 1024 轮。达到上限后停在当前 tick，剩余到期项留给后续
     // AdvanceTo，已经请求过的目标会被记住。之后哪怕传入同一个或更早的时间，也会先跑完剩余到期项，
     // 再补走到该目标，不会提前触发更晚的定时器。溢出表分配失败时改在当前 tick 到期，不丢弃定时器。
+    // 快照分配失败时本轮结构不变，异常传出，但时间轮仍可继续 AdvanceTo。
     void AdvanceTo(TimePoint now);
 
     [[nodiscard]] std::optional<TimePoint> NextDeadline() const;
@@ -180,7 +186,8 @@ private:
             : tick(options.tick),
               origin(start),
               logical_now(start),
-              error_handler(std::move(options.error_handler)) {
+              error_handler(std::move(options.error_handler)),
+              on_allocate(options.on_allocate) {
             due_head.sentinel = true;
             due_head.next = &due_head;
             due_head.prev = &due_head;
@@ -196,6 +203,7 @@ private:
         TimePoint origin;
         TimePoint logical_now;
         std::function<void(std::exception_ptr)> error_handler;
+        void (*on_allocate)() = nullptr;
         std::array<std::array<Bucket, kSize>, kLevels> levels{};
         std::array<Bits, kLevels> bits{};
         Node due_head;
@@ -214,11 +222,16 @@ private:
         bool have_paused{false};
         std::uint64_t due_wave{1};
 
+        void OnAllocate() const {
+            if (on_allocate != nullptr) on_allocate();
+        }
+
         [[nodiscard]] Node* AcquireNode() {
             Node* node = free_head;
             if (node != nullptr) {
                 free_head = node->next;
             } else {
+                OnAllocate();
                 nodes.emplace_back();
                 node = &nodes.back();
             }
@@ -354,6 +367,7 @@ private:
                             return left->deadline_tick < right->deadline_tick;
                         return left->order < right->order;
                     });
+                OnAllocate();
                 overflow.insert(at, node);
                 node->where = Where::overflow;
                 return;
@@ -510,6 +524,7 @@ private:
                 ++ready_count;
             }
             if (ready_count == 0) return;
+            OnAllocate();
             std::vector<Node*> ready(
                 overflow.begin(), overflow.begin() + static_cast<std::ptrdiff_t>(ready_count));
             overflow.erase(overflow.begin(),
@@ -524,6 +539,7 @@ private:
                 for (const auto& bucket : level) count += bucket.count;
             for (Node* node = due_head.next; node != &due_head; node = node->next) ++count;
 
+            OnAllocate();
             std::vector<Node*> all;
             all.reserve(count);
             for (auto& level : levels) {
@@ -680,9 +696,18 @@ private:
                     break;
                 }
                 const bool expire = bits[0].Test(static_cast<unsigned>(stop & kMask));
+                const std::uint64_t previous_tick = last_tick;
+                const TimePoint previous_now = logical_now;
                 last_tick = stop;
                 logical_now = std::max(logical_now, TimeOf(last_tick));
-                PromoteOverflow();
+                try {
+                    PromoteOverflow();
+                } catch (...) {
+                    // 快照还没改溢出表。退回这一步，下一次 AdvanceTo 仍会停在同一刻。
+                    last_tick = previous_tick;
+                    logical_now = previous_now;
+                    throw;
+                }
                 if (expire) ExpireSlot(last_tick);
                 Cascade(last_tick);
                 if (!DrainDue()) return;
@@ -696,6 +721,8 @@ private:
 
         void AdvanceTo(TimePoint now) {
             std::uint64_t target = TickOf(now);
+            const bool resumed = have_paused;
+            const std::uint64_t saved_pause = paused_target;
             if (have_paused) {
                 target = std::max(target, paused_target);
                 have_paused = false;
@@ -707,22 +734,38 @@ private:
                 }
                 return;
             }
-            in_advance = true;
-            DoAdvance(target);
-            while (have_pending_target && due_head.next == &due_head) {
-                const std::uint64_t nested = pending_target;
-                have_pending_target = false;
-                if (nested > last_tick) DoAdvance(nested);
+            struct Guard {
+                State* self;
+                explicit Guard(State* state) noexcept : self(state) { self->in_advance = true; }
+                ~Guard() { self->in_advance = false; }
+                Guard(const Guard&) = delete;
+                Guard& operator=(const Guard&) = delete;
+            } guard{this};
+            try {
+                DoAdvance(target);
+                while (have_pending_target && due_head.next == &due_head) {
+                    const std::uint64_t nested = pending_target;
+                    have_pending_target = false;
+                    if (nested > last_tick) DoAdvance(nested);
+                }
+                if (due_head.next != &due_head) {
+                    const std::uint64_t owed =
+                        have_pending_target ? std::max(target, pending_target) : target;
+                    paused_target = have_paused ? std::max(paused_target, owed) : owed;
+                    have_paused = true;
+                    have_pending_target = false;
+                } else {
+                    logical_now = std::max(logical_now, now);
+                }
+            } catch (...) {
+                if (due_head.next != &due_head || resumed) {
+                    const std::uint64_t owed = resumed ? std::max(saved_pause, target) : target;
+                    paused_target = have_paused ? std::max(paused_target, owed) : owed;
+                    have_paused = true;
+                    have_pending_target = false;
+                }
+                throw;
             }
-            if (due_head.next != &due_head) {
-                const std::uint64_t owed = have_pending_target ? std::max(target, pending_target) : target;
-                paused_target = have_paused ? std::max(paused_target, owed) : owed;
-                have_paused = true;
-                have_pending_target = false;
-            } else {
-                logical_now = std::max(logical_now, now);
-            }
-            in_advance = false;
         }
 
         [[nodiscard]] std::optional<TimePoint> NextDeadline() const {

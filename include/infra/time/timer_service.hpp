@@ -12,6 +12,8 @@
 //     之后 Arm 返回 cancelled，直到调用方 Cancel 把句柄收回。永远不返回的那一次无法安全杀掉，
 //     关闭服务时把那条线程分离，避免关不掉。
 //   - Arm 不等待。队列满返回 queue_full，只丢弃这次新回调；已经入队或已在轮上的登记仍会触发。
+//   - 回调线程的队列满时，已经到期的回调留在驱动线程上等待空位，不在驱动线程里执行，也不丢掉。
+//     有回调线程返回后会继续投递。关闭时这些尚未开始的回调和命令队列里的一样被丢弃。
 //   - 回调直接放在命令里，不额外堆分配。命令可无异常移动，满足 MPSC 约束。
 //   - Cancel/析构会作废尚未开始的回调。非回调、非驱动线程会等到驱动线程处理完这次取消；
 //     已经在执行的回调不会被打断。
@@ -71,6 +73,8 @@ public:
         Duration callback_timeout{std::chrono::seconds(1)};
         // 同一条定时器连续超时达到此次数后取消登记。之后 Arm 返回 cancelled，直到 Cancel。
         std::uint32_t max_slow_callbacks{3};
+        // 生产环境保持为空。转交给时间轮，在驱动线程上注入分配失败。
+        void (*on_allocate)() = nullptr;
     };
 
     TimerService();
@@ -168,6 +172,7 @@ private:
         TimingWheel<Clock>::Timer timer;
         std::uint64_t epoch{0};
         Callback callback;
+        bool awaiting_dispatch{false};
     };
 
     struct Impl final : std::enable_shared_from_this<Impl> {
@@ -232,6 +237,7 @@ private:
             lane.timeout = options.callback_timeout;
             lane.max_slow = options.max_slow_callbacks;
             lane.workers.reserve(options.max_callback_threads);
+            on_allocate = options.on_allocate;
         }
 
         Duration tick;
@@ -243,6 +249,8 @@ private:
         std::mutex registry_mu;
         std::vector<std::weak_ptr<Slot>> registry;
         std::unordered_map<Slot*, DriverTimer> active;
+        std::vector<Slot*> held_;
+        bool scan_held{false};
         std::unique_ptr<TimingWheel<Clock>> wheel;
         Lane lane;
         std::thread::id driver_id{};
@@ -253,6 +261,7 @@ private:
         bool work{false};
         std::atomic<std::uint64_t> failures{0};
         std::exception_ptr init_error;
+        void (*on_allocate)() = nullptr;
         static thread_local const Impl* callback_owner;
 
         void NoteFailure(std::exception_ptr error) noexcept {
@@ -349,24 +358,29 @@ private:
             WakeDriver();
         }
 
-        [[nodiscard]] bool SubmitCallback(Callback callback, const std::shared_ptr<Slot>& slot,
+        [[nodiscard]] bool SubmitCallback(Callback& callback, const std::shared_ptr<Slot>& slot,
                                           std::uint64_t epoch) {
             if (!callback) return false;
-            if (slot->quarantined.load(std::memory_order_acquire)) return false;
+            if (slot->quarantined.load(std::memory_order_acquire) ||
+                slot->retired.load(std::memory_order_acquire) ||
+                slot->epoch.load(std::memory_order_acquire) > epoch) {
+                return false;
+            }
             auto job = std::make_shared<Invocation>();
             job->slot = slot;
             job->epoch = epoch;
-            job->callback = std::move(callback);
             bool queued = false;
             {
                 std::lock_guard lock(lane.mu);
                 if (lane.stopping || lane.queue.size() >= lane.queue_capacity) return false;
                 try {
+                    job->callback = std::move(callback);
                     lane.inflight.push_back(job);
                     lane.queue.push_back(job);
                     queued = true;
                     if (lane.idle == 0 && lane.live < lane.max_threads) SpawnWorkerLocked();
                 } catch (...) {
+                    if (!callback && job->callback) callback = std::move(job->callback);
                     if (!lane.queue.empty() && lane.queue.back() == job) lane.queue.pop_back();
                     if (!lane.inflight.empty() && lane.inflight.back() == job) lane.inflight.pop_back();
                     return false;
@@ -374,6 +388,81 @@ private:
             }
             if (queued) lane.cv.notify_one();
             return queued;
+        }
+
+        void RememberHeld(Slot* slot) {
+            try {
+                for (Slot* existing : held_) {
+                    if (existing == slot) return;
+                }
+                held_.push_back(slot);
+            } catch (...) {
+                scan_held = true;
+                NoteFailure(std::current_exception());
+            }
+        }
+
+        // 队列满或补线程失败时把回调留在驱动侧，等回调线程腾出空位后再投递。
+        void OfferCallback(const std::shared_ptr<Slot>& slot, std::uint64_t epoch, Callback callback) {
+            if (!callback || !slot) return;
+            if (slot->retired.load(std::memory_order_acquire) ||
+                slot->quarantined.load(std::memory_order_acquire) ||
+                slot->epoch.load(std::memory_order_acquire) > epoch) {
+                return;
+            }
+            if (SubmitCallback(callback, slot, epoch)) return;
+            if (!callback) return;
+            try {
+                auto& entry = active[slot.get()];
+                if (!entry.slot) entry.slot = slot;
+                entry.epoch = epoch;
+                entry.callback = std::move(callback);
+                entry.awaiting_dispatch = true;
+                RememberHeld(entry.slot.get());
+            } catch (...) {
+                NoteFailure(std::current_exception());
+            }
+        }
+
+        void FlushHeld() {
+            if (scan_held) {
+                try {
+                    held_.clear();
+                    for (auto& entry : active) {
+                        if (entry.second.awaiting_dispatch) held_.push_back(entry.first);
+                    }
+                    scan_held = false;
+                } catch (...) {
+                    NoteFailure(std::current_exception());
+                    return;
+                }
+            }
+            std::size_t keep = 0;
+            for (std::size_t index = 0; index < held_.size(); ++index) {
+                Slot* key = held_[index];
+                auto found = active.find(key);
+                if (found == active.end() || !found->second.awaiting_dispatch || !found->second.callback) {
+                    if (found != active.end()) found->second.awaiting_dispatch = false;
+                    continue;
+                }
+                auto& entry = found->second;
+                if (entry.slot->quarantined.load(std::memory_order_acquire) ||
+                    entry.slot->retired.load(std::memory_order_acquire) ||
+                    entry.slot->epoch.load(std::memory_order_acquire) > entry.epoch) {
+                    entry.callback = nullptr;
+                    entry.awaiting_dispatch = false;
+                    continue;
+                }
+                Callback moving = std::move(entry.callback);
+                if (SubmitCallback(moving, entry.slot, entry.epoch)) {
+                    entry.awaiting_dispatch = false;
+                    continue;
+                }
+                if (moving) entry.callback = std::move(moving);
+                else entry.awaiting_dispatch = false;
+                if (entry.awaiting_dispatch) held_[keep++] = key;
+            }
+            held_.resize(keep);
         }
 
         void ReapWorkers() {
@@ -603,6 +692,7 @@ private:
             if (auto found = active.find(slot.get()); found != active.end()) {
                 found->second.timer.Cancel();
                 found->second.callback = nullptr;
+                found->second.awaiting_dispatch = false;
             }
         }
 
@@ -617,9 +707,15 @@ private:
                 auto& entry = active[slot.get()];
                 if (!entry.slot) {
                     entry.slot = slot;
-                    entry.timer = wheel->CreateTimer();
+                    try {
+                        entry.timer = wheel->CreateTimer();
+                    } catch (...) {
+                        entry.slot.reset();
+                        throw;
+                    }
                 }
                 entry.epoch = epoch;
+                entry.awaiting_dispatch = false;
                 entry.callback = std::move(callback);
                 auto self = shared_from_this();
                 auto status = entry.timer.ArmAt(when, [self, slot, epoch] {
@@ -629,10 +725,7 @@ private:
                     Callback dropped = std::move(entry.callback);
                     slot->armed.store(false, std::memory_order_release);
                     failures.fetch_add(1, std::memory_order_relaxed);
-                    if (dropped && !SubmitCallback(std::move(dropped), slot, epoch)) {
-                        NoteFailure(std::make_exception_ptr(
-                            std::runtime_error("timer callback was not dispatched")));
-                    }
+                    OfferCallback(slot, epoch, std::move(dropped));
                     return;
                 }
                 slot->armed.store(true, std::memory_order_release);
@@ -640,15 +733,13 @@ private:
                 NoteFailure(std::current_exception());
                 Callback dropped = std::move(callback);
                 if (!dropped) {
-                    if (auto found = active.find(slot.get());
-                        found != active.end() && !found->second.timer.Armed()) {
+                    if (auto found = active.find(slot.get()); found != active.end()) {
                         dropped = std::move(found->second.callback);
+                        found->second.awaiting_dispatch = false;
                     }
                 }
-                if (dropped && !SubmitCallback(std::move(dropped), slot, epoch)) {
-                    NoteFailure(std::make_exception_ptr(
-                        std::runtime_error("timer callback was not dispatched")));
-                }
+                slot->armed.store(false, std::memory_order_release);
+                OfferCallback(slot, epoch, std::move(dropped));
             }
         }
 
@@ -659,19 +750,17 @@ private:
                 return;
             }
             Callback callback;
-            if (auto found = active.find(slot.get()); found != active.end())
+            if (auto found = active.find(slot.get()); found != active.end()) {
                 callback = std::move(found->second.callback);
+                found->second.awaiting_dispatch = false;
+            }
             if (slot->epoch.load(std::memory_order_acquire) > epoch ||
                 slot->quarantined.load(std::memory_order_acquire)) {
                 slot->armed.store(false, std::memory_order_release);
                 return;
             }
             slot->armed.store(false, std::memory_order_release);
-            if (!callback) return;
-            if (!SubmitCallback(std::move(callback), slot, epoch)) {
-                NoteFailure(std::make_exception_ptr(
-                    std::runtime_error("timer callback was not dispatched")));
-            }
+            OfferCallback(slot, epoch, std::move(callback));
         }
 
         void RetireOnDriver(const std::shared_ptr<Slot>& slot, std::uint64_t epoch) {
@@ -693,12 +782,8 @@ private:
                 Settle(cmd.slot, cmd.epoch);
             } catch (...) {
                 NoteFailure(std::current_exception());
-                if (cmd.callback && cmd.slot &&
-                    !SubmitCallback(std::move(cmd.callback), cmd.slot, cmd.epoch)) {
-                    NoteFailure(std::make_exception_ptr(
-                        std::runtime_error("timer callback was not dispatched")));
-                }
                 if (cmd.slot) {
+                    OfferCallback(cmd.slot, cmd.epoch, std::move(cmd.callback));
                     try {
                         Settle(cmd.slot, cmd.epoch);
                     } catch (...) {
@@ -712,6 +797,8 @@ private:
         }
 
         void ReleaseAll() {
+            held_.clear();
+            scan_held = false;
             std::vector<std::shared_ptr<Slot>> slots;
             slots.reserve(active.size());
             for (auto& entry : active) {
@@ -731,6 +818,7 @@ private:
             try {
                 TimingWheel<Clock>::Options wheel_options;
                 wheel_options.tick = tick;
+                wheel_options.on_allocate = on_allocate;
                 wheel_options.error_handler = [this](std::exception_ptr error) {
                     NoteFailure(std::move(error));
                 };
@@ -797,6 +885,7 @@ private:
                     const auto now = Clock::now();
                     PollCallbacks(now);
                     Drain();
+                    FlushHeld();
                     const auto next = wheel->NextDeadline();
                     if (next && *next <= now) {
                         wheel->AdvanceTo(now);

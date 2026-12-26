@@ -18,6 +18,8 @@ project version and tagged as `vX.Y.Z`.
 - Do not drop a timer when the overflow list cannot allocate; it is scheduled at the current tick instead. Rebucketing collects pointers before unlinking, so a failed allocation leaves the wheel unchanged. Cancelling recycles nodes on an intrusive freelist and cannot throw out of a destructor.
 - Isolate driver-thread failures in `TimerService`. Unexpected exceptions are counted and the loop continues; shutdown still publishes `stopped` and wakes threads waiting on cancel. A failed service startup reports the exception from the constructor instead of waiting forever. `queue_full` still discards only the new callback. Callbacks are stored in the command itself, without a per-arm heap allocation.
 - Run timer callbacks off the driver thread. A stuck callback does not stop other timers; the service adds a replacement callback thread up to `max_callback_threads`. After `max_slow_callbacks` consecutive overruns of `callback_timeout`, that timer is disarmed and `Arm` returns `cancelled` until `Cancel`. Shutdown detaches a callback that still has not returned.
+- Keep a due callback when the callback lane is full instead of dropping it. The driver retries the dispatch when a callback thread frees a slot, and still does not run the callback itself. `Shutdown` drops that not-yet-started callback.
+- A timing-wheel snapshot allocation failure no longer leaves the wheel unable to advance. `AdvanceTo` may throw `bad_alloc`, then a later call continues from the same tick. `Options::on_allocate` is a null production hook for injecting that failure.
 
 ## [0.1.0] - 2026-12-20
 

@@ -228,6 +228,39 @@ void BenchmarkService(std::size_t operations) {
               << ',' << fired.load(std::memory_order_relaxed) << ",mpsc_wheel\n";
     if (!service.Shutdown()) throw std::runtime_error("timer service shutdown failed");
 }
+
+void BenchmarkFaults(std::size_t operations) {
+    using Wheel = infra::time::TimingWheel<ManualClock>;
+    const std::size_t count = std::min(operations, std::size_t{20000});
+    Wheel::Options options;
+    options.tick = std::chrono::microseconds(1);
+    Wheel wheel(std::move(options), ManualClock::time_point{});
+    std::vector<Wheel::Timer> timers(count);
+    std::size_t ran = 0;
+    std::size_t thrown = 0;
+    for (std::size_t i = 0; i < count; ++i) {
+        timers[i] = wheel.CreateTimer();
+        const auto deadline = Mix(i + 1) % (count + 1);
+        const bool crash = i % 32 == 0;
+        auto status = timers[i].ArmAt(
+            ManualClock::time_point{std::chrono::microseconds(deadline)}, [&, crash] {
+                ++ran;
+                if (crash) {
+                    ++thrown;
+                    throw std::runtime_error("fault");
+                }
+            });
+        if (!status) throw std::runtime_error(status.error().ToString());
+    }
+    const auto begin = Clock::now();
+    wheel.AdvanceTo(ManualClock::time_point{std::chrono::microseconds(count + 1)});
+    const auto elapsed = std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - begin).count();
+    if (ran != count || thrown != (count / 32) || wheel.FailureCount() != thrown || wheel.Size() != 0)
+        throw std::runtime_error("faulted wheel benchmark invariant failed");
+    const double rate = elapsed == 0 ? 0.0 : static_cast<double>(count) * 1.0e9 / static_cast<double>(elapsed);
+    std::cout << "wheel_expire_fault,1," << count << ',' << elapsed << ',' << rate << ','
+              << thrown << ",hierarchical\n";
+}
 } // namespace
 
 int main(int argc, char** argv) {
@@ -256,6 +289,7 @@ int main(int argc, char** argv) {
     try {
         BenchmarkWheel(operations);
         BenchmarkHeap(operations);
+        BenchmarkFaults(operations);
         BenchmarkService(std::min(operations, std::size_t{20000}));
         return 0;
     } catch (const std::exception& exception) {

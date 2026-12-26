@@ -289,6 +289,7 @@ if(INFRA_BUILD_TESTS)
     infra_add_component_test(infra_encoding_tests infra::encoding tests/test_byte_codec.cpp)
     infra_add_component_test(infra_timing_wheel_tests infra::time tests/test_timing_wheel.cpp)
     infra_add_component_test(infra_timer_service_tests infra::timer_service tests/test_timer_service.cpp)
+    infra_add_component_test(infra_timer_fault_tests infra::timer_service tests/test_timer_faults.cpp)
     infra_add_component_test(infra_integration_tests infra::infra tests/test_integration.cpp)
     infra_add_component_test(infra_production_workload_tests infra::infra tests/test_production_workload.cpp)
 
