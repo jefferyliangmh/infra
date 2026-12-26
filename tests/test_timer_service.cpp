@@ -37,14 +37,14 @@ void TestOrderingCancelAndShutdown() {
 
     std::atomic<int> phase{0};
     std::atomic<bool> long_fired{false};
-    std::atomic<bool> saw_driver{false};
+    std::atomic<bool> off_driver{false};
     std::atomic<int> second{0};
     auto early = service.CreateTimer();
     auto late = service.CreateTimer();
     auto boom = service.CreateTimer();
     auto follow = service.CreateTimer();
     INFRA_CHECK(early.ArmAfter(20ms, [&] {
-        saw_driver.store(service.OnDriverThread(), std::memory_order_relaxed);
+        off_driver.store(!service.OnDriverThread(), std::memory_order_relaxed);
         phase.store(1, std::memory_order_release);
     }));
     INFRA_CHECK(late.ArmAfter(5s, [&] { long_fired.store(true, std::memory_order_release); }));
@@ -53,7 +53,7 @@ void TestOrderingCancelAndShutdown() {
 
     INFRA_CHECK(WaitUntil(phase, 1, 2s));
     INFRA_CHECK(!long_fired.load(std::memory_order_acquire));
-    INFRA_CHECK(saw_driver.load(std::memory_order_relaxed));
+    INFRA_CHECK(off_driver.load(std::memory_order_relaxed));
     INFRA_CHECK(WaitUntil(second, 1, 2s));
     INFRA_CHECK(WaitUntil(failures, 1, 2s));
     late.Cancel();
@@ -133,15 +133,100 @@ void TestDestructorCancelsAndProducers() {
     INFRA_CHECK(service.Shutdown());
 }
 
-void TestQueueFullWhileDriverBlocked() {
+void TestQueueFullBurst() {
+    bool saw = false;
+    for (int attempt = 0; attempt < 40 && !saw; ++attempt) {
+        Service::Options options;
+        options.tick = 1ms;
+        options.queue_capacity = 2;
+        options.callback_workers = 1;
+        Service service(std::move(options));
+        constexpr int kThreads = 8;
+        std::vector<Service::Timer> timers;
+        timers.reserve(kThreads);
+        for (int i = 0; i < kThreads; ++i) timers.push_back(service.CreateTimer());
+        std::latch start(kThreads);
+        std::atomic<int> full{0};
+        std::atomic<int> ok{0};
+        std::vector<std::thread> threads;
+        for (int i = 0; i < kThreads; ++i) {
+            threads.emplace_back([&, i] {
+                start.arrive_and_wait();
+                for (int n = 0; n < 40; ++n) {
+                    auto status = timers[i].ArmAfter(1h, [] {});
+                    if (status) {
+                        ok.fetch_add(1, std::memory_order_relaxed);
+                    } else if (status.error().code == infra::Errc::queue_full) {
+                        full.fetch_add(1, std::memory_order_relaxed);
+                    } else if (status.error().code != infra::Errc::closed) {
+                        throw std::runtime_error(status.error().ToString());
+                    }
+                }
+            });
+        }
+        for (auto& thread : threads) thread.join();
+        saw = full.load(std::memory_order_relaxed) > 0 && ok.load(std::memory_order_relaxed) > 0;
+        INFRA_CHECK(service.Shutdown());
+    }
+    INFRA_CHECK(saw);
+}
+
+void TestQueueFullKeepsPreviousArm() {
+    bool kept_previous = false;
+    for (int attempt = 0; attempt < 40 && !kept_previous; ++attempt) {
+        Service::Options options;
+        options.tick = 1ms;
+        options.queue_capacity = 2;
+        options.callback_workers = 1;
+        Service service(std::move(options));
+        auto kept = service.CreateTimer();
+        std::atomic<int> fired_b{0};
+        INFRA_CHECK(kept.ArmAfter(1h, [] {}));
+        const auto armed_deadline = Service::Clock::now() + 1s;
+        while (!kept.Armed()) {
+            if (Service::Clock::now() > armed_deadline)
+                throw std::runtime_error("previous arm was not published");
+            std::this_thread::sleep_for(100us);
+        }
+        constexpr int kThreads = 6;
+        std::atomic<bool> run{true};
+        std::vector<Service::Timer> fillers;
+        for (int i = 0; i < kThreads; ++i) fillers.push_back(service.CreateTimer());
+        std::vector<std::thread> threads;
+        for (int i = 0; i < kThreads; ++i) {
+            threads.emplace_back([&, i] {
+                while (run.load(std::memory_order_relaxed)) {
+                    (void)fillers[i].ArmAfter(1h, [] {});
+                }
+            });
+        }
+        bool rejected = false;
+        for (int n = 0; n < 2000; ++n) {
+            auto status = kept.ArmAfter(0ms, [&] { fired_b.fetch_add(1, std::memory_order_relaxed); });
+            if (!status && status.error().code == infra::Errc::queue_full) {
+                rejected = true;
+                break;
+            }
+        }
+        run.store(false, std::memory_order_relaxed);
+        for (auto& thread : threads) thread.join();
+        if (rejected && kept.Armed() && fired_b.load(std::memory_order_acquire) == 0)
+            kept_previous = true;
+        INFRA_CHECK(service.Shutdown());
+    }
+    INFRA_CHECK(kept_previous);
+}
+
+void TestBlockedCallbackDoesNotStallOtherTimers() {
     Service::Options options;
     options.tick = 1ms;
-    options.queue_capacity = 2;
+    options.callback_workers = 1;
+    options.max_callback_threads = 4;
+    options.callback_timeout = 5s;
+    options.max_slow_callbacks = 8;
     Service service(std::move(options));
     std::latch entered(1);
     std::latch release(1);
-    std::atomic<int> fired{0};
-    auto blocking = service.CreateTimer();
     struct ReleaseGuard {
         std::latch& release;
         bool armed{true};
@@ -149,33 +234,74 @@ void TestQueueFullWhileDriverBlocked() {
             if (armed) release.count_down();
         }
     } guard{release};
-    INFRA_CHECK(blocking.ArmAfter(0ms, [&] {
+    auto blocker = service.CreateTimer();
+    INFRA_CHECK(blocker.ArmAfter(0ms, [&] {
         entered.count_down();
         release.wait();
-        fired.fetch_add(1, std::memory_order_relaxed);
     }));
     entered.wait();
-
-    std::vector<Service::Timer> held;
-    int accepted = 0;
-    int rejected = 0;
-    for (int i = 0; i < 6; ++i) {
-        auto timer = service.CreateTimer();
-        auto status = timer.ArmAfter(0ms, [&] { fired.fetch_add(1, std::memory_order_relaxed); });
-        if (status) {
-            ++accepted;
-            held.push_back(std::move(timer));
-        } else {
-            INFRA_CHECK(status.error().code == infra::Errc::queue_full);
-            ++rejected;
-            held.push_back(std::move(timer));
-        }
-    }
-    INFRA_CHECK(accepted == 2);
-    INFRA_CHECK(rejected == 4);
+    std::atomic<int> other{0};
+    auto healthy = service.CreateTimer();
+    const auto started = Service::Clock::now();
+    INFRA_CHECK(healthy.ArmAfter(10ms, [&] { other.store(1, std::memory_order_release); }));
+    INFRA_CHECK(WaitUntil(other, 1, 500ms));
+    INFRA_CHECK(Service::Clock::now() - started < 400ms);
     guard.armed = false;
     release.count_down();
-    INFRA_CHECK(WaitUntil(fired, 1 + accepted, 2s));
+    INFRA_CHECK(service.Shutdown());
+}
+
+void TestRepeatedUnresponsiveCallbackIsReclaimed() {
+    Service::Options options;
+    options.tick = 1ms;
+    options.callback_workers = 2;
+    options.max_callback_threads = 4;
+    options.callback_timeout = 25ms;
+    options.max_slow_callbacks = 3;
+    std::atomic<int> reclaimed{0};
+    options.error_handler = [&](std::exception_ptr) {
+        reclaimed.fetch_add(1, std::memory_order_relaxed);
+    };
+    Service service(std::move(options));
+    std::atomic<int> other{0};
+    auto side = service.CreateTimer();
+    INFRA_CHECK(side.ArmAfter(20ms, [&] { other.store(1, std::memory_order_release); }));
+
+    auto timer = std::make_shared<Service::Timer>(service.CreateTimer());
+    std::atomic<int> runs{0};
+    std::function<void()> body;
+    body = [&, timer] {
+        runs.fetch_add(1, std::memory_order_relaxed);
+        std::this_thread::sleep_for(80ms);
+        (void)timer->ArmAfter(0ms, body);
+    };
+    INFRA_CHECK(timer->ArmAfter(0ms, body));
+    INFRA_CHECK(WaitUntil(other, 1, 1s));
+
+    const auto deadline = Service::Clock::now() + 3s;
+    int stable = 0;
+    int last = -1;
+    while (Service::Clock::now() < deadline) {
+        const int now_runs = runs.load(std::memory_order_acquire);
+        if (now_runs >= 3 && now_runs == last) {
+            if (++stable >= 8) break;
+        } else {
+            stable = 0;
+        }
+        last = now_runs;
+        std::this_thread::sleep_for(20ms);
+    }
+    const int fired = runs.load(std::memory_order_acquire);
+    INFRA_CHECK(fired == 3);
+    std::this_thread::sleep_for(120ms);
+    INFRA_CHECK(runs.load(std::memory_order_acquire) == 3);
+    auto rejected = timer->ArmAfter(0ms, [] {});
+    INFRA_CHECK(!rejected && rejected.error().code == infra::Errc::cancelled);
+    INFRA_CHECK(reclaimed.load(std::memory_order_acquire) >= 1);
+    timer->Cancel();
+    std::atomic<int> after{0};
+    INFRA_CHECK(timer->ArmAfter(0ms, [&] { after.store(1, std::memory_order_release); }));
+    INFRA_CHECK(WaitUntil(after, 1, 1s));
     INFRA_CHECK(service.Shutdown());
 }
 
@@ -249,79 +375,19 @@ void TestManyShortTimersAndPeriodicRearm() {
     INFRA_CHECK(WaitUntil(periodic, 50, 2s));
     INFRA_CHECK(service.Shutdown());
 }
-
-void TestQueueFullKeepsPreviousArm() {
-    Service::Options options;
-    options.tick = 1ms;
-    options.queue_capacity = 2;
-    Service service(std::move(options));
-    std::latch entered(1);
-    std::latch release(1);
-    std::atomic<int> fired_a{0};
-    std::atomic<int> fired_b{0};
-    auto blocking = service.CreateTimer();
-    struct ReleaseGuard {
-        std::latch& release;
-        bool armed{true};
-        ~ReleaseGuard() {
-            if (armed) release.count_down();
-        }
-    } guard{release};
-    INFRA_CHECK(blocking.ArmAfter(0ms, [&] {
-        entered.count_down();
-        release.wait();
-    }));
-    entered.wait();
-
-    auto kept = service.CreateTimer();
-    bool kept_ok = false;
-    int accepted = 0;
-    std::vector<Service::Timer> held;
-    bool rearm_ok = false;
-    bool have_rearm_code = false;
-    infra::Errc rearm_code = infra::Errc::queue_full;
-    kept_ok = static_cast<bool>(kept.ArmAfter(0ms, [&] {
-        fired_a.fetch_add(1, std::memory_order_release);
-    }));
-    if (kept_ok) ++accepted;
-    for (int i = 0; i < 4; ++i) {
-        auto timer = service.CreateTimer();
-        auto status = timer.ArmAfter(0ms, [&] { fired_a.fetch_add(1, std::memory_order_relaxed); });
-        if (status) ++accepted;
-        held.push_back(std::move(timer));
-    }
-    auto rearm = kept.ArmAfter(0ms, [&] { fired_b.fetch_add(1, std::memory_order_release); });
-    rearm_ok = static_cast<bool>(rearm);
-    if (!rearm) {
-        rearm_code = rearm.error().code;
-        have_rearm_code = true;
-    }
-
-    guard.armed = false;
-    release.count_down();
-    const bool a_done = WaitUntil(fired_a, accepted, 2s);
-    std::this_thread::sleep_for(50ms);
-    const int b = fired_b.load(std::memory_order_acquire);
-    INFRA_CHECK(kept_ok);
-    INFRA_CHECK(!rearm_ok);
-    INFRA_CHECK(have_rearm_code);
-    INFRA_CHECK(rearm_code == infra::Errc::queue_full);
-    INFRA_CHECK(accepted == 2);
-    INFRA_CHECK(a_done);
-    INFRA_CHECK(b == 0);
-    INFRA_CHECK(service.Shutdown());
-}
 } // namespace
 
 int main() {
     try {
         TestOrderingCancelAndShutdown();
         TestDestructorCancelsAndProducers();
-        TestQueueFullWhileDriverBlocked();
+        TestQueueFullBurst();
         TestInvalidDelayAndMove();
         TestHandlerThrowStillFiresNextAndPastDeadline();
         TestManyShortTimersAndPeriodicRearm();
         TestQueueFullKeepsPreviousArm();
+        TestBlockedCallbackDoesNotStallOtherTimers();
+        TestRepeatedUnresponsiveCallbackIsReclaimed();
         std::cout << "infra_timer_service_tests: PASS\n";
         return 0;
     } catch (const std::exception& exception) {

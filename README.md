@@ -21,7 +21,7 @@
 | `infra::compression` | 可插拔压缩 Codec Registry 与输出大小策略 | P2f 已交付；并发注册与共享 Codec 调用已验证 |
 | `infra::encoding` | 有界字节读写、LE 定宽整数、varint、长度前缀与重启式前缀压缩块 | P2i 已交付；ByteWriter 事务性、自引用追加和畸形 Block 验证已覆盖 |
 | `infra::time` | 四层 256 槽分层时间轮，线程内高频多路定时 | 单线程 O(1) 登记/取消，空转按占用槽跳跃 |
-| `infra::timer_service` | 一个驱动线程加有界 MPSC 命令队列的多生产者定时服务 | 回调在驱动线程执行；队列满返回 queue_full |
+| `infra::timer_service` | 一个驱动线程加回调线程池的多生产者定时服务 | 用户回调不在驱动线程执行；堵住的回调不拖住其它定时器；连续无响应会被回收 |
 
 ## 技术要求
 

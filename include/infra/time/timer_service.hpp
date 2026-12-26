@@ -6,18 +6,23 @@
 // 职责: 用一个驱动线程独占 TimingWheel，通过有界 MPSC 命令队列接收多线程登记和取消。
 // 设计要点:
 //   - 不为每个定时器创建线程、timerfd 或 IOCP 定时器。高频多路超时共享一个时间轮。
-//   - 驱动线程是时间轮的唯一修改者。其它线程只投递可无异常移动的命令。
+//   - 驱动线程只推进时间轮和命令队列，不执行用户回调。用户回调在回调线程上跑。
+//     一条回调堵住时，驱动线程继续触发其它定时器；没有空闲回调线程就在上限内再补一条。
+//   - 同一条定时器的回调连续多次超过 callback_timeout 仍不返回，就取消登记。
+//     之后 Arm 返回 cancelled，直到调用方 Cancel 把句柄收回。永远不返回的那一次无法安全杀掉，
+//     关闭服务时把那条线程分离，避免关不掉。
 //   - Arm 不等待。队列满返回 queue_full，只丢弃这次新回调；已经入队或已在轮上的登记仍会触发。
 //   - 回调直接放在命令里，不额外堆分配。命令可无异常移动，满足 MPSC 约束。
-//   - Cancel/析构会作废尚未开始的回调。非驱动线程会等到驱动线程处理完这次取消；
-//     已经在执行的回调不会被打断，调用在它返回后结束。
-//   - 驱动线程上的 Arm/Cancel 直接操作时间轮，避免自己等待自己的队列。
+//   - Cancel/析构会作废尚未开始的回调。非回调、非驱动线程会等到驱动线程处理完这次取消；
+//     已经在执行的回调不会被打断。
+//   - 驱动线程上的 Arm/Cancel 直接操作时间轮。回调线程上的登记和取消走命令队列。
 //   - 驱动循环和关闭收尾都吞掉意外异常，并仍然发布 stopped、唤醒等待取消的线程。
 //     一个分配失败或回调外的异常不能让驱动线程终止，否则后续定时器再也不触发。
-// 线程安全与生命周期: CreateTimer/Arm/Cancel 可并发。回调只在驱动线程运行。
-//   回调不得调用 Shutdown，也不得析构 TimerService（Shutdown 返回 would_deadlock）。
-//   回调里可以 Arm/Cancel 其它定时器，也可以重新登记自己。回调抛出的异常只计入 FailureCount，
-//   同一次推进里的其它定时器继续触发。
+// 线程安全与生命周期: CreateTimer/Arm/Cancel 可并发。用户回调不在驱动线程上执行，
+//   可以并发，调用方必须自己同步共享状态。回调不得调用 Shutdown，也不得析构 TimerService
+//   （Shutdown 返回 would_deadlock）。回调里可以 Arm/Cancel 其它定时器，也可以重新登记自己。
+//   回调抛出的异常只计入 FailureCount，其它定时器继续触发。error_handler 可能在驱动线程
+//   或回调线程上被调用，必须线程安全。
 //   不承诺硬实时、wait-free，到期粒度仍然是时间轮的一个 tick。
 // ============================================================================
 
@@ -28,6 +33,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
+#include <deque>
 #include <exception>
 #include <functional>
 #include <limits>
@@ -56,6 +62,15 @@ public:
         Duration tick{std::chrono::microseconds(100)};
         std::size_t queue_capacity{4096};
         std::function<void(std::exception_ptr)> error_handler;
+        // 平时保留的回调线程数。某条线程正卡在用户回调里时，其它定时器会改用空闲线程，
+        // 没有空闲线程就再创建，直到 max_callback_threads。
+        std::size_t callback_workers{2};
+        std::size_t max_callback_threads{64};
+        std::size_t callback_queue_capacity{8192};
+        // 单次回调超过此时长记一次无响应。0 表示不判定超时、不回收，但仍隔离到回调线程。
+        Duration callback_timeout{std::chrono::seconds(1)};
+        // 同一条定时器连续超时达到此次数后取消登记。之后 Arm 返回 cancelled，直到 Cancel。
+        std::uint32_t max_slow_callbacks{3};
     };
 
     TimerService();
@@ -77,7 +92,8 @@ public:
         ~Timer();
 
         // delay 相对 Clock::now()，不是时间轮里可能滞后的逻辑时间。
-        // 失败（closed / queue_full / invalid_argument）时回调不运行。
+        // 失败（closed / queue_full / cancelled / invalid_argument）时回调不运行。
+        // cancelled 表示这条定时器因连续无响应已被回收，需要先 Cancel 才能再次登记。
         [[nodiscard]] Status ArmAfter(Duration delay, Callback callback);
         [[nodiscard]] Status ArmAt(TimePoint when, Callback callback);
 
@@ -98,7 +114,8 @@ public:
     [[nodiscard]] Timer CreateTimer();
 
     // 停止驱动线程并丢弃尚未开始的回调。可重复调用。
-    // 在驱动线程（含回调）中调用返回 would_deadlock，且不会开始停止。
+    // 在驱动线程或用户回调里调用返回 would_deadlock，且不会开始停止。
+    // 已经堵在用户回调里的线程不会被强行终止；超过宽限后分离，避免关闭本身被卡住。
     [[nodiscard]] Status Shutdown();
 
     [[nodiscard]] bool OnDriverThread() const noexcept;
@@ -112,6 +129,9 @@ private:
         std::uint64_t published{0};
         std::atomic<bool> armed{false};
         std::atomic<bool> retired{false};
+        std::atomic<bool> quarantined{false};
+        std::atomic<std::uint32_t> slow_strikes{0};
+        std::atomic<std::uint64_t> slate{0};
         std::mutex wait_mu;
         std::condition_variable wait_cv;
         std::uint64_t settled{0};
@@ -151,6 +171,37 @@ private:
     };
 
     struct Impl final : std::enable_shared_from_this<Impl> {
+        struct Invocation {
+            std::shared_ptr<Slot> slot;
+            std::uint64_t epoch{0};
+            Callback callback;
+            std::atomic<std::int64_t> started_ns{-1};
+            std::atomic<std::uint8_t> account{0};
+            std::atomic<bool> finished{false};
+        };
+
+        struct Worker {
+            std::atomic<bool> in_callback{false};
+            std::atomic<bool> exited{false};
+            std::thread thread;
+        };
+
+        struct Lane {
+            std::mutex mu;
+            std::condition_variable cv;
+            std::deque<std::shared_ptr<Invocation>> queue;
+            std::vector<std::shared_ptr<Invocation>> inflight;
+            std::vector<std::shared_ptr<Worker>> workers;
+            std::size_t target{2};
+            std::size_t max_threads{64};
+            std::size_t queue_capacity{8192};
+            Duration timeout{std::chrono::seconds(1)};
+            std::uint32_t max_slow{3};
+            std::size_t live{0};
+            std::size_t idle{0};
+            bool stopping{false};
+        };
+
         explicit Impl(Options options)
             : tick(options.tick),
               handler(std::move(options.error_handler)),
@@ -159,6 +210,28 @@ private:
             if (nanos < std::chrono::microseconds(1)) {
                 throw std::invalid_argument("timer service tick must be at least 1us");
             }
+            if (options.callback_workers == 0) {
+                throw std::invalid_argument("timer callback_workers must be positive");
+            }
+            if (options.max_callback_threads < options.callback_workers) {
+                throw std::invalid_argument(
+                    "timer max_callback_threads must cover callback_workers");
+            }
+            if (options.callback_queue_capacity == 0) {
+                throw std::invalid_argument("timer callback_queue_capacity must be positive");
+            }
+            if (options.max_slow_callbacks == 0) {
+                throw std::invalid_argument("timer max_slow_callbacks must be positive");
+            }
+            if (options.callback_timeout < Duration::zero()) {
+                throw std::invalid_argument("timer callback_timeout must not be negative");
+            }
+            lane.target = options.callback_workers;
+            lane.max_threads = options.max_callback_threads;
+            lane.queue_capacity = options.callback_queue_capacity;
+            lane.timeout = options.callback_timeout;
+            lane.max_slow = options.max_slow_callbacks;
+            lane.workers.reserve(options.max_callback_threads);
         }
 
         Duration tick;
@@ -171,6 +244,7 @@ private:
         std::vector<std::weak_ptr<Slot>> registry;
         std::unordered_map<Slot*, DriverTimer> active;
         std::unique_ptr<TimingWheel<Clock>> wheel;
+        Lane lane;
         std::thread::id driver_id{};
         std::atomic<bool> ready{false};
         std::atomic<bool> stopping{false};
@@ -179,6 +253,7 @@ private:
         bool work{false};
         std::atomic<std::uint64_t> failures{0};
         std::exception_ptr init_error;
+        static thread_local const Impl* callback_owner;
 
         void NoteFailure(std::exception_ptr error) noexcept {
             failures.fetch_add(1, std::memory_order_relaxed);
@@ -189,12 +264,259 @@ private:
             }
         }
 
-        void InvokeIsolated(Callback callback) noexcept {
-            if (!callback) return;
+        [[nodiscard]] bool InCallback() const noexcept { return callback_owner == this; }
+
+        void WakeDriver() {
+            {
+                std::lock_guard lock(mu);
+                work = true;
+            }
+            cv.notify_one();
+        }
+
+        void SpawnWorkerLocked() {
+            auto self = shared_from_this();
+            auto worker = std::make_shared<Worker>();
+            ++lane.live;
             try {
-                callback();
+                worker->thread = std::thread([self, worker] { self->WorkerMain(worker); });
+                lane.workers.push_back(std::move(worker));
+            } catch (...) {
+                --lane.live;
+                throw;
+            }
+        }
+
+        void StartLane() {
+            std::lock_guard lock(lane.mu);
+            for (std::size_t i = 0; i < lane.target; ++i) SpawnWorkerLocked();
+        }
+
+        void WorkerMain(std::shared_ptr<Worker> self_worker) {
+            for (;;) {
+                std::shared_ptr<Invocation> job;
+                {
+                    std::unique_lock lock(lane.mu);
+                    ++lane.idle;
+                    lane.cv.notify_all();
+                    lane.cv.wait(lock, [&] { return lane.stopping || !lane.queue.empty(); });
+                    --lane.idle;
+                    if (lane.queue.empty()) {
+                        --lane.live;
+                        self_worker->exited.store(true, std::memory_order_release);
+                        lane.cv.notify_all();
+                        return;
+                    }
+                    job = std::move(lane.queue.front());
+                    lane.queue.pop_front();
+                }
+                self_worker->in_callback.store(true, std::memory_order_release);
+                RunInvocation(job);
+                self_worker->in_callback.store(false, std::memory_order_release);
+                {
+                    std::lock_guard lock(lane.mu);
+                    if (lane.stopping || (lane.live > lane.target && lane.queue.empty())) {
+                        --lane.live;
+                        self_worker->exited.store(true, std::memory_order_release);
+                        lane.cv.notify_all();
+                        return;
+                    }
+                }
+            }
+        }
+
+        void RunInvocation(const std::shared_ptr<Invocation>& job) noexcept {
+            struct Owner {
+                const Impl* previous;
+                explicit Owner(const Impl* self) : previous(callback_owner) { callback_owner = self; }
+                ~Owner() { callback_owner = previous; }
+            } owner{this};
+            if (job->slot->quarantined.load(std::memory_order_acquire) ||
+                job->slot->epoch.load(std::memory_order_acquire) > job->epoch) {
+                job->finished.store(true, std::memory_order_release);
+                WakeDriver();
+                return;
+            }
+            job->started_ns.store(Clock::now().time_since_epoch().count(), std::memory_order_release);
+            WakeDriver();
+            Callback callback = std::move(job->callback);
+            try {
+                if (callback) callback();
             } catch (...) {
                 NoteFailure(std::current_exception());
+            }
+            job->finished.store(true, std::memory_order_release);
+            WakeDriver();
+        }
+
+        [[nodiscard]] bool SubmitCallback(Callback callback, const std::shared_ptr<Slot>& slot,
+                                          std::uint64_t epoch) {
+            if (!callback) return false;
+            if (slot->quarantined.load(std::memory_order_acquire)) return false;
+            auto job = std::make_shared<Invocation>();
+            job->slot = slot;
+            job->epoch = epoch;
+            job->callback = std::move(callback);
+            bool queued = false;
+            {
+                std::lock_guard lock(lane.mu);
+                if (lane.stopping || lane.queue.size() >= lane.queue_capacity) return false;
+                try {
+                    lane.inflight.push_back(job);
+                    lane.queue.push_back(job);
+                    queued = true;
+                    if (lane.idle == 0 && lane.live < lane.max_threads) SpawnWorkerLocked();
+                } catch (...) {
+                    if (!lane.queue.empty() && lane.queue.back() == job) lane.queue.pop_back();
+                    if (!lane.inflight.empty() && lane.inflight.back() == job) lane.inflight.pop_back();
+                    return false;
+                }
+            }
+            if (queued) lane.cv.notify_one();
+            return queued;
+        }
+
+        void ReapWorkers() {
+            std::vector<std::thread> joined;
+            {
+                std::lock_guard lock(lane.mu);
+                std::vector<std::shared_ptr<Worker>> keep;
+                keep.reserve(lane.workers.size());
+                for (auto& worker : lane.workers) {
+                    if (!worker->exited.load(std::memory_order_acquire)) {
+                        keep.push_back(std::move(worker));
+                        continue;
+                    }
+                    if (worker->thread.joinable()) joined.push_back(std::move(worker->thread));
+                }
+                lane.workers.swap(keep);
+            }
+            for (auto& thread : joined) {
+                if (thread.joinable()) thread.join();
+            }
+        }
+
+        void NoteHealthy(const std::shared_ptr<Invocation>& job) noexcept {
+            std::uint8_t expected = 0;
+            if (!job->account.compare_exchange_strong(expected, 2, std::memory_order_acq_rel)) return;
+            job->slot->slow_strikes.store(0, std::memory_order_relaxed);
+        }
+
+        void Quarantine(const std::shared_ptr<Slot>& slot, std::uint64_t ticket) {
+            if (slot->slate.load(std::memory_order_acquire) != ticket) return;
+            const bool already = slot->quarantined.exchange(true, std::memory_order_acq_rel);
+            if (slot->slate.load(std::memory_order_acquire) != ticket) {
+                slot->quarantined.store(false, std::memory_order_release);
+                return;
+            }
+            Disarm(slot);
+            if (slot->slate.load(std::memory_order_acquire) != ticket) {
+                slot->quarantined.store(false, std::memory_order_release);
+                return;
+            }
+            if (already) return;
+            try {
+                NoteFailure(std::make_exception_ptr(
+                    std::runtime_error("timer reclaimed after unresponsive callbacks")));
+            } catch (...) {
+                failures.fetch_add(1, std::memory_order_relaxed);
+            }
+        }
+
+        void Strike(const std::shared_ptr<Invocation>& job) {
+            std::uint8_t expected = 0;
+            if (!job->account.compare_exchange_strong(expected, 1, std::memory_order_acq_rel)) return;
+            const auto ticket = job->slot->slate.load(std::memory_order_acquire);
+            if (job->slot->quarantined.load(std::memory_order_acquire)) return;
+            const auto strikes = job->slot->slow_strikes.fetch_add(1, std::memory_order_relaxed) + 1;
+            if (job->slot->slate.load(std::memory_order_acquire) != ticket) return;
+            if (strikes >= lane.max_slow) Quarantine(job->slot, ticket);
+        }
+
+        void PollCallbacks(TimePoint now) {
+            ReapWorkers();
+            std::vector<std::shared_ptr<Invocation>> slow;
+            std::vector<std::shared_ptr<Invocation>> healthy;
+            {
+                std::lock_guard lock(lane.mu);
+                std::vector<std::shared_ptr<Invocation>> keep;
+                keep.reserve(lane.inflight.size());
+                const bool timing = lane.timeout > Duration::zero();
+                for (auto& job : lane.inflight) {
+                    const bool done = job->finished.load(std::memory_order_acquire);
+                    const auto started = job->started_ns.load(std::memory_order_acquire);
+                    const bool timed =
+                        timing && started >= 0 &&
+                        now >= TimePoint{Duration{started}} + lane.timeout;
+                    const auto account = job->account.load(std::memory_order_acquire);
+                    if (timed && account == 0) slow.push_back(job);
+                    else if (done && account == 0) healthy.push_back(job);
+                    if (done) continue;
+                    keep.push_back(std::move(job));
+                }
+                lane.inflight.swap(keep);
+            }
+            for (auto& job : healthy) NoteHealthy(job);
+            for (auto& job : slow) Strike(job);
+        }
+
+        [[nodiscard]] std::optional<TimePoint> NextCallbackWake(TimePoint now) {
+            std::lock_guard lock(lane.mu);
+            if (lane.timeout <= Duration::zero()) return std::nullopt;
+            std::optional<TimePoint> best;
+            for (const auto& job : lane.inflight) {
+                if (job->finished.load(std::memory_order_acquire)) return now;
+                if (job->account.load(std::memory_order_acquire) != 0) continue;
+                const auto started = job->started_ns.load(std::memory_order_acquire);
+                if (started < 0) continue;
+                const TimePoint due = TimePoint{Duration{started}} + lane.timeout;
+                if (!best || due < *best) best = due;
+            }
+            return best;
+        }
+
+        void ShutdownLane() noexcept {
+            {
+                std::lock_guard lock(lane.mu);
+                lane.stopping = true;
+                lane.queue.clear();
+            }
+            lane.cv.notify_all();
+            const auto grace = lane.timeout > Duration::zero() ? lane.timeout
+                                                              : Duration{std::chrono::milliseconds(50)};
+            const auto deadline = Clock::now() + grace;
+            for (;;) {
+                bool alive = false;
+                {
+                    std::lock_guard lock(lane.mu);
+                    for (const auto& worker : lane.workers) {
+                        if (!worker->exited.load(std::memory_order_acquire)) alive = true;
+                    }
+                }
+                if (!alive || Clock::now() >= deadline) break;
+                lane.cv.notify_all();
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            ReapWorkers();
+            std::vector<std::thread> abandoned;
+            {
+                std::lock_guard lock(lane.mu);
+                for (auto& worker : lane.workers) {
+                    if (!worker->thread.joinable()) continue;
+                    if (worker->thread.get_id() == std::this_thread::get_id() ||
+                        !worker->exited.load(std::memory_order_acquire)) {
+                        abandoned.push_back(std::move(worker->thread));
+                    } else {
+                        abandoned.push_back(std::move(worker->thread));
+                    }
+                }
+                lane.workers.clear();
+            }
+            for (auto& thread : abandoned) {
+                if (!thread.joinable()) continue;
+                // 仍在用户回调里的线程不能 join，否则回调里等待驱动线程时会把关闭卡死。
+                // 能马上结束的线程在上面的宽限里已经退出，这里剩下的一律分离。
+                thread.detach();
             }
         }
 
@@ -287,6 +609,7 @@ private:
         void ArmOnDriver(const std::shared_ptr<Slot>& slot, std::uint64_t epoch, TimePoint when,
                          Callback callback) {
             if (!wheel || slot->retired.load(std::memory_order_acquire) ||
+                slot->quarantined.load(std::memory_order_acquire) ||
                 slot->epoch.load(std::memory_order_acquire) > epoch) {
                 return;
             }
@@ -306,7 +629,10 @@ private:
                     Callback dropped = std::move(entry.callback);
                     slot->armed.store(false, std::memory_order_release);
                     failures.fetch_add(1, std::memory_order_relaxed);
-                    InvokeIsolated(std::move(dropped));
+                    if (dropped && !SubmitCallback(std::move(dropped), slot, epoch)) {
+                        NoteFailure(std::make_exception_ptr(
+                            std::runtime_error("timer callback was not dispatched")));
+                    }
                     return;
                 }
                 slot->armed.store(true, std::memory_order_release);
@@ -319,24 +645,33 @@ private:
                         dropped = std::move(found->second.callback);
                     }
                 }
-                InvokeIsolated(std::move(dropped));
+                if (dropped && !SubmitCallback(std::move(dropped), slot, epoch)) {
+                    NoteFailure(std::make_exception_ptr(
+                        std::runtime_error("timer callback was not dispatched")));
+                }
             }
         }
 
         void OnFire(const std::shared_ptr<Slot>& slot, std::uint64_t epoch) {
-            if (slot->epoch.load(std::memory_order_acquire) > epoch) {
+            if (slot->quarantined.load(std::memory_order_acquire) ||
+                slot->epoch.load(std::memory_order_acquire) > epoch) {
                 slot->armed.store(false, std::memory_order_release);
                 return;
             }
             Callback callback;
             if (auto found = active.find(slot.get()); found != active.end())
                 callback = std::move(found->second.callback);
-            if (slot->epoch.load(std::memory_order_acquire) > epoch) {
+            if (slot->epoch.load(std::memory_order_acquire) > epoch ||
+                slot->quarantined.load(std::memory_order_acquire)) {
                 slot->armed.store(false, std::memory_order_release);
                 return;
             }
             slot->armed.store(false, std::memory_order_release);
-            if (callback) callback();
+            if (!callback) return;
+            if (!SubmitCallback(std::move(callback), slot, epoch)) {
+                NoteFailure(std::make_exception_ptr(
+                    std::runtime_error("timer callback was not dispatched")));
+            }
         }
 
         void RetireOnDriver(const std::shared_ptr<Slot>& slot, std::uint64_t epoch) {
@@ -358,7 +693,11 @@ private:
                 Settle(cmd.slot, cmd.epoch);
             } catch (...) {
                 NoteFailure(std::current_exception());
-                InvokeIsolated(std::move(cmd.callback));
+                if (cmd.callback && cmd.slot &&
+                    !SubmitCallback(std::move(cmd.callback), cmd.slot, cmd.epoch)) {
+                    NoteFailure(std::make_exception_ptr(
+                        std::runtime_error("timer callback was not dispatched")));
+                }
                 if (cmd.slot) {
                     try {
                         Settle(cmd.slot, cmd.epoch);
@@ -396,8 +735,13 @@ private:
                     NoteFailure(std::move(error));
                 };
                 wheel = std::make_unique<TimingWheel<Clock>>(std::move(wheel_options), Clock::now());
+                StartLane();
             } catch (...) {
                 init_error = std::current_exception();
+                try {
+                    ShutdownLane();
+                } catch (...) {
+                }
                 {
                     std::lock_guard lock(mu);
                     ready.store(true, std::memory_order_release);
@@ -440,28 +784,35 @@ private:
                         }
                     }
                     self->wheel.reset();
+                    self->closed.store(true, std::memory_order_release);
                     self->stopped.store(true, std::memory_order_release);
                     self->NotifySlots();
                     self->cv.notify_all();
+                    self->ShutdownLane();
                 }
             } exit{this};
 
             while (!stopping.load(std::memory_order_acquire)) {
                 try {
-                    Drain();
                     const auto now = Clock::now();
+                    PollCallbacks(now);
+                    Drain();
                     const auto next = wheel->NextDeadline();
                     if (next && *next <= now) {
                         wheel->AdvanceTo(now);
                         continue;
                     }
+                    const auto callback_wake = NextCallbackWake(now);
+                    if (callback_wake && *callback_wake <= now) continue;
                     std::unique_lock lock(mu);
                     if (work || stopping.load(std::memory_order_acquire)) {
                         work = false;
                         continue;
                     }
-                    if (next) {
-                        cv.wait_until(lock, *next, [&] {
+                    std::optional<TimePoint> wake_at = next;
+                    if (callback_wake && (!wake_at || *callback_wake < *wake_at)) wake_at = callback_wake;
+                    if (wake_at) {
+                        cv.wait_until(lock, *wake_at, [&] {
                             return work || stopping.load(std::memory_order_acquire);
                         });
                     } else {
@@ -481,6 +832,8 @@ private:
     std::thread thread_;
     std::mutex join_mu_;
 };
+
+inline thread_local const TimerService::Impl* TimerService::Impl::callback_owner = nullptr;
 
 inline TimerService::Timer::Timer(std::shared_ptr<Impl> impl, std::shared_ptr<Slot> slot) noexcept
     : impl_(std::move(impl)), slot_(std::move(slot)) {}
@@ -545,6 +898,9 @@ inline Status TimerService::Timer::ArmAt(TimePoint when, Callback callback) {
             impl_->stopped.load(std::memory_order_acquire)) {
             return Fail(Errc::closed, "timer service is closed");
         }
+        if (slot_->quarantined.load(std::memory_order_acquire)) {
+            return Fail(Errc::cancelled, "timer reclaimed after unresponsive callbacks");
+        }
         epoch = slot_->published + 1;
         if (impl_->OnDriverThread()) {
             impl_->ArmOnDriver(slot_, epoch, when, std::move(owned));
@@ -571,6 +927,9 @@ inline void TimerService::Timer::Cancel() {
     std::uint64_t epoch = 0;
     {
         std::lock_guard lock(slot_->api_mu);
+        slot_->slate.fetch_add(1, std::memory_order_acq_rel);
+        slot_->slow_strikes.store(0, std::memory_order_relaxed);
+        slot_->quarantined.store(false, std::memory_order_release);
         if (slot_->retired.load(std::memory_order_acquire)) return;
         if (slot_->published == 0 && !slot_->armed.load(std::memory_order_acquire)) return;
         epoch = ++slot_->published;
@@ -609,7 +968,7 @@ inline TimerService::TimerService(Options options)
 
 inline TimerService::~TimerService() {
     if (!impl_) return;
-    if (impl_->OnDriverThread()) {
+    if (impl_->OnDriverThread() || impl_->InCallback()) {
         impl_->stopping.store(true, std::memory_order_release);
         impl_->cv.notify_all();
         if (thread_.joinable()) thread_.detach();
@@ -629,9 +988,9 @@ inline TimerService::Timer TimerService::CreateTimer() {
 
 inline Status TimerService::Shutdown() {
     if (!impl_) return {};
-    if (impl_->OnDriverThread()) {
+    if (impl_->OnDriverThread() || impl_->InCallback()) {
         return Fail(Errc::would_deadlock,
-                    "cannot shut down timer service from its driver thread");
+                    "cannot shut down timer service from its driver or callback thread");
     }
     impl_->stopping.store(true, std::memory_order_release);
     impl_->cv.notify_all();
