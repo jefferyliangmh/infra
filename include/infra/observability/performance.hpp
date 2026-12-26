@@ -14,14 +14,10 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
-#include <bit>
-#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
 #include <utility>
-#include "infra/observability/sharded_metrics.hpp"
-#include "infra/observability/stopwatch.hpp"
 #include "infra/observability/sharded_metrics.hpp"
 #include "infra/observability/stopwatch.hpp"
 
@@ -132,10 +128,6 @@ private:
         while (current < value && !target.compare_exchange_weak(
             current, value, std::memory_order_relaxed, std::memory_order_relaxed)) {}
     }
-    static std::size_t BucketFor(std::uint64_t value) noexcept {
-        return value <= 1 ? 0 : static_cast<std::size_t>(std::bit_width(value) - 1);
-    }
-
 public:
     class Producer final {
     public:

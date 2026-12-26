@@ -29,7 +29,7 @@
 - `sharded_metrics.hpp` 提供通用 `ShardedCounter` 与 `ShardedExponentialHistogram`，默认 64 个 Producer 独立槽，超额 Producer 使用共享 CAS 槽；普通槽为单写者 relaxed 更新，所有累计值饱和并暴露溢出。
 - 指数直方图采用 `bit_width` 定位，采集路径固定数组、无动态分配和边界二分查找；快照提供固定桶数组、count/sum、弱一致标记与共享槽使用标记。
 - 新增独立测试覆盖多 Producer 溢出槽并发计数、固定指数桶边界和快照聚合。
-- 该基础层目前已可独立使用，但 `PerformanceRecorder` 尚未迁移为组合这些类型；迁移前不宣称完成分层目标。
+- `PerformanceRecorder` 已开始组合基础层：operations/bytes/failures 与 submitted/started/completed 使用 `ShardedCounter`；延迟分布使用 `ShardedExponentialHistogram`；RAII 延迟测量使用 `SteadyStopwatch`。专用层仍保留 queue gauge、stage slots、采样策略及快照解释，因为这些属于测量模型而非通用计数原语。
 
 基础层后续审查项：
 
