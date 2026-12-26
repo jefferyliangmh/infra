@@ -88,8 +88,6 @@ struct PerformanceSnapshot final {
 class PerformanceRecorder final {
 private:
     struct alignas(64) Shard final {
-        std::atomic<std::uint64_t> operations{0}, bytes{0}, failures{0};
-        std::atomic<std::uint64_t> submitted{0}, started{0}, completed{0};
         std::atomic<std::uint64_t> queue_depth{0}, in_flight{0};
         std::atomic<std::uint64_t> oldest_queue_age_ns{0};
         std::atomic<std::uint64_t> latency_eligible{0};
@@ -145,13 +143,25 @@ public:
         Producer(Producer&& other) noexcept
             : owner_(std::exchange(other.owner_, nullptr)),
               slot_(other.slot_), sequence_(other.sequence_),
-              histogram_producer_(std::move(other.histogram_producer_)) {}
+              histogram_producer_(std::move(other.histogram_producer_)),
+              operations_producer_(std::move(other.operations_producer_)),
+              bytes_producer_(std::move(other.bytes_producer_)),
+              failures_producer_(std::move(other.failures_producer_)),
+              submitted_producer_(std::move(other.submitted_producer_)),
+              started_producer_(std::move(other.started_producer_)),
+              completed_producer_(std::move(other.completed_producer_)) {}
         Producer& operator=(Producer&& other) noexcept {
             if (this != &other) {
                 owner_ = std::exchange(other.owner_, nullptr);
                 slot_ = other.slot_;
                 sequence_ = other.sequence_;
                 histogram_producer_ = std::move(other.histogram_producer_);
+                operations_producer_ = std::move(other.operations_producer_);
+                bytes_producer_ = std::move(other.bytes_producer_);
+                failures_producer_ = std::move(other.failures_producer_);
+                submitted_producer_ = std::move(other.submitted_producer_);
+                started_producer_ = std::move(other.started_producer_);
+                completed_producer_ = std::move(other.completed_producer_);
             }
             return *this;
         }
@@ -160,22 +170,18 @@ public:
         void RecordOperation(std::uint64_t byte_count = 0,
                              bool success = true) noexcept {
             if (!owner_) return;
-            auto& shard = owner_->shards_[slot_];
-            owner_->Add(shard, shard.operations, 1);
-            owner_->Add(shard, shard.bytes, byte_count);
-            if (!success) owner_->Add(shard, shard.failures, 1);
+            operations_producer_.Increment();
+            bytes_producer_.Increment(byte_count);
+            if (!success) failures_producer_.Increment();
         }
         void RecordSubmitted(std::uint64_t count = 1) noexcept {
-            if (owner_) owner_->Add(owner_->shards_[slot_],
-                                    owner_->shards_[slot_].submitted, count);
+            if (owner_) submitted_producer_.Increment(count);
         }
         void RecordStarted(std::uint64_t count = 1) noexcept {
-            if (owner_) owner_->Add(owner_->shards_[slot_],
-                                    owner_->shards_[slot_].started, count);
+            if (owner_) started_producer_.Increment(count);
         }
         void RecordCompleted(std::uint64_t count = 1) noexcept {
-            if (owner_) owner_->Add(owner_->shards_[slot_],
-                                    owner_->shards_[slot_].completed, count);
+            if (owner_) completed_producer_.Increment(count);
         }
 
         // 记录调用方自定义阶段耗时。stage_id 范围为 [0, kPerformanceStageSlots)；
@@ -230,9 +236,20 @@ public:
     private:
         friend class PerformanceRecorder;
         Producer(PerformanceRecorder* owner, std::size_t slot,
-                 ShardedExponentialHistogram<>::Producer histogram_producer) noexcept
+                 ShardedExponentialHistogram<>::Producer histogram_producer,
+                 ShardedCounter<>::Producer operations,
+                 ShardedCounter<>::Producer bytes,
+                 ShardedCounter<>::Producer failures,
+                 ShardedCounter<>::Producer submitted,
+                 ShardedCounter<>::Producer started,
+                 ShardedCounter<>::Producer completed) noexcept
             : owner_(owner), slot_(slot),
-              histogram_producer_(std::move(histogram_producer)) {}
+              histogram_producer_(std::move(histogram_producer)),
+              operations_producer_(std::move(operations)),
+              bytes_producer_(std::move(bytes)), failures_producer_(std::move(failures)),
+              submitted_producer_(std::move(submitted)),
+              started_producer_(std::move(started)),
+              completed_producer_(std::move(completed)) {}
         [[nodiscard]] bool BeginSample() noexcept {
             if (!owner_) return false;
             auto& shard = owner_->shards_[slot_];
@@ -254,6 +271,12 @@ public:
         std::size_t slot_{0};
         std::uint64_t sequence_{0};
         ShardedExponentialHistogram<>::Producer histogram_producer_{};
+        ShardedCounter<>::Producer operations_producer_{};
+        ShardedCounter<>::Producer bytes_producer_{};
+        ShardedCounter<>::Producer failures_producer_{};
+        ShardedCounter<>::Producer submitted_producer_{};
+        ShardedCounter<>::Producer started_producer_{};
+        ShardedCounter<>::Producer completed_producer_{};
     };
 
     explicit PerformanceRecorder(std::uint32_t sampling_interval = 64) noexcept
@@ -266,11 +289,9 @@ public:
     [[nodiscard]] Producer RegisterProducer() noexcept {
         const auto index = next_slot_.fetch_add(1, std::memory_order_relaxed);
         if (index < kPerformanceProducerSlots)
-            return Producer(this, static_cast<std::size_t>(index),
-                            latency_histogram_.RegisterProducer());
+            return MakeProducer(static_cast<std::size_t>(index));
         overflow_slot_used_.store(true, std::memory_order_relaxed);
-        return Producer(this, kPerformanceProducerSlots,
-                        latency_histogram_.RegisterProducer());
+        return MakeProducer(kPerformanceProducerSlots);
     }
     [[nodiscard]] PerformanceSnapshot Snapshot() const noexcept {
         return TakeSnapshot(false);
@@ -281,6 +302,12 @@ public:
     }
 
 private:
+    [[nodiscard]] Producer MakeProducer(std::size_t slot) noexcept {
+        return Producer(this, slot, latency_histogram_.RegisterProducer(),
+            operations_.RegisterProducer(), bytes_.RegisterProducer(),
+            failures_.RegisterProducer(), submitted_.RegisterProducer(),
+            started_.RegisterProducer(), completed_.RegisterProducer());
+    }
     void Add(Shard& shard, std::atomic<std::uint64_t>& target,
              std::uint64_t amount) noexcept {
         if (amount == 0) return;
@@ -313,12 +340,6 @@ private:
         };
         for (std::uint64_t i = 0; i < count; ++i) {
             const auto& shard = shards_[static_cast<std::size_t>(i)];
-            sum(result.operations, shard.operations.load(std::memory_order_relaxed));
-            sum(result.bytes, shard.bytes.load(std::memory_order_relaxed));
-            sum(result.failures, shard.failures.load(std::memory_order_relaxed));
-            sum(result.submitted, shard.submitted.load(std::memory_order_relaxed));
-            sum(result.started, shard.started.load(std::memory_order_relaxed));
-            sum(result.completed, shard.completed.load(std::memory_order_relaxed));
             sum(result.queue_depth, shard.queue_depth.load(std::memory_order_relaxed));
             sum(result.in_flight, shard.in_flight.load(std::memory_order_relaxed));
             result.oldest_queue_age_ns = (std::max)(result.oldest_queue_age_ns,
@@ -338,6 +359,21 @@ private:
             result.counter_overflow = result.counter_overflow ||
                 shard.overflow.load(std::memory_order_relaxed);
         }
+        const auto operations = operations_.Snapshot();
+        const auto bytes = bytes_.Snapshot();
+        const auto failures = failures_.Snapshot();
+        const auto submitted = submitted_.Snapshot();
+        const auto started = started_.Snapshot();
+        const auto completed = completed_.Snapshot();
+        result.operations = operations.value;
+        result.bytes = bytes.value;
+        result.failures = failures.value;
+        result.submitted = submitted.value;
+        result.started = started.value;
+        result.completed = completed.value;
+        result.counter_overflow = result.counter_overflow || operations.overflow ||
+            bytes.overflow || failures.overflow || submitted.overflow ||
+            started.overflow || completed.overflow;
         const auto latency = latency_histogram_.Snapshot();
         result.latency_samples = latency.count;
         result.latency_total_ns = latency.sum;
@@ -348,6 +384,12 @@ private:
     }
 
     std::array<Shard, kPerformanceProducerSlots + 1> shards_{};
+    ShardedCounter<> operations_{};
+    ShardedCounter<> bytes_{};
+    ShardedCounter<> failures_{};
+    ShardedCounter<> submitted_{};
+    ShardedCounter<> started_{};
+    ShardedCounter<> completed_{};
     ShardedExponentialHistogram<> latency_histogram_{};
     const std::uint32_t sampling_interval_;
     std::atomic<std::uint64_t> next_slot_{0};

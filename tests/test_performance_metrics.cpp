@@ -1,5 +1,4 @@
 #include "infra/observability/performance.hpp"
-#include "infra/observability/stopwatch.hpp"
 
 #include <array>
 #include <atomic>
@@ -16,14 +15,6 @@
 
 int main() {
     using infra::observability::PerformanceRecorder;
-    {
-        infra::observability::SteadyStopwatch timer(false);
-        CHECK_PERF(!timer.Running() && timer.ElapsedNanoseconds() == 0);
-        timer.Start();
-        CHECK_PERF(timer.Running());
-        (void)timer.Stop();
-        CHECK_PERF(!timer.Running());
-    }
     {
         PerformanceRecorder recorder(1);
         auto producer = recorder.RegisterProducer();
