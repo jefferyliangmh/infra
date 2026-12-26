@@ -4,6 +4,7 @@
 #include <iostream>
 #include <limits>
 #include <thread>
+#include <vector>
 #include <utility>
 
 #define CHECK_SHARDED(...) do { \
@@ -48,6 +49,25 @@ int main() {
         b.join();
         const auto snapshot = counter.Snapshot();
         CHECK_SHARDED(snapshot.value == 20000);
+        CHECK_SHARDED(snapshot.shared_overflow_slot_used);
+        CHECK_SHARDED(!snapshot.overflow);
+    }
+
+    // 超额 Producer 轮转到多个有界溢出分片；超过分片数后才发生同片竞争。
+    {
+        ShardedCounter<1, 4> counter;
+        constexpr int kWorkers = 12;
+        std::vector<std::thread> workers;
+        workers.reserve(kWorkers);
+        for (int worker = 0; worker < kWorkers; ++worker) {
+            auto producer = counter.RegisterProducer();
+            workers.emplace_back([producer = std::move(producer)]() mutable {
+                for (int i = 0; i < 10000; ++i) producer.Increment();
+            });
+        }
+        for (auto& worker : workers) worker.join();
+        const auto snapshot = counter.Snapshot();
+        CHECK_SHARDED(snapshot.value == 120000);
         CHECK_SHARDED(snapshot.shared_overflow_slot_used);
         CHECK_SHARDED(!snapshot.overflow);
     }

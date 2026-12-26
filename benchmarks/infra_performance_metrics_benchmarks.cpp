@@ -176,7 +176,7 @@ void RunAuxiliaryBenchmarks() {
     std::cerr << "aux_metric,dimension_count,repeats,median_ns,mad_ns,cv_pct\n";
 
     // 正常路径与共享溢出路径成对比较；所有 Producer 在计时前注册完成。
-    for (const auto thread_count : {1U, 2U, 4U, 8U}) {
+    for (const auto thread_count : {1U, 2U, 4U, 8U, 16U, 32U}) {
         std::vector<double> dedicated_samples;
         std::vector<double> overflow_samples;
         dedicated_samples.reserve(kAuxRepeats);
@@ -186,7 +186,7 @@ void RunAuxiliaryBenchmarks() {
             overflow_samples.push_back(RunCounterScaling(thread_count, true));
         }
         PrintDistribution("counter_dedicated_scaling", thread_count, dedicated_samples);
-        PrintDistribution("counter_overflow_contention", thread_count, overflow_samples);
+        PrintDistribution("counter_overflow_striped", thread_count, overflow_samples);
     }
 
     // 注册成本：计时仅覆盖 RegisterProducer；65 个句柄中的第 65 个进入共享溢出槽。
