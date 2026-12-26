@@ -102,7 +102,7 @@ int main() {
     }
     {
         // 超过独立槽位后使用共享溢出槽；CAS 更新保证多个 overflow producer 不丢计数。
-        PerformanceRecorder recorder(0);
+        PerformanceRecorder recorder(1);
         std::vector<PerformanceRecorder::Producer> producers;
         for (std::size_t i = 0; i < 66; ++i) producers.push_back(recorder.RegisterProducer());
         std::vector<std::thread> workers;
@@ -110,6 +110,7 @@ int main() {
             workers.emplace_back([p = std::move(producers[i])]() mutable {
                 for (int n = 0; n < 5000; ++n) {
                     p.RecordOperation();
+                    p.RecordLatency(100);
                     (void)p.RecordStageDuration(1, 100);
                 }
             });
@@ -117,6 +118,8 @@ int main() {
         for (auto& worker : workers) worker.join();
         const auto final = recorder.SnapshotQuiescent();
         CHECK_PERF(final.operations == 10000);
+        CHECK_PERF(final.latency_eligible == 10000 && final.latency_samples == 10000);
+        CHECK_PERF(final.latency_total_ns == 1000000 && final.latency_buckets[6] == 10000);
         CHECK_PERF(final.stage_calls[1] == 10000);
         CHECK_PERF(final.stage_total_ns[1] == 1000000 && final.stage_max_ns[1] == 100);
         CHECK_PERF(final.overflow_slot_used);
