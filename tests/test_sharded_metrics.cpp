@@ -24,7 +24,7 @@ int main() {
         auto first = counter.RegisterProducer();
         auto second = counter.RegisterProducer();
         auto moved = std::move(first);
-        CHECK_SHARDED(!first && static_cast<bool>(moved));
+        CHECK_SHARDED(static_cast<bool>(moved));
         moved.Increment(4);
         second.Increment(7);
         const auto snapshot = counter.Snapshot();

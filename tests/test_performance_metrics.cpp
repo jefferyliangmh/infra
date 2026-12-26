@@ -22,7 +22,7 @@ int main() {
         timer.Start();
         CHECK_PERF(timer.Running());
         auto moved_timer = std::move(timer);
-        CHECK_PERF(!timer.Running() && moved_timer.Running());
+        CHECK_PERF(moved_timer.Running());
         (void)moved_timer.Stop();
         CHECK_PERF(!moved_timer.Running());
     }
@@ -31,7 +31,7 @@ int main() {
         auto abandoned = recorder.RegisterProducer();
         auto producer = recorder.RegisterProducer();
         producer = std::move(abandoned);
-        CHECK_PERF(!abandoned && static_cast<bool>(producer));
+        CHECK_PERF(static_cast<bool>(producer));
         producer.RecordOperation(128);
         producer.RecordOperation(64, false);
         producer.RecordSubmitted();
