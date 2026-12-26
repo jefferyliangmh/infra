@@ -10,8 +10,8 @@
 #include <cstdint>
 #include <iomanip>
 #include <iostream>
-#include <numeric>
 #include <memory>
+#include <numeric>
 #include <string_view>
 #include <thread>
 #include <utility>
@@ -169,11 +169,11 @@ void RunAuxiliaryBenchmarks() {
         samples.reserve(kAuxRepeats);
         for (std::size_t repeat = 0; repeat < kAuxRepeats; ++repeat) {
             auto recorder = std::make_unique<infra::observability::PerformanceRecorder>(0);
-            std::vector<infra::observability::PerformanceRecorder::Producer> producers;
-            producers.reserve(producer_count);
             const auto begin = Clock::now();
-            for (std::size_t i = 0; i < producer_count; ++i)
-                producers.push_back(recorder->RegisterProducer());
+            for (std::size_t i = 0; i < producer_count; ++i) {
+                auto producer = recorder->RegisterProducer();
+                (void)producer;
+            }
             const auto end = Clock::now();
             samples.push_back(std::chrono::duration<double, std::nano>(
                 end - begin).count() / static_cast<double>(producer_count));
