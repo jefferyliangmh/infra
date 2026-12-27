@@ -10,7 +10,8 @@
 //     一条回调堵住时，驱动线程继续触发其它定时器；没有空闲回调线程就在上限内再补一条。
 //   - 同一条定时器的回调连续多次超过 callback_timeout 仍不返回，就取消登记。
 //     之后 Arm 返回 cancelled，直到调用方 Cancel 把句柄收回。永远不返回的那一次无法安全杀掉。
-//     回调线程在创建时就分离，服务只按存活计数等待，关闭时不会去析构仍 joinable 的 std::thread。
+//     回调线程的 std::thread 只由驱动线程汇合或分离；回调线程自己不销毁它，
+//     否则 libstdc++ 和 MSVC 都会 std::terminate。仍堵在回调里的线程过宽限后分离。
 //   - Arm 不等待。队列满返回 queue_full，只丢弃这次新回调；已经入队或已在轮上的登记仍会触发。
 //   - 回调线程的队列满时，已经到期的回调留在驱动线程上等待空位，不在驱动线程里执行，也不丢掉。
 //     有回调线程返回后会继续投递。关闭时这些尚未开始的回调和命令队列里的一样被丢弃。
@@ -119,8 +120,9 @@ public:
 
     // 停止驱动线程并丢弃尚未开始的回调。可重复调用。
     // 在驱动线程或用户回调里调用返回 would_deadlock，且不会开始停止。
-    // 已经堵在用户回调里的线程不会被强行终止。回调线程创建时已分离；
-    // 关闭最多再等一个 callback_timeout（为 0 时等 50ms），到时返回，不等待那次回调。
+    // 已经堵在用户回调里的线程不会被强行终止。关闭最多再等一个 callback_timeout
+    //（为 0 时等 50ms）。已经返回的回调线程由驱动线程汇合；仍未返回的分离，
+    // 并且不在回调线程上析构 joinable 的 std::thread。
     [[nodiscard]] Status Shutdown();
 
     [[nodiscard]] bool OnDriverThread() const noexcept;
@@ -186,19 +188,24 @@ private:
             std::atomic<bool> finished{false};
         };
 
+        struct CallbackThread {
+            // 离开 WorkerMain 之前置位。驱动线程用它决定汇合还是分离，回调线程不碰 std::thread。
+            std::shared_ptr<std::atomic<bool>> left;
+            std::thread thread;
+        };
+
         struct Lane {
             std::mutex mu;
             std::condition_variable cv;
             std::deque<std::shared_ptr<Invocation>> queue;
             std::vector<std::shared_ptr<Invocation>> inflight;
+            std::vector<CallbackThread> threads;
             std::size_t target{2};
             std::size_t max_threads{64};
             std::size_t queue_capacity{8192};
             Duration timeout{std::chrono::seconds(1)};
             std::uint32_t max_slow{3};
             // 已启动且尚未离开 WorkerMain 的回调线程数。由 mu 保护。
-            // 线程在创建线程上立刻 detach，不把 joinable 的 std::thread 放进本对象：
-            // 回调线程若析构仍 joinable 的 std::thread，libstdc++ 和 MSVC 都会 std::terminate。
             std::size_t live{0};
             std::size_t idle{0};
             bool stopping{false};
@@ -233,6 +240,7 @@ private:
             lane.queue_capacity = options.callback_queue_capacity;
             lane.timeout = options.callback_timeout;
             lane.max_slow = options.max_slow_callbacks;
+            lane.threads.reserve(options.max_callback_threads);
             on_allocate = options.on_allocate;
         }
 
@@ -280,17 +288,32 @@ private:
         }
 
         // 调用方必须已经把 lane.live 加一，且此时不能持有 lane.mu。
-        // 线程对象只存在于这次调用：创建后立刻 detach，避免服务对象里留下 joinable 的 std::thread。
-        // 不能在持有 lane.mu 时创建线程。新线程一上来就要拿这把锁，和 TSan 的 pthread_create
-        // 交接叠在一起时，父线程会等子线程，子线程会等这把锁。
+        // 不能在持有 lane.mu 时创建线程：新线程要拿这把锁，TSan 的 pthread_create 会和它对死。
+        // std::thread 放进 lane.threads，只由驱动线程在 ShutdownLane 里汇合或分离。
         void StartReservedWorker() {
             auto self = shared_from_this();
+            auto left = std::make_shared<std::atomic<bool>>(false);
+            bool started = false;
             try {
-                std::thread spawned([self] { self->WorkerMain(); });
-                spawned.detach();
-            } catch (...) {
+                std::thread spawned([self, left] { self->WorkerMain(*left); });
+                started = true;
+                // push 失败时先 detach，否则局部 std::thread 在展开时析构会 terminate。
+                // 线程已经启动，退休由 WorkerMain 负责，这里不能再减 live。
+                struct ReleaseIfOwned {
+                    std::thread& thread;
+                    bool owned{true};
+                    ~ReleaseIfOwned() {
+                        if (owned && thread.joinable()) thread.detach();
+                    }
+                } release{spawned};
                 std::lock_guard lock(lane.mu);
-                if (lane.live > 0) --lane.live;
+                lane.threads.push_back(CallbackThread{std::move(left), std::move(spawned)});
+                release.owned = false;
+            } catch (...) {
+                if (!started) {
+                    std::lock_guard lock(lane.mu);
+                    if (lane.live > 0) --lane.live;
+                }
                 throw;
             }
         }
@@ -332,25 +355,33 @@ private:
             }
         }
 
-        void WorkerMain() noexcept {
-            // 正常退出路径在持有 lane.mu 时把 live 减掉。异常路径由 guard 补减，避免死锁重复加锁。
+        // 必须在持有 lane.mu 时调用。
+        void RetireWorkerLocked(std::atomic<bool>& left) noexcept {
+            if (lane.live > 0) --lane.live;
+            left.store(true, std::memory_order_release);
+            lane.cv.notify_all();
+        }
+
+        void WorkerMain(std::atomic<bool>& left) noexcept {
+            // 正常退出路径在持有 lane.mu 时退休。异常路径由 guard 补上，且那时锁已经放开。
             bool retired = false;
             struct Guard {
                 Impl* self;
+                std::atomic<bool>& left;
                 bool& retired;
                 ~Guard() noexcept {
                     if (retired) return;
                     try {
                         std::lock_guard lock(self->lane.mu);
-                        if (self->lane.live > 0) --self->lane.live;
-                        self->lane.cv.notify_all();
+                        self->RetireWorkerLocked(left);
                     } catch (...) {
                     }
                 }
-            } guard{this, retired};
+            } guard{this, left, retired};
             try {
                 for (;;) {
                     std::shared_ptr<Invocation> job;
+                    bool stop = false;
                     {
                         std::unique_lock lock(lane.mu);
                         ++lane.idle;
@@ -361,24 +392,25 @@ private:
                         } dec_idle{lane.idle};
                         lane.cv.wait(lock, [&] { return lane.stopping || !lane.queue.empty(); });
                         if (lane.queue.empty()) {
-                            if (lane.live > 0) --lane.live;
+                            RetireWorkerLocked(left);
                             retired = true;
-                            lane.cv.notify_all();
-                            return;
+                            stop = true;
+                        } else {
+                            job = std::move(lane.queue.front());
+                            lane.queue.pop_front();
                         }
-                        job = std::move(lane.queue.front());
-                        lane.queue.pop_front();
                     }
+                    if (stop) return;
                     RunInvocation(job);
                     {
                         std::lock_guard lock(lane.mu);
                         if (lane.stopping || (lane.live > lane.target && lane.queue.empty())) {
-                            if (lane.live > 0) --lane.live;
+                            RetireWorkerLocked(left);
                             retired = true;
-                            lane.cv.notify_all();
-                            return;
+                            stop = true;
                         }
                     }
+                    if (stop) return;
                 }
             } catch (...) {
                 NoteFailure(std::current_exception());
@@ -618,11 +650,34 @@ private:
             for (;;) {
                 {
                     std::lock_guard lock(lane.mu);
-                    if (lane.live == 0) return;
+                    if (lane.live == 0) break;
                 }
-                if (Clock::now() >= deadline) return;
+                if (Clock::now() >= deadline) break;
                 lane.cv.notify_all();
                 std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            std::vector<CallbackThread> mine;
+            {
+                std::lock_guard lock(lane.mu);
+                mine.swap(lane.threads);
+            }
+            std::vector<std::thread> joining;
+            std::vector<std::thread> abandoning;
+            joining.reserve(mine.size());
+            for (auto& worker : mine) {
+                if (!worker.thread.joinable()) continue;
+                // left 在退休时于同一把锁下写入。已经离开 WorkerMain 的可以汇合；
+                // 还堵在用户回调里的不能汇合，否则回调里等待驱动线程会死锁。
+                if (worker.left && worker.left->load(std::memory_order_acquire))
+                    joining.push_back(std::move(worker.thread));
+                else
+                    abandoning.push_back(std::move(worker.thread));
+            }
+            for (auto& thread : joining) {
+                if (thread.joinable()) thread.join();
+            }
+            for (auto& thread : abandoning) {
+                if (thread.joinable()) thread.detach();
             }
         }
 
