@@ -679,6 +679,14 @@ private:
             for (auto& thread : abandoning) {
                 if (thread.joinable()) thread.detach();
             }
+            // 生产构建在 detach 之后析构句柄，这是合法的。GCC/Clang TSan 会把这次析构
+            // 仍看成 joinable 并 std::terminate。TSan 下把句柄留到进程结束。
+#if defined(__SANITIZE_THREAD__)
+            if (!abandoning.empty()) {
+                auto* keep = new std::vector<std::thread>(std::move(abandoning));
+                (void)keep;
+            }
+#endif
         }
 
         [[nodiscard]] bool OnDriverThread() const noexcept {

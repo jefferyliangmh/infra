@@ -21,7 +21,7 @@ project version and tagged as `vX.Y.Z`.
 - Keep a due callback when the callback lane is full instead of dropping it. The driver retries the dispatch when a callback thread frees a slot, and still does not run the callback itself. `Shutdown` drops that not-yet-started callback.
 - A timing-wheel snapshot allocation failure no longer leaves the wheel unable to advance. `AdvanceTo` may throw `bad_alloc`, then a later call continues from the same tick. `Options::on_allocate` is a null production hook for injecting that failure.
 - Publish timer-service shutdown on the driver mutex before waking it. Setting the stop flag outside that mutex can drop the wakeup, so `Shutdown` waits forever.
-- Join callback threads that have already returned, and detach only a callback that is still running. The `std::thread` handle is never destroyed on that callback's thread; doing so calls `std::terminate` on both libstdc++ and MSVC.
+- Join callback threads that have already returned, and detach only a callback that is still running. The `std::thread` handle is never destroyed on that callback's thread; doing so calls `std::terminate` on both libstdc++ and MSVC. ThreadSanitizer also terminates if that detached handle is destroyed immediately, so the handle is kept for the rest of the process only in TSan builds.
 
 ## [0.1.0] - 2026-12-20
 
