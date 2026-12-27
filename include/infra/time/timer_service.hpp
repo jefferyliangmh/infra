@@ -9,8 +9,8 @@
 //   - 驱动线程只推进时间轮和命令队列，不执行用户回调。用户回调在回调线程上跑。
 //     一条回调堵住时，驱动线程继续触发其它定时器；没有空闲回调线程就在上限内再补一条。
 //   - 同一条定时器的回调连续多次超过 callback_timeout 仍不返回，就取消登记。
-//     之后 Arm 返回 cancelled，直到调用方 Cancel 把句柄收回。永远不返回的那一次无法安全杀掉，
-//     关闭服务时把那条线程分离，避免关不掉。
+//     之后 Arm 返回 cancelled，直到调用方 Cancel 把句柄收回。永远不返回的那一次无法安全杀掉。
+//     回调线程在创建时就分离，服务只按存活计数等待，关闭时不会去析构仍 joinable 的 std::thread。
 //   - Arm 不等待。队列满返回 queue_full，只丢弃这次新回调；已经入队或已在轮上的登记仍会触发。
 //   - 回调线程的队列满时，已经到期的回调留在驱动线程上等待空位，不在驱动线程里执行，也不丢掉。
 //     有回调线程返回后会继续投递。关闭时这些尚未开始的回调和命令队列里的一样被丢弃。
@@ -119,7 +119,8 @@ public:
 
     // 停止驱动线程并丢弃尚未开始的回调。可重复调用。
     // 在驱动线程或用户回调里调用返回 would_deadlock，且不会开始停止。
-    // 已经堵在用户回调里的线程不会被强行终止；超过宽限后分离，避免关闭本身被卡住。
+    // 已经堵在用户回调里的线程不会被强行终止。回调线程创建时已分离；
+    // 关闭最多再等一个 callback_timeout（为 0 时等 50ms），到时返回，不等待那次回调。
     [[nodiscard]] Status Shutdown();
 
     [[nodiscard]] bool OnDriverThread() const noexcept;
@@ -185,23 +186,19 @@ private:
             std::atomic<bool> finished{false};
         };
 
-        struct Worker {
-            std::atomic<bool> in_callback{false};
-            std::atomic<bool> exited{false};
-            std::thread thread;
-        };
-
         struct Lane {
             std::mutex mu;
             std::condition_variable cv;
             std::deque<std::shared_ptr<Invocation>> queue;
             std::vector<std::shared_ptr<Invocation>> inflight;
-            std::vector<std::shared_ptr<Worker>> workers;
             std::size_t target{2};
             std::size_t max_threads{64};
             std::size_t queue_capacity{8192};
             Duration timeout{std::chrono::seconds(1)};
             std::uint32_t max_slow{3};
+            // 已启动且尚未离开 WorkerMain 的回调线程数。由 mu 保护。
+            // 线程在创建线程上立刻 detach，不把 joinable 的 std::thread 放进本对象：
+            // 回调线程若析构仍 joinable 的 std::thread，libstdc++ 和 MSVC 都会 std::terminate。
             std::size_t live{0};
             std::size_t idle{0};
             bool stopping{false};
@@ -236,7 +233,6 @@ private:
             lane.queue_capacity = options.callback_queue_capacity;
             lane.timeout = options.callback_timeout;
             lane.max_slow = options.max_slow_callbacks;
-            lane.workers.reserve(options.max_callback_threads);
             on_allocate = options.on_allocate;
         }
 
@@ -283,50 +279,109 @@ private:
             cv.notify_one();
         }
 
-        void SpawnWorkerLocked() {
+        // 调用方必须已经把 lane.live 加一，且此时不能持有 lane.mu。
+        // 线程对象只存在于这次调用：创建后立刻 detach，避免服务对象里留下 joinable 的 std::thread。
+        // 不能在持有 lane.mu 时创建线程。新线程一上来就要拿这把锁，和 TSan 的 pthread_create
+        // 交接叠在一起时，父线程会等子线程，子线程会等这把锁。
+        void StartReservedWorker() {
             auto self = shared_from_this();
-            auto worker = std::make_shared<Worker>();
-            ++lane.live;
             try {
-                worker->thread = std::thread([self, worker] { self->WorkerMain(worker); });
-                lane.workers.push_back(std::move(worker));
+                std::thread spawned([self] { self->WorkerMain(); });
+                spawned.detach();
             } catch (...) {
-                --lane.live;
+                std::lock_guard lock(lane.mu);
+                if (lane.live > 0) --lane.live;
                 throw;
             }
         }
 
         void StartLane() {
-            std::lock_guard lock(lane.mu);
-            for (std::size_t i = 0; i < lane.target; ++i) SpawnWorkerLocked();
+            const std::size_t reserved = lane.target;
+            {
+                std::lock_guard lock(lane.mu);
+                lane.live += reserved;
+            }
+            std::size_t started = 0;
+            try {
+                for (; started < reserved; ++started) StartReservedWorker();
+            } catch (...) {
+                std::lock_guard lock(lane.mu);
+                const std::size_t leftover = reserved - started - 1;
+                if (lane.live >= leftover) lane.live -= leftover;
+                else lane.live = 0;
+                throw;
+            }
         }
 
-        void WorkerMain(std::shared_ptr<Worker> self_worker) {
-            for (;;) {
-                std::shared_ptr<Invocation> job;
-                {
-                    std::unique_lock lock(lane.mu);
-                    ++lane.idle;
-                    lane.cv.notify_all();
-                    lane.cv.wait(lock, [&] { return lane.stopping || !lane.queue.empty(); });
-                    --lane.idle;
-                    if (lane.queue.empty()) {
-                        FinishWorkerLocked(self_worker);
-                        return;
-                    }
-                    job = std::move(lane.queue.front());
-                    lane.queue.pop_front();
+        // 队列里有回调但没有空闲线程时补一条。创建失败只记账，下一轮驱动循环再试。
+        void RepairLane() noexcept {
+            bool spawn = false;
+            {
+                std::lock_guard lock(lane.mu);
+                if (!lane.stopping && lane.idle == 0 && !lane.queue.empty() &&
+                    lane.live < lane.max_threads) {
+                    ++lane.live;
+                    spawn = true;
                 }
-                self_worker->in_callback.store(true, std::memory_order_release);
-                RunInvocation(job);
-                self_worker->in_callback.store(false, std::memory_order_release);
-                {
-                    std::lock_guard lock(lane.mu);
-                    if (lane.stopping || (lane.live > lane.target && lane.queue.empty())) {
-                        FinishWorkerLocked(self_worker);
-                        return;
+            }
+            if (!spawn) return;
+            try {
+                StartReservedWorker();
+            } catch (...) {
+                NoteFailure(std::current_exception());
+            }
+        }
+
+        void WorkerMain() noexcept {
+            // 正常退出路径在持有 lane.mu 时把 live 减掉。异常路径由 guard 补减，避免死锁重复加锁。
+            bool retired = false;
+            struct Guard {
+                Impl* self;
+                bool& retired;
+                ~Guard() noexcept {
+                    if (retired) return;
+                    try {
+                        std::lock_guard lock(self->lane.mu);
+                        if (self->lane.live > 0) --self->lane.live;
+                        self->lane.cv.notify_all();
+                    } catch (...) {
                     }
                 }
+            } guard{this, retired};
+            try {
+                for (;;) {
+                    std::shared_ptr<Invocation> job;
+                    {
+                        std::unique_lock lock(lane.mu);
+                        ++lane.idle;
+                        lane.cv.notify_all();
+                        struct DecIdle {
+                            std::size_t& idle;
+                            ~DecIdle() { --idle; }
+                        } dec_idle{lane.idle};
+                        lane.cv.wait(lock, [&] { return lane.stopping || !lane.queue.empty(); });
+                        if (lane.queue.empty()) {
+                            if (lane.live > 0) --lane.live;
+                            retired = true;
+                            lane.cv.notify_all();
+                            return;
+                        }
+                        job = std::move(lane.queue.front());
+                        lane.queue.pop_front();
+                    }
+                    RunInvocation(job);
+                    {
+                        std::lock_guard lock(lane.mu);
+                        if (lane.stopping || (lane.live > lane.target && lane.queue.empty())) {
+                            if (lane.live > 0) --lane.live;
+                            retired = true;
+                            lane.cv.notify_all();
+                            return;
+                        }
+                    }
+                }
+            } catch (...) {
+                NoteFailure(std::current_exception());
             }
         }
 
@@ -354,26 +409,6 @@ private:
             WakeDriver();
         }
 
-        // 必须在仍持有 lane.mu 时调用。先 detach，再让线程函数返回并释放 Impl。
-        // 否则最后一个 shared_ptr 会在该线程上析构仍 joinable 的 std::thread，
-        // libstdc++ 和 MSVC 都会 std::terminate。
-        void FinishWorkerLocked(const std::shared_ptr<Worker>& self_worker) noexcept {
-            if (lane.live > 0) --lane.live;
-            self_worker->exited.store(true, std::memory_order_release);
-            if (self_worker->thread.joinable()) self_worker->thread.detach();
-            lane.cv.notify_all();
-        }
-
-        void DetachWorkers() noexcept {
-            std::lock_guard lock(lane.mu);
-            lane.stopping = true;
-            for (auto& worker : lane.workers) {
-                if (worker && worker->thread.joinable()) worker->thread.detach();
-            }
-        }
-
-        ~Impl() { DetachWorkers(); }
-
         [[nodiscard]] bool SubmitCallback(Callback& callback, const std::shared_ptr<Slot>& slot,
                                           std::uint64_t epoch) {
             if (!callback) return false;
@@ -386,6 +421,7 @@ private:
             job->slot = slot;
             job->epoch = epoch;
             bool queued = false;
+            bool spawn = false;
             {
                 std::lock_guard lock(lane.mu);
                 if (lane.stopping || lane.queue.size() >= lane.queue_capacity) return false;
@@ -394,12 +430,22 @@ private:
                     lane.inflight.push_back(job);
                     lane.queue.push_back(job);
                     queued = true;
-                    if (lane.idle == 0 && lane.live < lane.max_threads) SpawnWorkerLocked();
+                    if (lane.idle == 0 && lane.live < lane.max_threads) {
+                        ++lane.live;
+                        spawn = true;
+                    }
                 } catch (...) {
                     if (!callback && job->callback) callback = std::move(job->callback);
                     if (!lane.queue.empty() && lane.queue.back() == job) lane.queue.pop_back();
                     if (!lane.inflight.empty() && lane.inflight.back() == job) lane.inflight.pop_back();
                     return false;
+                }
+            }
+            if (spawn) {
+                try {
+                    StartReservedWorker();
+                } catch (...) {
+                    NoteFailure(std::current_exception());
                 }
             }
             if (queued) lane.cv.notify_one();
@@ -481,26 +527,6 @@ private:
             held_.resize(keep);
         }
 
-        void ReapWorkers() {
-            std::vector<std::thread> joined;
-            {
-                std::lock_guard lock(lane.mu);
-                std::vector<std::shared_ptr<Worker>> keep;
-                keep.reserve(lane.workers.size());
-                for (auto& worker : lane.workers) {
-                    if (!worker->exited.load(std::memory_order_acquire)) {
-                        keep.push_back(std::move(worker));
-                        continue;
-                    }
-                    if (worker->thread.joinable()) joined.push_back(std::move(worker->thread));
-                }
-                lane.workers.swap(keep);
-            }
-            for (auto& thread : joined) {
-                if (thread.joinable()) thread.join();
-            }
-        }
-
         void NoteHealthy(const std::shared_ptr<Invocation>& job) noexcept {
             std::uint8_t expected = 0;
             if (!job->account.compare_exchange_strong(expected, 2, std::memory_order_acq_rel)) return;
@@ -539,7 +565,6 @@ private:
         }
 
         void PollCallbacks(TimePoint now) {
-            ReapWorkers();
             std::vector<std::shared_ptr<Invocation>> slow;
             std::vector<std::shared_ptr<Invocation>> healthy;
             {
@@ -591,37 +616,13 @@ private:
                                                               : Duration{std::chrono::milliseconds(50)};
             const auto deadline = Clock::now() + grace;
             for (;;) {
-                bool alive = false;
                 {
                     std::lock_guard lock(lane.mu);
-                    for (const auto& worker : lane.workers) {
-                        if (!worker->exited.load(std::memory_order_acquire)) alive = true;
-                    }
+                    if (lane.live == 0) return;
                 }
-                if (!alive || Clock::now() >= deadline) break;
+                if (Clock::now() >= deadline) return;
                 lane.cv.notify_all();
                 std::this_thread::sleep_for(std::chrono::milliseconds(1));
-            }
-            ReapWorkers();
-            std::vector<std::thread> abandoned;
-            {
-                std::lock_guard lock(lane.mu);
-                for (auto& worker : lane.workers) {
-                    if (!worker->thread.joinable()) continue;
-                    if (worker->thread.get_id() == std::this_thread::get_id() ||
-                        !worker->exited.load(std::memory_order_acquire)) {
-                        abandoned.push_back(std::move(worker->thread));
-                    } else {
-                        abandoned.push_back(std::move(worker->thread));
-                    }
-                }
-                lane.workers.clear();
-            }
-            for (auto& thread : abandoned) {
-                if (!thread.joinable()) continue;
-                // 仍在用户回调里的线程不能 join，否则回调里等待驱动线程时会把关闭卡死。
-                // 能马上结束的线程在上面的宽限里已经退出，这里剩下的一律分离。
-                thread.detach();
             }
         }
 
@@ -899,6 +900,7 @@ private:
 
             while (!stopping.load(std::memory_order_acquire)) {
                 try {
+                    RepairLane();
                     const auto now = Clock::now();
                     PollCallbacks(now);
                     Drain();
@@ -1074,13 +1076,21 @@ inline TimerService::TimerService(Options options)
 
 inline TimerService::~TimerService() {
     if (!impl_) return;
+    // stopping 必须在 mu 下发布。驱动线程在持有 mu 时检查谓词再等待，
+    // 锁外写标志会丢掉这次唤醒，join 永久堵住。TSan 把这个窗口拉得很宽。
     if (impl_->OnDriverThread() || impl_->InCallback()) {
-        impl_->stopping.store(true, std::memory_order_release);
+        {
+            std::lock_guard lock(impl_->mu);
+            impl_->stopping.store(true, std::memory_order_release);
+        }
         impl_->cv.notify_all();
         if (thread_.joinable()) thread_.detach();
         return;
     }
-    impl_->stopping.store(true, std::memory_order_release);
+    {
+        std::lock_guard lock(impl_->mu);
+        impl_->stopping.store(true, std::memory_order_release);
+    }
     impl_->cv.notify_all();
     std::lock_guard lock(join_mu_);
     if (thread_.joinable()) thread_.join();
@@ -1098,7 +1108,10 @@ inline Status TimerService::Shutdown() {
         return Fail(Errc::would_deadlock,
                     "cannot shut down timer service from its driver or callback thread");
     }
-    impl_->stopping.store(true, std::memory_order_release);
+    {
+        std::lock_guard lock(impl_->mu);
+        impl_->stopping.store(true, std::memory_order_release);
+    }
     impl_->cv.notify_all();
     std::lock_guard lock(join_mu_);
     if (thread_.joinable()) thread_.join();

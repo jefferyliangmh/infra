@@ -400,6 +400,33 @@ void TestFaultStormShutsDownCleanly() {
     INFRA_CHECK(handler.load(std::memory_order_acquire) > 0);
 }
 
+void TestDestroyServiceWhileCallbackBlockedDoesNotTerminate() {
+    g_alloc_budget.store(0, std::memory_order_relaxed);
+    for (int i = 0; i < 8; ++i) {
+        auto gate = std::make_shared<Gate>();
+        {
+            Service::Options options;
+            options.tick = 1ms;
+            options.callback_workers = 2;
+            options.max_callback_threads = 2;
+            options.callback_timeout = Service::Duration::zero();
+            Service service(std::move(options));
+            auto blocker = service.CreateTimer();
+            INFRA_CHECK(blocker.ArmAfter(0ms, [gate] {
+                gate->entered.count_down();
+                gate->release.wait();
+                gate->finished.count_down();
+            }));
+            gate->entered.wait();
+            const auto shutdown_at = std::chrono::steady_clock::now();
+            INFRA_CHECK(service.Shutdown());
+            INFRA_CHECK(std::chrono::steady_clock::now() - shutdown_at < 500ms);
+        }
+        gate->release.count_down();
+        gate->finished.wait();
+    }
+}
+
 void TestRepeatedServiceShutdownDoesNotTerminate() {
     g_alloc_budget.store(0, std::memory_order_relaxed);
     for (int i = 0; i < 40; ++i) {
@@ -514,6 +541,7 @@ int main() {
         TestAllocationFailureStillDeliversCallback();
         TestThrowingCallbacksDoNotStopTheService();
         TestZeroTimeoutDoesNotReclaimBlockedTimer();
+        TestDestroyServiceWhileCallbackBlockedDoesNotTerminate();
         TestRepeatedServiceShutdownDoesNotTerminate();
         TestFaultStormShutsDownCleanly();
         TestFaultLoadFinishes();
