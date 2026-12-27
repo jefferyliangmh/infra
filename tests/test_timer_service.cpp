@@ -316,7 +316,7 @@ void TestInvalidDelayAndMove() {
     auto moved = std::move(timer);
     INFRA_CHECK(moved.ArmAfter(0ms, [&] { fired.fetch_add(1, std::memory_order_relaxed); }));
     INFRA_CHECK(WaitUntil(fired, 1, 2s));
-    INFRA_CHECK(!timer.Armed());
+    INFRA_CHECK(!timer.Armed()); // NOLINT(bugprone-use-after-move)
     INFRA_CHECK(service.Shutdown());
 }
 

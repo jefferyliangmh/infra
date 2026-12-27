@@ -311,9 +311,7 @@ private:
                     lane.cv.wait(lock, [&] { return lane.stopping || !lane.queue.empty(); });
                     --lane.idle;
                     if (lane.queue.empty()) {
-                        --lane.live;
-                        self_worker->exited.store(true, std::memory_order_release);
-                        lane.cv.notify_all();
+                        FinishWorkerLocked(self_worker);
                         return;
                     }
                     job = std::move(lane.queue.front());
@@ -325,9 +323,7 @@ private:
                 {
                     std::lock_guard lock(lane.mu);
                     if (lane.stopping || (lane.live > lane.target && lane.queue.empty())) {
-                        --lane.live;
-                        self_worker->exited.store(true, std::memory_order_release);
-                        lane.cv.notify_all();
+                        FinishWorkerLocked(self_worker);
                         return;
                     }
                 }
@@ -357,6 +353,26 @@ private:
             job->finished.store(true, std::memory_order_release);
             WakeDriver();
         }
+
+        // 必须在仍持有 lane.mu 时调用。先 detach，再让线程函数返回并释放 Impl。
+        // 否则最后一个 shared_ptr 会在该线程上析构仍 joinable 的 std::thread，
+        // libstdc++ 和 MSVC 都会 std::terminate。
+        void FinishWorkerLocked(const std::shared_ptr<Worker>& self_worker) noexcept {
+            if (lane.live > 0) --lane.live;
+            self_worker->exited.store(true, std::memory_order_release);
+            if (self_worker->thread.joinable()) self_worker->thread.detach();
+            lane.cv.notify_all();
+        }
+
+        void DetachWorkers() noexcept {
+            std::lock_guard lock(lane.mu);
+            lane.stopping = true;
+            for (auto& worker : lane.workers) {
+                if (worker && worker->thread.joinable()) worker->thread.detach();
+            }
+        }
+
+        ~Impl() { DetachWorkers(); }
 
         [[nodiscard]] bool SubmitCallback(Callback& callback, const std::shared_ptr<Slot>& slot,
                                           std::uint64_t epoch) {
@@ -665,7 +681,8 @@ private:
                 {
                     std::lock_guard lock(admit_mu);
                     if (closed.load(std::memory_order_acquire)) return false;
-                    auto status = queue.TryEmplace(std::move(cmd));
+                    // 队列满时 TryEmplace 不取走 cmd，下一轮重试仍使用它。
+                    auto status = queue.TryEmplace(std::move(cmd)); // NOLINT(bugprone-use-after-move)
                     if (!status) {
                         if (!retry_until_queued) return false;
                     } else {

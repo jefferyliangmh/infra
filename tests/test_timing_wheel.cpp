@@ -208,7 +208,7 @@ void TestMoveHandleAndClosedWheel() {
     auto moved = std::move(timer);
     std::vector<int> fired;
     Require(moved.ArmAt(At(4), [&] { fired.push_back(4); }));
-    INFRA_CHECK(!timer.Armed());
+    INFRA_CHECK(!timer.Armed()); // NOLINT(bugprone-use-after-move)
     INFRA_CHECK(moved.Armed());
     auto replacement = wheel->CreateTimer();
     timer = std::move(replacement);

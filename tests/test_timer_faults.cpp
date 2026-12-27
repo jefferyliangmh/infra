@@ -400,6 +400,27 @@ void TestFaultStormShutsDownCleanly() {
     INFRA_CHECK(handler.load(std::memory_order_acquire) > 0);
 }
 
+void TestRepeatedServiceShutdownDoesNotTerminate() {
+    g_alloc_budget.store(0, std::memory_order_relaxed);
+    for (int i = 0; i < 40; ++i) {
+        Service::Options options;
+        options.tick = 1ms;
+        options.callback_workers = 2;
+        options.callback_timeout = 20ms;
+        Service service(std::move(options));
+        std::atomic<int> fired{0};
+        std::vector<Service::Timer> timers;
+        for (int n = 0; n < 8; ++n) {
+            timers.push_back(service.CreateTimer());
+            INFRA_CHECK(timers.back().ArmAfter(0ms, [&] {
+                fired.fetch_add(1, std::memory_order_relaxed);
+            }));
+        }
+        INFRA_CHECK(WaitUntil(fired, 8, 2s));
+        INFRA_CHECK(service.Shutdown());
+    }
+}
+
 void TestFaultLoadFinishes() {
     g_alloc_budget.store(0, std::memory_order_relaxed);
     constexpr int kWheel = 20000;
@@ -493,6 +514,7 @@ int main() {
         TestAllocationFailureStillDeliversCallback();
         TestThrowingCallbacksDoNotStopTheService();
         TestZeroTimeoutDoesNotReclaimBlockedTimer();
+        TestRepeatedServiceShutdownDoesNotTerminate();
         TestFaultStormShutsDownCleanly();
         TestFaultLoadFinishes();
         std::cout << "infra_timer_fault_tests: PASS\n";
