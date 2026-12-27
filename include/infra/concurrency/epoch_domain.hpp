@@ -8,7 +8,7 @@
 //   - 每个读线程注册独立 Participant；进入最外层 Guard 时发布当前 epoch，退出最外层 Guard 时撤销公告。
 //   - Retire 记录对象所属 epoch 并推进全局 epoch；Collect 只回收早于所有活跃读者 epoch 的条目。
 //   - Synchronize 通过退休一个屏障回调等待 grace period；当前线程仍持有 Guard 时拒绝等待，避免自我死锁。
-// 线程安全与生命周期: Participant 线程亲和，不得跨线程使用；Guard 必须先于被保护对象失效而释放。Disposer 必须 noexcept。该实现不是 lock-free：注册、Retire、Collect 使用互斥锁。
+// 线程安全与生命周期: Participant 线程亲和，不得跨线程使用；Guard 必须先于被保护对象失效而释放。Disposer 必须 noexcept。读侧 Enter/Exit 只做原子发布/撤销、不取域互斥量，因此是无锁的；注册、Retire、Collect、Synchronize 使用互斥锁，故整体不承诺 lock-free 回收。
 // ============================================================================
 
 
@@ -16,7 +16,6 @@
 
 #include <atomic>
 #include <chrono>
-#include <condition_variable>
 #include <concepts>
 #include <cstddef>
 #include <cstdint>
@@ -31,6 +30,19 @@
 #include <type_traits>
 #include <utility>
 #include <vector>
+
+// ThreadSanitizer 注解：QSBR 的"宽限期"是时序同步，TSan 无法从 seq_cst 原子推导出
+// 读者节点访问与写者回收之间的 happens-before，故用 acquire/release 注解显式表达。
+// 读者在退出临界区（Leave）时 release 本域；写者在回收（Collect）前 acquire 本域。
+#if defined(__SANITIZE_THREAD__)
+extern "C" void __tsan_acquire(void* addr);
+extern "C" void __tsan_release(void* addr);
+#define INFRA_TSAN_ACQUIRE(addr) __tsan_acquire(reinterpret_cast<void*>(addr))
+#define INFRA_TSAN_RELEASE(addr) __tsan_release(reinterpret_cast<void*>(addr))
+#else
+#define INFRA_TSAN_ACQUIRE(addr) ((void)0)
+#define INFRA_TSAN_RELEASE(addr) ((void)0)
+#endif
 
 namespace infra::concurrency {
 namespace detail {
@@ -94,7 +106,6 @@ public:
                 retired_.push_back(std::move(item));
                 global_epoch_.store(epoch + 1, std::memory_order_seq_cst);
             }
-            changed_.notify_all();
             (void)Collect();
             return {};
         } catch (const std::bad_alloc&) {
@@ -116,8 +127,10 @@ public:
     }
 
     void Leave(const std::shared_ptr<EpochSlot>& slot) noexcept {
+        // 先发布读侧 release 栅栏（把本线程在临界区内对节点的访问与后续回收建立 happens-before），
+        // 再撤销 epoch 公告。
+        INFRA_TSAN_RELEASE(this);
         slot->announced_epoch.store(0, std::memory_order_seq_cst);
-        changed_.notify_all();
     }
 
     // 扫描活跃 Slot 得到最老读者 epoch，只回收 retirement_epoch 严格小于最老活跃 epoch
@@ -157,6 +170,9 @@ public:
                 retired_.erase(eligible);
             }
 
+            // 回收前发布 acquire 栅栏：与所有已退出临界区的读者（Leave 的 release）建立 happens-before，
+            // 使读者对节点内存的访问先于本回收，从而对 TSan 明确宽限期同步。
+            INFRA_TSAN_ACQUIRE(this);
             try {
                 disposer();
             } catch (...) {
@@ -165,7 +181,6 @@ public:
                 std::terminate();
             }
             ++reclaimed;
-            changed_.notify_all();
         }
         return reclaimed;
     }
@@ -190,12 +205,10 @@ public:
 
 
     [[nodiscard]] std::mutex& Mutex() noexcept { return mutex_; }
-    [[nodiscard]] std::condition_variable& Changed() noexcept { return changed_; }
 
 private:
     std::atomic<std::uint64_t> global_epoch_{1};
     mutable std::mutex mutex_;
-    std::condition_variable changed_;
     std::vector<std::weak_ptr<EpochSlot>> slots_;
     std::deque<RetiredEpoch> retired_;
 };
@@ -302,9 +315,10 @@ private:
         if (std::this_thread::get_id() != owner_ || depth_ == 0)
             std::terminate();
         --depth_;
+        // 只在最外层退出时撤销公告。这里不再调用 Collect：读侧 Enter/Exit 只做原子发布/撤销，
+        // 不触碰域互斥量，因此是无锁的；回收由写侧的 Retire/Collect/Synchronize 与显式 Quiescent 驱动。
         if (depth_ == 0) {
             state_->Leave(slot_);
-            (void)state_->Collect();
         }
     }
 
@@ -378,6 +392,9 @@ public:
         return state_->Pending();
     }
 
+    // 返回域内部状态的稳定身份指针，供外部缓存/比较同一域；仅用于身份比较，不得解引用。
+    [[nodiscard]] const void* StateId() const noexcept { return state_.get(); }
+
     // 等待在调用前已退休的对象全部经过 grace period；无限等待直到所有相关读者静默。
     // 调用线程若自己持有本域 Guard 会返回 would_deadlock。
     [[nodiscard]] Status Synchronize() {
@@ -410,19 +427,16 @@ private:
             });
             if (!queued) return queued;
 
+            // 读侧退出 Guard 只做无锁原子撤销、不驱动 Collect，因此这里不阻塞等待条件变量，
+            // 而是以 yield 退避反复 Collect，直到屏障被回收（completed 置位）或超时。
             while (!completed->load(std::memory_order_acquire)) {
                 (void)Collect();
                 if (completed->load(std::memory_order_acquire)) break;
-                std::unique_lock lock(state_->Mutex());
-                const auto completed_predicate = [&] {
-                    return completed->load(std::memory_order_acquire);
-                };
-                if (deadline == std::chrono::steady_clock::time_point::max()) {
-                    state_->Changed().wait(lock, completed_predicate);
-                } else if (!state_->Changed().wait_until(
-                               lock, deadline, completed_predicate)) {
+                if (deadline != std::chrono::steady_clock::time_point::max() &&
+                    std::chrono::steady_clock::now() >= deadline) {
                     return Fail(Errc::busy, "epoch synchronization timed out");
                 }
+                std::this_thread::yield();
             }
             return {};
         } catch (const std::bad_alloc&) {

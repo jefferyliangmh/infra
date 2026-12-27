@@ -198,7 +198,8 @@ set_target_properties(infra_containers PROPERTIES EXPORT_NAME containers)
 target_include_directories(infra_containers INTERFACE
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
     $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>)
-target_link_libraries(infra_containers INTERFACE Threads::Threads)
+# SkipList 依赖 Epoch/QSBR 延迟回收（infra::concurrency）。
+target_link_libraries(infra_containers INTERFACE infra::concurrency)
 target_compile_features(infra_containers INTERFACE cxx_std_23)
 
 add_library(infra_encoding INTERFACE)
@@ -285,6 +286,7 @@ if(INFRA_BUILD_TESTS)
     infra_add_component_test(infra_filter_tests infra::filter tests/test_bloom_filter.cpp)
     infra_add_component_test(infra_cache_tests infra::cache tests/test_sharded_lru_cache.cpp)
     infra_add_component_test(infra_containers_tests infra::containers tests/test_skip_list.cpp)
+    infra_add_component_test(infra_tsan_stress infra::containers tests/tsan_stress.cpp)
     infra_add_component_test(infra_compression_tests infra::compression tests/test_compression_registry.cpp)
     infra_add_component_test(infra_encoding_tests infra::encoding tests/test_byte_codec.cpp)
     infra_add_component_test(infra_timing_wheel_tests infra::time tests/test_timing_wheel.cpp)
