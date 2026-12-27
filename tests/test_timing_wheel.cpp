@@ -4,12 +4,15 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
+#include <fstream>
 #include <functional>
 #include <iostream>
 #include <iterator>
+#include <limits>
 #include <memory>
 #include <random>
 #include <stdexcept>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -433,6 +436,91 @@ void TestSeededArmCancelOracle() {
     for (std::size_t i = 0; i < expected.size(); ++i) INFRA_CHECK(fired[i] == expected[i].id);
     INFRA_CHECK(wheel.Size() == 0);
 }
+
+std::size_t ResidentKb() {
+#if defined(__linux__)
+    std::ifstream input("/proc/self/status");
+    std::string key;
+    while (input >> key) {
+        if (key == "VmRSS:") {
+            std::size_t kb = 0;
+            input >> kb;
+            return kb;
+        }
+        input.ignore(std::numeric_limits<std::streamsize>::max(), '\n');
+    }
+#else
+    (void)0;
+#endif
+    return 0;
+}
+
+void OnHook(void* arg) {
+    ++*static_cast<std::size_t*>(arg);
+}
+
+void OnHookThrow(void* arg) {
+    ++*static_cast<std::size_t*>(arg);
+    throw std::runtime_error("hook");
+}
+
+void TestFunctionPointerHook() {
+    Wheel wheel(WheelOptions(), At(0));
+    auto timer = wheel.CreateTimer();
+    INFRA_CHECK(!timer.ArmAt(At(1), static_cast<void (*)(void*)>(nullptr), nullptr));
+    std::size_t hits = 0;
+    Require(timer.ArmAt(At(2), &OnHook, &hits));
+    INFRA_CHECK(timer.Armed());
+    timer.Cancel();
+    wheel.AdvanceTo(At(2));
+    INFRA_CHECK(hits == 0);
+    Require(timer.ArmAt(At(3), &OnHookThrow, &hits));
+    auto neighbor = wheel.CreateTimer();
+    std::size_t neighbor_hits = 0;
+    Require(neighbor.ArmAt(At(3), &OnHook, &neighbor_hits));
+    wheel.AdvanceTo(At(3));
+    INFRA_CHECK(hits == 1);
+    INFRA_CHECK(neighbor_hits == 1);
+    INFRA_CHECK(wheel.FailureCount() == 1);
+    std::size_t callbacks = 0;
+    Require(timer.ArmAt(At(4), [&] { ++callbacks; }));
+    wheel.AdvanceTo(At(4));
+    INFRA_CHECK(callbacks == 1);
+    INFRA_CHECK(hits == 1);
+}
+
+// 同一批定时器反复打满再到期。第二轮之后节点来自空闲链，常驻内存不应跟着轮次涨。
+void TestFullLoadReusesNodes() {
+    constexpr int kCount = 100000;
+    Wheel wheel(WheelOptions(), At(0));
+    std::vector<Wheel::Timer> timers;
+    timers.reserve(static_cast<std::size_t>(kCount));
+    for (int i = 0; i < kCount; ++i) timers.push_back(wheel.CreateTimer());
+    std::size_t hits = 0;
+    std::size_t baseline = 0;
+    for (int round = 0; round < 3; ++round) {
+        hits = 0;
+        for (int i = 0; i < kCount; ++i) {
+            Require(timers[static_cast<std::size_t>(i)].ArmAt(
+                At(static_cast<std::uint64_t>(i % 4096)), &OnHook, &hits));
+        }
+        INFRA_CHECK(wheel.Size() == static_cast<std::size_t>(kCount));
+        const auto begin = std::chrono::steady_clock::now();
+        wheel.AdvanceTo(At(4096));
+        const auto elapsed = std::chrono::steady_clock::now() - begin;
+        INFRA_CHECK(elapsed < std::chrono::seconds(15));
+        INFRA_CHECK(hits == static_cast<std::size_t>(kCount));
+        INFRA_CHECK(wheel.Size() == 0);
+        const auto rss = ResidentKb();
+        if (round == 0) baseline = rss;
+        else if (baseline > 0 && rss > baseline) {
+#if !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_THREAD__)
+            INFRA_CHECK(rss - baseline < 16384);
+#endif
+        }
+        std::cout << "wheel_full_load," << kCount << ',' << round << ',' << rss << '\n';
+    }
+}
 } // namespace
 
 int main() {
@@ -452,6 +540,8 @@ int main() {
         TestLongRearmChainResumesWithoutSkipping();
         TestEveryTickMatchesOneShot();
         TestSeededArmCancelOracle();
+        TestFunctionPointerHook();
+        TestFullLoadReusesNodes();
         std::cout << "infra_timing_wheel_tests: PASS\n";
         return 0;
     } catch (const std::exception& exception) {

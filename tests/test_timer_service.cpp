@@ -3,12 +3,15 @@
 
 #include <atomic>
 #include <chrono>
+#include <fstream>
 #include <functional>
 #include <iostream>
 #include <latch>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <stdexcept>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -375,6 +378,113 @@ void TestManyShortTimersAndPeriodicRearm() {
     INFRA_CHECK(WaitUntil(periodic, 50, 2s));
     INFRA_CHECK(service.Shutdown());
 }
+
+std::size_t StatusValue(const char* name) {
+#if defined(__linux__)
+    std::ifstream input("/proc/self/status");
+    std::string key;
+    while (input >> key) {
+        if (key == name) {
+            std::size_t value = 0;
+            input >> value;
+            return value;
+        }
+        input.ignore(std::numeric_limits<std::streamsize>::max(), '\n');
+    }
+#else
+    (void)name;
+#endif
+    return 0;
+}
+
+void TestManyCancelsShareOneWait() {
+    Service::Options options;
+    options.tick = 1ms;
+    options.queue_capacity = 8192;
+    options.callback_workers = 1;
+    options.max_callback_threads = 2;
+    Service service(std::move(options));
+    constexpr int kCount = 2048;
+    constexpr int kWaiters = 8;
+    std::vector<Service::Timer> timers;
+    timers.reserve(kCount);
+    for (int i = 0; i < kCount; ++i) {
+        timers.push_back(service.CreateTimer());
+        INFRA_CHECK(timers.back().ArmAfter(1h, [] {}));
+    }
+    std::vector<std::thread> waiters;
+    waiters.reserve(kWaiters);
+    for (int worker = 0; worker < kWaiters; ++worker) {
+        waiters.emplace_back([&, worker] {
+            for (int i = worker; i < kCount; i += kWaiters)
+                timers[static_cast<std::size_t>(i)].Cancel();
+        });
+    }
+    for (auto& waiter : waiters) waiter.join();
+    for (auto& timer : timers) INFRA_CHECK(!timer.Armed());
+    INFRA_CHECK(service.Shutdown());
+}
+
+// 同一批句柄多轮打满。回调对象复用后，第二轮之后的常驻内存和线程数都不应跟着轮次涨。
+void TestFullLoadReusesCallbacks() {
+    constexpr int kProducers = 4;
+    constexpr int kEach = 2000;
+    constexpr int kTotal = kProducers * kEach;
+    Service::Options options;
+    options.tick = 100us;
+    options.queue_capacity = 8192;
+    options.callback_workers = 2;
+    options.max_callback_threads = 4;
+    options.callback_queue_capacity = 4096;
+    Service service(std::move(options));
+    std::vector<std::vector<Service::Timer>> timers(kProducers);
+    std::atomic<int> fired{0};
+    std::size_t baseline = 0;
+    for (int round = 0; round < 3; ++round) {
+        const int target = (round + 1) * kTotal;
+        std::vector<std::thread> producers;
+        const auto begin = std::chrono::steady_clock::now();
+        for (int producer = 0; producer < kProducers; ++producer) {
+            producers.emplace_back([&, producer] {
+                auto& mine = timers[static_cast<std::size_t>(producer)];
+                if (mine.empty()) {
+                    mine.reserve(kEach);
+                    for (int i = 0; i < kEach; ++i) mine.push_back(service.CreateTimer());
+                }
+                for (auto& timer : mine) {
+                    for (;;) {
+                        auto status = timer.ArmAfter(0ms, [&] {
+                            fired.fetch_add(1, std::memory_order_relaxed);
+                        });
+                        if (status) break;
+                        if (status.error().code != infra::Errc::queue_full)
+                            throw std::runtime_error(status.error().ToString());
+                        std::this_thread::yield();
+                    }
+                }
+            });
+        }
+        for (auto& producer : producers) producer.join();
+        const auto deadline = begin + 30s;
+        while (fired.load(std::memory_order_acquire) < target) {
+            if (std::chrono::steady_clock::now() > deadline)
+                throw std::runtime_error("timer full load timed out");
+            std::this_thread::yield();
+        }
+        const auto rss = StatusValue("VmRSS:");
+        const auto threads = StatusValue("Threads:");
+        if (round == 0) baseline = rss;
+        else if (baseline > 0 && rss > baseline) {
+#if !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_THREAD__)
+            INFRA_CHECK(rss - baseline < 16384);
+#endif
+        }
+        if (threads > 0) INFRA_CHECK(threads < 32);
+        std::cout << "service_full_load," << kTotal << ',' << round << ',' << rss << ','
+                  << threads << '\n';
+    }
+    INFRA_CHECK(service.Shutdown());
+}
 } // namespace
 
 int main() {
@@ -388,6 +498,8 @@ int main() {
         TestQueueFullKeepsPreviousArm();
         TestBlockedCallbackDoesNotStallOtherTimers();
         TestRepeatedUnresponsiveCallbackIsReclaimed();
+        TestManyCancelsShareOneWait();
+        TestFullLoadReusesCallbacks();
         std::cout << "infra_timer_service_tests: PASS\n";
         return 0;
     } catch (const std::exception& exception) {

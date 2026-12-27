@@ -10,6 +10,8 @@
 //   - 推进时用每层占用位图跳到下一只需要到期或下沉的槽，不逐 tick 空转。
 //   - 超过 2^32 个 tick 的截止时间进入有序溢出表，临近视界时再落入轮内。
 //   - 分辨率默认 100 微秒，最小 1 微秒。到期粒度是一个 tick，不承诺硬实时。
+//   - 桶和到期链表的哨兵只有前后指针，不内嵌回调对象。
+//   - 直接登记函数指针和上下文时，节点里不再为这次回调做类型擦除分配。
 // 线程安全与生命周期: 时间轮及其 Timer 都是线程限定的。回调在 AdvanceTo 调用线程执行，
 //   可以登记或取消定时器，但不得销毁时间轮，也不得并发调用同一个轮。
 //   分配失败不丢定时器，也不把推进状态卡住：溢出表插入失败时改到当前 tick；
@@ -79,6 +81,11 @@ public:
 
         [[nodiscard]] Status ArmAt(TimePoint when, Callback callback);
 
+        // 把 hook(arg) 直接记在节点上，登记路径不为回调分配堆内存。
+        // hook 为空返回 invalid_argument。语义和回调版相同，包括取消和改期。
+        [[nodiscard]] Status ArmAfter(Duration delay, void (*hook)(void*), void* arg);
+        [[nodiscard]] Status ArmAt(TimePoint when, void (*hook)(void*), void* arg);
+
         void Cancel() noexcept;
 
         [[nodiscard]] bool Armed() const noexcept;
@@ -87,17 +94,21 @@ public:
         friend class TimingWheel;
         enum class Where : std::uint8_t { none, bucket, due, overflow };
 
-        struct Node final {
+        struct Anchor {
+            Anchor* next{nullptr};
+            Anchor* prev{nullptr};
+        };
+
+        struct Node final : Anchor {
             Callback callback;
-            Node* next{nullptr};
-            Node* prev{nullptr};
+            void (*hook)(void*){nullptr};
+            void* hook_arg{nullptr};
             std::uint64_t deadline_tick{0};
             std::uint64_t order{0};
+            std::uint64_t wave{0};
             int level{0};
             int slot{0};
             Where where{Where::none};
-            std::uint64_t wave{0};
-            bool sentinel{false};
         };
 
         Timer(std::shared_ptr<State> state, Node* node) noexcept;
@@ -128,6 +139,7 @@ public:
 
 private:
     using Node = typename Timer::Node;
+    using Anchor = typename Timer::Anchor;
     using Where = typename Timer::Where;
 
     struct Bits final {
@@ -163,11 +175,10 @@ private:
     };
 
     struct Bucket final {
-        Node head;
+        Anchor head;
         std::uint64_t earliest{0};
         std::uint32_t count{0};
         Bucket() {
-            head.sentinel = true;
             head.next = &head;
             head.prev = &head;
         }
@@ -188,7 +199,6 @@ private:
               logical_now(start),
               error_handler(std::move(options.error_handler)),
               on_allocate(options.on_allocate) {
-            due_head.sentinel = true;
             due_head.next = &due_head;
             due_head.prev = &due_head;
             const auto nanos = std::chrono::duration_cast<std::chrono::nanoseconds>(tick);
@@ -206,7 +216,7 @@ private:
         void (*on_allocate)() = nullptr;
         std::array<std::array<Bucket, kSize>, kLevels> levels{};
         std::array<Bits, kLevels> bits{};
-        Node due_head;
+        Anchor due_head;
         std::vector<Node*> overflow;
         std::deque<Node> nodes;
         Node* free_head{nullptr};
@@ -229,13 +239,15 @@ private:
         [[nodiscard]] Node* AcquireNode() {
             Node* node = free_head;
             if (node != nullptr) {
-                free_head = node->next;
+                free_head = static_cast<Node*>(node->next);
             } else {
                 OnAllocate();
                 nodes.emplace_back();
                 node = &nodes.back();
             }
             node->callback = nullptr;
+            node->hook = nullptr;
+            node->hook_arg = nullptr;
             node->next = nullptr;
             node->prev = nullptr;
             node->deadline_tick = 0;
@@ -244,18 +256,18 @@ private:
             node->slot = 0;
             node->where = Where::none;
             node->wave = 0;
-            node->sentinel = false;
             return node;
         }
 
         void Recycle(Node* node) noexcept {
             node->callback = nullptr;
+            node->hook = nullptr;
+            node->hook_arg = nullptr;
             node->where = Where::none;
             node->prev = nullptr;
             node->deadline_tick = 0;
             node->order = 0;
             node->wave = 0;
-            node->sentinel = false;
             node->next = free_head;
             free_head = node;
         }
@@ -296,8 +308,8 @@ private:
             }
             if (deadline != bucket.earliest) return;
             std::uint64_t earliest = std::numeric_limits<std::uint64_t>::max();
-            for (Node* cursor = bucket.head.next; cursor != &bucket.head; cursor = cursor->next)
-                earliest = std::min(earliest, cursor->deadline_tick);
+            for (Anchor* cursor = bucket.head.next; cursor != &bucket.head; cursor = cursor->next)
+                earliest = std::min(earliest, static_cast<Node*>(cursor)->deadline_tick);
             bucket.earliest = earliest;
         }
 
@@ -325,8 +337,8 @@ private:
         }
 
         void PushDue(Node* node) noexcept {
-            Node* head = &due_head;
-            Node* tail = head->prev;
+            Anchor* head = &due_head;
+            Anchor* tail = head->prev;
             node->next = head;
             node->prev = tail;
             tail->next = node;
@@ -382,8 +394,8 @@ private:
             const unsigned slot = static_cast<unsigned>(
                 (deadline >> static_cast<unsigned>(level * kBits)) & kMask);
             Bucket& bucket = levels[static_cast<std::size_t>(level)][slot];
-            Node* head = &bucket.head;
-            Node* tail = head->prev;
+            Anchor* head = &bucket.head;
+            Anchor* tail = head->prev;
             node->next = head;
             node->prev = tail;
             tail->next = node;
@@ -394,10 +406,13 @@ private:
             NoteLinked(bucket, slot, level, node);
         }
 
-        [[nodiscard]] Status Arm(Node* node, TimePoint when, Callback callback) {
+        [[nodiscard]] Status Arm(Node* node, TimePoint when, Callback callback, void (*hook)(void*),
+                                 void* hook_arg) {
             const bool was_armed = node->where != Where::none;
             Unlink(node);
             node->callback = std::move(callback);
+            node->hook = hook;
+            node->hook_arg = hook_arg;
             node->deadline_tick = TickOf(when);
             node->order = next_order++;
             Schedule(node);
@@ -408,24 +423,29 @@ private:
         void Cancel(Node* node) noexcept {
             if (node->where == Where::none) {
                 node->callback = nullptr;
+                node->hook = nullptr;
+                node->hook_arg = nullptr;
                 return;
             }
             Unlink(node);
             node->callback = nullptr;
+            node->hook = nullptr;
+            node->hook_arg = nullptr;
             if (size > 0) --size;
         }
 
         void Clear() noexcept {
             for (auto& level : levels) {
                 for (auto& bucket : level) {
-                    Node* node = bucket.head.next;
-                    while (node != &bucket.head) {
-                        Node* next = node->next;
+                    for (Anchor* link = bucket.head.next; link != &bucket.head;) {
+                        auto* node = static_cast<Node*>(link);
+                        link = link->next;
                         node->next = nullptr;
                         node->prev = nullptr;
                         node->where = Where::none;
                         node->callback = nullptr;
-                        node = next;
+                        node->hook = nullptr;
+                        node->hook_arg = nullptr;
                     }
                     bucket.head.next = &bucket.head;
                     bucket.head.prev = &bucket.head;
@@ -433,19 +453,23 @@ private:
                     bucket.earliest = 0;
                 }
             }
-            for (Node* node = due_head.next; node != &due_head;) {
-                Node* next = node->next;
+            for (Anchor* link = due_head.next; link != &due_head;) {
+                auto* node = static_cast<Node*>(link);
+                link = link->next;
                 node->next = nullptr;
                 node->prev = nullptr;
                 node->where = Where::none;
                 node->callback = nullptr;
-                node = next;
+                node->hook = nullptr;
+                node->hook_arg = nullptr;
             }
             due_head.next = &due_head;
             due_head.prev = &due_head;
             for (Node* node : overflow) {
                 node->where = Where::none;
                 node->callback = nullptr;
+                node->hook = nullptr;
+                node->hook_arg = nullptr;
                 node->next = nullptr;
                 node->prev = nullptr;
             }
@@ -454,8 +478,7 @@ private:
             size = 0;
         }
 
-        void SpliceOut(Node& sentinel, Node& scratch) noexcept {
-            scratch.sentinel = true;
+        void SpliceOut(Anchor& sentinel, Anchor& scratch) noexcept {
             if (sentinel.next == &sentinel) {
                 scratch.next = &scratch;
                 scratch.prev = &scratch;
@@ -473,13 +496,13 @@ private:
             const unsigned slot = static_cast<unsigned>(tick_index & kMask);
             if (!bits[0].Test(slot)) return;
             Bucket& bucket = levels[0][slot];
-            Node scratch;
+            Anchor scratch;
             SpliceOut(bucket.head, scratch);
             bucket.count = 0;
             bucket.earliest = 0;
             bits[0].Clear(slot);
             while (scratch.next != &scratch) {
-                Node* node = scratch.next;
+                auto* node = static_cast<Node*>(scratch.next);
                 Detach(node);
                 node->where = Where::none;
                 if (node->deadline_tick <= last_tick) PushDue(node);
@@ -492,13 +515,13 @@ private:
             const unsigned slot = static_cast<unsigned>((tick_index >> shift) & kMask);
             if (!bits[static_cast<std::size_t>(level)].Test(slot)) return;
             Bucket& bucket = levels[static_cast<std::size_t>(level)][slot];
-            Node scratch;
+            Anchor scratch;
             SpliceOut(bucket.head, scratch);
             bucket.count = 0;
             bucket.earliest = 0;
             bits[static_cast<std::size_t>(level)].Clear(slot);
             while (scratch.next != &scratch) {
-                Node* node = scratch.next;
+                auto* node = static_cast<Node*>(scratch.next);
                 Detach(node);
                 node->where = Where::none;
                 Schedule(node);
@@ -537,18 +560,19 @@ private:
             std::size_t count = overflow.size();
             for (const auto& level : levels)
                 for (const auto& bucket : level) count += bucket.count;
-            for (Node* node = due_head.next; node != &due_head; node = node->next) ++count;
+            for (Anchor* link = due_head.next; link != &due_head; link = link->next) ++count;
 
             OnAllocate();
             std::vector<Node*> all;
             all.reserve(count);
             for (auto& level : levels) {
                 for (auto& bucket : level) {
-                    for (Node* node = bucket.head.next; node != &bucket.head; node = node->next)
-                        all.push_back(node);
+                    for (Anchor* link = bucket.head.next; link != &bucket.head; link = link->next)
+                        all.push_back(static_cast<Node*>(link));
                 }
             }
-            for (Node* node = due_head.next; node != &due_head; node = node->next) all.push_back(node);
+            for (Anchor* link = due_head.next; link != &due_head; link = link->next)
+                all.push_back(static_cast<Node*>(link));
             for (Node* node : overflow) all.push_back(node);
 
             for (Node* node : all) {
@@ -653,16 +677,22 @@ private:
         // 不会插进本轮，也不会因为 wave 不匹配被永久跳过。
         [[nodiscard]] bool DrainDue() {
             for (int round = 0; round < kMaxDueRounds && due_head.next != &due_head; ++round) {
-                const auto wave = due_head.next->wave;
+                auto* head = static_cast<Node*>(due_head.next);
+                const auto wave = head->wave;
                 if (due_wave <= wave) due_wave = wave + 1;
-                while (due_head.next != &due_head && due_head.next->wave == wave) {
-                    Node* node = due_head.next;
+                while (due_head.next != &due_head && static_cast<Node*>(due_head.next)->wave == wave) {
+                    auto* node = static_cast<Node*>(due_head.next);
                     Unlink(node);
                     if (size > 0) --size;
                     Callback callback = std::move(node->callback);
-                    if (!callback) continue;
+                    void (*hook)(void*) = node->hook;
+                    void* arg = node->hook_arg;
+                    node->hook = nullptr;
+                    node->hook_arg = nullptr;
+                    if (!callback && hook == nullptr) continue;
                     try {
-                        callback();
+                        if (hook != nullptr) hook(arg);
+                        else callback();
                     } catch (...) {
                         ++failures;
                         if (error_handler) {
@@ -773,7 +803,8 @@ private:
             const auto consider = [&](std::uint64_t tick_index) {
                 if (!best || tick_index < *best) best = tick_index;
             };
-            for (Node* node = due_head.next; node != &due_head; node = node->next) {
+            for (Anchor* link = due_head.next; link != &due_head; link = link->next) {
+                auto* node = static_cast<Node*>(link);
                 if (node->where == Where::due) consider(node->deadline_tick);
             }
             for (int level = 0; level < kLevels; ++level) {
@@ -851,7 +882,7 @@ Status TimingWheel<Clock>::Timer::ArmAfter(Duration delay, Callback callback) {
     if (!callback) return Fail(Errc::invalid_argument, "timer callback is empty");
     if (delay < Duration::zero())
         return Fail(Errc::invalid_argument, "timer delay must not be negative");
-    return state_->Arm(node_, state_->logical_now + delay, std::move(callback));
+    return state_->Arm(node_, state_->logical_now + delay, std::move(callback), nullptr, nullptr);
 }
 
 template <class Clock>
@@ -859,7 +890,25 @@ Status TimingWheel<Clock>::Timer::ArmAt(TimePoint when, Callback callback) {
     if (!state_ || state_->dead || node_ == nullptr)
         return Fail(Errc::closed, "timing wheel is closed");
     if (!callback) return Fail(Errc::invalid_argument, "timer callback is empty");
-    return state_->Arm(node_, when, std::move(callback));
+    return state_->Arm(node_, when, std::move(callback), nullptr, nullptr);
+}
+
+template <class Clock>
+Status TimingWheel<Clock>::Timer::ArmAfter(Duration delay, void (*hook)(void*), void* arg) {
+    if (!state_ || state_->dead || node_ == nullptr)
+        return Fail(Errc::closed, "timing wheel is closed");
+    if (hook == nullptr) return Fail(Errc::invalid_argument, "timer callback is empty");
+    if (delay < Duration::zero())
+        return Fail(Errc::invalid_argument, "timer delay must not be negative");
+    return state_->Arm(node_, state_->logical_now + delay, Callback{}, hook, arg);
+}
+
+template <class Clock>
+Status TimingWheel<Clock>::Timer::ArmAt(TimePoint when, void (*hook)(void*), void* arg) {
+    if (!state_ || state_->dead || node_ == nullptr)
+        return Fail(Errc::closed, "timing wheel is closed");
+    if (hook == nullptr) return Fail(Errc::invalid_argument, "timer callback is empty");
+    return state_->Arm(node_, when, Callback{}, hook, arg);
 }
 
 template <class Clock>

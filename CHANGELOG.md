@@ -23,6 +23,10 @@ project version and tagged as `vX.Y.Z`.
 - Publish timer-service shutdown on the driver mutex before waking it. Setting the stop flag outside that mutex can drop the wakeup, so `Shutdown` waits forever.
 - Join callback threads that have already returned, and detach only a callback that is still running. The `std::thread` handle is never destroyed on that callback's thread; doing so calls `std::terminate` on both libstdc++ and MSVC. ThreadSanitizer also terminates if that detached handle is destroyed immediately, so the handle is kept for the rest of the process only in TSan builds.
 
+### Changed
+
+- Cut timer memory and per-fire allocation under a full load. Wheel sentinels are intrusive links, not callback objects, and `ArmAt(when, hook, arg)` stores a function pointer in the node. `TimerService` keeps one shared cancel wait instead of a condition variable per timer, a dense driver table instead of a node map, and a freelist of callback objects. A driver wakeup is notified once until that wake is consumed.
+
 ## [0.1.0] - 2026-12-20
 
 ### Added
