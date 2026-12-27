@@ -218,6 +218,8 @@ private:
             // 已启动且尚未离开 WorkerMain 的回调线程数。由 mu 保护。
             std::size_t live{0};
             std::size_t idle{0};
+            // 正在 pthread_create、尚未把句柄放进 threads 的次数。关闭要等它归零。
+            std::size_t starting{0};
             bool stopping{false};
         };
 
@@ -306,33 +308,59 @@ private:
             cv.notify_one();
         }
 
+        // 先把句柄移到堆上再分离。TSan 会把“分离后立刻析构”看成仍可 join。
+        // 生产构建分离后正常释放；TSan 把堆上的句柄留到进程结束。
+        static void AbandonDetached(std::thread thread) noexcept {
+            if (!thread.joinable()) return;
+            try {
+                auto* heap = new std::thread(std::move(thread));
+                heap->detach();
+#if !defined(__SANITIZE_THREAD__)
+                delete heap;
+#endif
+            } catch (...) {
+                if (thread.joinable()) thread.detach();
+            }
+        }
+
         // 调用方必须已经把 lane.live 加一，且此时不能持有 lane.mu。
         // 不能在持有 lane.mu 时创建线程：新线程要拿这把锁，TSan 的 pthread_create 会和它对死。
         // std::thread 放进 lane.threads，只由驱动线程在 ShutdownLane 里汇合或分离。
+        // 关闭已经开始时，句柄不能再留在 lane.threads 里等析构，否则回调线程会析构到自己。
         void StartReservedWorker() {
+            {
+                std::lock_guard lock(lane.mu);
+                if (lane.stopping) {
+                    if (lane.live > 0) --lane.live;
+                    return;
+                }
+                ++lane.starting;
+            }
             auto self = shared_from_this();
             auto left = std::make_shared<std::atomic<bool>>(false);
             bool started = false;
             try {
                 std::thread spawned([self, left] { self->WorkerMain(*left); });
                 started = true;
-                // push 失败时先 detach，否则局部 std::thread 在展开时析构会 terminate。
-                // 线程已经启动，退休由 WorkerMain 负责，这里不能再减 live。
                 struct ReleaseIfOwned {
                     std::thread& thread;
                     bool owned{true};
                     ~ReleaseIfOwned() {
-                        if (owned && thread.joinable()) thread.detach();
+                        if (owned) AbandonDetached(std::move(thread));
                     }
                 } release{spawned};
                 std::lock_guard lock(lane.mu);
-                lane.threads.push_back(CallbackThread{std::move(left), std::move(spawned)});
-                release.owned = false;
-            } catch (...) {
-                if (!started) {
-                    std::lock_guard lock(lane.mu);
-                    if (lane.live > 0) --lane.live;
+                if (!lane.stopping) {
+                    lane.threads.push_back(CallbackThread{std::move(left), std::move(spawned)});
+                    release.owned = false;
                 }
+                if (lane.starting > 0) --lane.starting;
+                lane.cv.notify_all();
+            } catch (...) {
+                std::lock_guard lock(lane.mu);
+                if (lane.starting > 0) --lane.starting;
+                if (!started && lane.live > 0) --lane.live;
+                lane.cv.notify_all();
                 throw;
             }
         }
@@ -783,46 +811,52 @@ private:
             const auto grace = lane.timeout > Duration::zero() ? lane.timeout
                                                               : Duration{std::chrono::milliseconds(50)};
             const auto deadline = Clock::now() + grace;
+            std::vector<std::thread> abandoning;
             for (;;) {
+                std::vector<CallbackThread> mine;
+                bool starting = false;
+                bool pending = false;
                 {
                     std::lock_guard lock(lane.mu);
-                    if (lane.live == 0) break;
+                    mine.swap(lane.threads);
+                    starting = lane.starting > 0;
+                    pending = lane.live > 0;
                 }
-                if (Clock::now() >= deadline) break;
+                for (auto& worker : mine) {
+                    if (!worker.thread.joinable()) continue;
+                    if (worker.left && worker.left->load(std::memory_order_acquire)) {
+                        try {
+                            worker.thread.join();
+                        } catch (...) {
+                        }
+                    } else {
+                        try {
+                            abandoning.push_back(std::move(worker.thread));
+                        } catch (...) {
+                            AbandonDetached(std::move(worker.thread));
+                        }
+                    }
+                }
+                if (!starting && (!pending || Clock::now() >= deadline)) break;
+                if (Clock::now() >= deadline + std::chrono::milliseconds(50)) break;
                 lane.cv.notify_all();
                 std::this_thread::sleep_for(std::chrono::milliseconds(1));
             }
+            for (auto& thread : abandoning) AbandonDetached(std::move(thread));
+        }
+
+        // 可能在回调线程上执行（它握着最后一个 Impl）。只分离，不汇合，避免析构自己的 joinable 句柄。
+        ~Impl() {
             std::vector<CallbackThread> mine;
-            {
+            try {
                 std::lock_guard lock(lane.mu);
                 mine.swap(lane.threads);
+            } catch (...) {
+                return;
             }
-            std::vector<std::thread> joining;
-            std::vector<std::thread> abandoning;
-            joining.reserve(mine.size());
             for (auto& worker : mine) {
-                if (!worker.thread.joinable()) continue;
-                // left 在退休时于同一把锁下写入。已经离开 WorkerMain 的可以汇合；
-                // 还堵在用户回调里的不能汇合，否则回调里等待驱动线程会死锁。
-                if (worker.left && worker.left->load(std::memory_order_acquire))
-                    joining.push_back(std::move(worker.thread));
-                else
-                    abandoning.push_back(std::move(worker.thread));
+                if (worker.thread.joinable()) AbandonDetached(std::move(worker.thread));
             }
-            for (auto& thread : joining) {
-                if (thread.joinable()) thread.join();
-            }
-            for (auto& thread : abandoning) {
-                if (thread.joinable()) thread.detach();
-            }
-            // 生产构建在 detach 之后析构句柄，这是合法的。GCC/Clang TSan 会把这次析构
-            // 仍看成 joinable 并 std::terminate。TSan 下把句柄留到进程结束。
-#if defined(__SANITIZE_THREAD__)
-            if (!abandoning.empty()) {
-                auto* keep = new std::vector<std::thread>(std::move(abandoning));
-                (void)keep;
-            }
-#endif
         }
 
         [[nodiscard]] bool OnDriverThread() const noexcept {
