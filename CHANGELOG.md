@@ -26,6 +26,7 @@ project version and tagged as `vX.Y.Z`.
 ### Changed
 
 - Cut timer memory and per-fire allocation under a full load. Wheel sentinels are intrusive links, not callback objects, and `ArmAt(when, hook, arg)` stores a function pointer in the node. `TimerService` keeps one shared cancel wait instead of a condition variable per timer, a dense driver table instead of a node map, and a freelist of callback objects. A driver wakeup is notified once until that wake is consumed.
+- Keep a callback thread that is still starting, or still recorded, at shutdown from being destroyed on itself. The driver detaches it; ThreadSanitizer keeps that detached handle for the rest of the process.
 
 ## [0.1.0] - 2026-12-20
 
