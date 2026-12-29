@@ -10,7 +10,7 @@
 
 - 工作线程生命周期：固定保留 `target_workers`，某条线程卡在回调里时在 `max_workers` 以内补线程，空闲多余线程回缩到 `target`。
 - 有界 FIFO 回调队列与回调对象复用：满载反复触发不按次向堆申请。
-- 每次调用的三态观测（started / finished / released），并在 `Poll` 里对每次调用恰好分类一次（healthy / slow）。
+- 每次调用的三态观测（started / finished / released）。`Poll` 只对真正开始执行的调用分类一次：timeout 内完成记为 healthy，超时仍在运行记为 slow。`validate` 返回 false 或抛出的调用记为已跳过，不报 healthy、也不报 slow。timeout 为 0 时不判超时。
 - 安全关闭：汇合已返回的线程、分离仍阻塞的线程，绝不因析构自己的 joinable 句柄而 `terminate`。
 
 池不拥有：
@@ -21,7 +21,7 @@
 ## 接口
 
 - `Options`：`target_workers` / `max_workers` / `queue_capacity` / `timeout` / `error_handler`。`timeout` 为 0 时只隔离、不判超时。
-- `Hooks`：`owner`（`std::weak_ptr<void>`）是所有者保活令牌，池在启动每条工作线程时 lock 一次并捕进线程，使其它钩子以裸指针捕获的所有者在回调执行期间保持存活，同时不产生引用环；`validate(void* owner, std::uint64_t tag)` 在回调线程执行、返回 false 跳过过期调用；`on_healthy(void*)` / `on_slow(void*)` 在 Poll 线程执行、每个调用至多一次；`on_activity()` 在工作线程执行，提示调用方尽快 Poll。全部可选，必须线程安全。
+- `Hooks`：`owner`（`std::weak_ptr<void>`）是所有者保活令牌，池在启动每条工作线程时 lock 一次并捕进线程，使其它钩子以裸指针捕获的所有者在回调执行期间保持存活，同时不产生引用环；`validate(void* owner, std::uint64_t tag)` 在回调线程执行、返回 false 跳过过期调用且不计入 healthy/slow；`on_healthy(void*)` / `on_slow(void*)` 在 Poll 线程执行、每个真正执行过的调用至多一次；`on_activity()` 在工作线程执行，提示调用方尽快 Poll。全部可选，必须线程安全。`validate`、`on_healthy`、`on_slow` 抛出只计入 `FailureCount`，不终止工作线程，也不丢掉同一次 `Poll` 里其余调用的分类。
 - `Submit(Owner, tag, Callback&)`：非阻塞。成功时移动 callback；失败时不消费 callback、不保留 owner，返回 `queue_full` / `closed` / `out_of_memory`，空回调返回 `invalid_argument`。
 - `Poll(now)`：推进超时观测并回收对象，顺带在缺线程时补一条。`NextWake(now)` 返回最早的未完成调用可能超时的时刻，或 `now`（有待回收的已完成调用）。
 - `Shutdown()`：优雅停止，可重复调用。`InCallback()`：当前线程是否正在执行本池的回调。

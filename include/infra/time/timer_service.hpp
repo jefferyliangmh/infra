@@ -645,6 +645,8 @@ private:
                            slot->epoch.load(std::memory_order_acquire) <= tag;
                 };
                 pool_hooks.on_healthy = [](void* owner) {
+                    // 只有真正在时限内跑完的调用会走到这里。被 validate 跳过的调用不是 healthy，
+                    // 不能把这条定时器已经累计的无响应次数清掉。
                     static_cast<Slot*>(owner)->slow_strikes.store(0, std::memory_order_relaxed);
                 };
                 pool_hooks.on_slow = [this](void* owner) {

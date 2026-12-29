@@ -11,15 +11,19 @@
 //     没有空闲线程就再创建，直到 max_workers。空闲回调线程多于目标数时会回缩。
 //   - 有界 FIFO 回调队列。Submit 不等待：队列满返回 queue_full，不消费回调，由调用方决定重试。
 //   - 每次回调执行都带 started/finished/released 三态观测。调用方周期性 Poll 时，池对每个
-//     已完成调用恰好分类一次：在 timeout 内完成记为 healthy，超时仍运行记为 slow，并通过
-//     Hooks 回调上报，由调用方实施策略（例如连续 slow 触发隔离）。timeout 为 0 时不判超时。
+//     真正执行过的调用恰好分类一次：在 timeout 内完成记为 healthy，超时仍运行记为 slow，并通过
+//     Hooks 回调上报，由调用方实施策略（例如连续 slow 触发隔离）。validate 拒绝或抛出的调用
+//     记为已跳过，不报 healthy、也不报 slow，避免一次过期调用把调用方的连续超时计数清零。
+//     timeout 为 0 时不判超时。
 //   - 回调对象在池内复用，满载反复触发不按次向堆申请；命令/回调直接放入 Invocation，不额外分配。
+//     空闲链由独立互斥量保护，多个 Submit 可以并发取出和归还。
 //   - 关闭安全：Shutdown 汇合已经返回的工作线程、在宽限期内分离仍阻塞的线程；析构只分离不汇合，
 //     避免在回调线程上汇合/析构自己的 std::thread 导致 std::terminate。阻塞回调不会被强杀。
 //   - 工作线程启动/结束或回调开始/结束时通过 Hooks::on_activity 通知调用方及时 Poll。
 // 线程安全与生命周期: Submit 可并发（内部互斥量 + 条件变量），Poll/Shutdown 由单一线程调用。
-//   回调在工作线程上并发执行，调用方必须自己同步共享状态。回调抛出的异常只计入 FailureCount
-//   并交给 error_handler，其它回调继续触发。error_handler 可能在驱动线程或回调线程上被调用。
+//   回调在工作线程上并发执行，调用方必须自己同步共享状态。用户回调、validate、on_healthy、
+//   on_slow 抛出的异常只计入 FailureCount 并交给 error_handler，其它回调继续触发；
+//   validate 失败时本次调用不再执行。error_handler 可能在驱动线程或回调线程上被调用。
 //   不承诺硬实时、wait-free。
 // ============================================================================
 
@@ -66,8 +70,10 @@ public:
         std::function<void(std::exception_ptr)> error_handler;
     };
 
-    // 调用方提供的策略钩子，全部可选。除 validate 在回调线程执行外，其余在 Poll 线程执行，
-    // on_activity 在工作线程执行；钩子必须线程安全且不得销毁所属 CallbackPool。
+    // 调用方提供的策略钩子，全部可选。validate 在回调线程、执行前回调；on_healthy / on_slow
+    // 在 Poll 线程；on_activity 在工作线程。钩子必须线程安全，不得销毁所属 CallbackPool。
+    // 钩子抛出的异常记入 FailureCount，不终止工作线程，也不让一次抛出跳过同轮其它调用的分类。
+    // validate 返回 false 或抛出时，本次调用不执行，也不报 healthy / slow。
     struct Hooks final {
         // 所有者保活令牌（弱引用，不持有所有权，避免引用环）。池在启动每条工作线程时 lock 它
         // 并把得到的 shared_ptr 捕进线程可调用对象，使其它钩子以裸指针捕获的所有者在该线程
@@ -128,7 +134,7 @@ struct CallbackPool::State final : std::enable_shared_from_this<State> {
         std::uint64_t tag{0};
         Callback callback;
         std::atomic<std::int64_t> started_ns{-1};
-        // 0 = 未分类，1 = 已按 slow 上报，2 = 已按 healthy 上报。
+        // 0 = 未分类，1 = 已按 slow 上报，2 = 已按 healthy 上报，3 = 已跳过（过期或 validate 失败）。
         std::atomic<std::uint8_t> account{0};
         std::atomic<bool> finished{false};
         std::atomic<bool> released{false};
@@ -167,6 +173,8 @@ struct CallbackPool::State final : std::enable_shared_from_this<State> {
     std::vector<std::shared_ptr<Invocation>> poll_done;
 
     std::atomic<std::uint64_t> failures{0};
+    // 只保护 job_pool。Submit 可并发归还，Poll 也可回收，不能和 mu 嵌套。
+    std::mutex pool_mu;
     static thread_local const State* callback_owner;
 
     explicit State(Options options, Hooks hooks_in)
@@ -363,7 +371,19 @@ struct CallbackPool::State final : std::enable_shared_from_this<State> {
             explicit Owner(const State* self) : previous(callback_owner) { callback_owner = self; }
             ~Owner() { callback_owner = previous; }
         } owner{this};
-        if (hooks.validate && job->owner && !hooks.validate(job->owner.get(), job->tag)) {
+        bool skip = false;
+        if (hooks.validate && job->owner) {
+            try {
+                skip = !hooks.validate(job->owner.get(), job->tag);
+            } catch (...) {
+                // validate 在 noexcept 的工作循环里。抛出必须在这里吃掉，否则 std::terminate。
+                NoteFailure(std::current_exception());
+                skip = true;
+            }
+        }
+        if (skip) {
+            // 没有执行用户回调。不能记成 healthy，否则会清掉调用方按所有者累计的 slow 次数。
+            job->account.store(3, std::memory_order_release);
             job->finished.store(true, std::memory_order_release);
             job->released.store(true, std::memory_order_release);
             WakeOwner();
@@ -383,31 +403,35 @@ struct CallbackPool::State final : std::enable_shared_from_this<State> {
     }
 
     [[nodiscard]] std::shared_ptr<Invocation> AcquireInvocation() {
-        if (!job_pool.empty()) {
-            auto job = std::move(job_pool.back());
-            job_pool.pop_back();
-            job->owner.reset();
-            job->callback = nullptr;
-            job->tag = 0;
-            job->started_ns.store(-1, std::memory_order_relaxed);
-            job->account.store(0, std::memory_order_relaxed);
-            job->finished.store(false, std::memory_order_relaxed);
-            job->released.store(false, std::memory_order_relaxed);
-            return job;
+        {
+            std::lock_guard lock(pool_mu);
+            if (!job_pool.empty()) {
+                auto job = std::move(job_pool.back());
+                job_pool.pop_back();
+                job->owner.reset();
+                job->callback = nullptr;
+                job->tag = 0;
+                job->started_ns.store(-1, std::memory_order_relaxed);
+                job->account.store(0, std::memory_order_relaxed);
+                job->finished.store(false, std::memory_order_relaxed);
+                job->released.store(false, std::memory_order_relaxed);
+                return job;
+            }
         }
         return std::make_shared<Invocation>();
     }
 
-    // 只在 Poll 线程调用。from_worker 时必须先看到回调线程的 release，且自己是最后一个 shared_ptr。
+    // 只在确认没有其它所有者时回收。from_worker 时必须先看到回调线程的 release。
     void RecycleInvocation(std::shared_ptr<Invocation> job, bool from_worker) noexcept {
         if (!job) return;
         if (from_worker && !job->released.load(std::memory_order_acquire)) return;
         if (job.use_count() != 1) return;
-        const std::size_t limit = queue_capacity + max_workers;
-        if (job_pool.size() >= limit) return;
         job->callback = nullptr;
         job->owner.reset();
         try {
+            std::lock_guard lock(pool_mu);
+            const std::size_t limit = queue_capacity + max_workers;
+            if (job_pool.size() >= limit) return;
             job_pool.push_back(std::move(job));
         } catch (...) {
         }
@@ -511,14 +535,23 @@ struct CallbackPool::State final : std::enable_shared_from_this<State> {
         poll_keep.clear();
         for (auto& job : poll_healthy) {
             std::uint8_t expected = 0;
-            if (job->account.compare_exchange_strong(expected, 2, std::memory_order_acq_rel)) {
-                if (hooks.on_healthy) hooks.on_healthy(job->owner.get());
+            if (!job->account.compare_exchange_strong(expected, 2, std::memory_order_acq_rel)) continue;
+            if (!hooks.on_healthy) continue;
+            try {
+                hooks.on_healthy(job->owner ? job->owner.get() : nullptr);
+            } catch (...) {
+                // 已经记成 healthy，不再重试，避免把非幂等钩子调用两次。异常只打断这一次上报。
+                NoteFailure(std::current_exception());
             }
         }
         for (auto& job : poll_slow) {
             std::uint8_t expected = 0;
-            if (job->account.compare_exchange_strong(expected, 1, std::memory_order_acq_rel)) {
-                if (hooks.on_slow) hooks.on_slow(job->owner.get());
+            if (!job->account.compare_exchange_strong(expected, 1, std::memory_order_acq_rel)) continue;
+            if (!hooks.on_slow) continue;
+            try {
+                hooks.on_slow(job->owner ? job->owner.get() : nullptr);
+            } catch (...) {
+                NoteFailure(std::current_exception());
             }
         }
         poll_healthy.clear();

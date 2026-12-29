@@ -9,6 +9,7 @@
 #include <memory>
 #include <stdexcept>
 #include <thread>
+#include <vector>
 
 namespace {
 using Pool = infra::concurrency::CallbackPool;
@@ -176,6 +177,133 @@ void TestCallbackExceptionIsolated() {
     pool.Shutdown();
 }
 
+void TestSkippedInvocationIsNotHealthy() {
+    Pool::Options options;
+    options.target_workers = 1;
+    options.timeout = 15ms;
+    Pool::Hooks hooks;
+    std::atomic<int> healthy{0};
+    std::atomic<int> slow{0};
+    std::atomic<int> ran{0};
+    hooks.validate = [](void*, std::uint64_t tag) { return tag == 1; };
+    hooks.on_healthy = [&](void*) { healthy.fetch_add(1, std::memory_order_relaxed); };
+    hooks.on_slow = [&](void*) { slow.fetch_add(1, std::memory_order_relaxed); };
+    Pool pool(std::move(options), std::move(hooks));
+
+    Pool::Callback skipped = [&] { ran.fetch_add(1, std::memory_order_relaxed); };
+    INFRA_CHECK(pool.Submit(MakeOwner(), 0, skipped));
+    const auto deadline = Pool::Clock::now() + 2s;
+    while (pool.Inflight() != 0 && Pool::Clock::now() < deadline) {
+        pool.Poll(Pool::Clock::now());
+        std::this_thread::sleep_for(2ms);
+    }
+    pool.Poll(Pool::Clock::now());
+    INFRA_CHECK(pool.Inflight() == 0);
+    INFRA_CHECK(ran.load(std::memory_order_acquire) == 0);
+    INFRA_CHECK(healthy.load(std::memory_order_acquire) == 0);
+    INFRA_CHECK(slow.load(std::memory_order_acquire) == 0);
+    pool.Shutdown();
+}
+
+void TestValidateThrowDoesNotTerminate() {
+    Pool::Options options;
+    options.target_workers = 1;
+    options.timeout = Pool::Duration::zero();
+    std::atomic<int> handler{0};
+    options.error_handler = [&](std::exception_ptr) {
+        handler.fetch_add(1, std::memory_order_relaxed);
+    };
+    Pool::Hooks hooks;
+    std::atomic<int> checks{0};
+    hooks.validate = [&](void*, std::uint64_t) -> bool {
+        if (checks.fetch_add(1, std::memory_order_relaxed) == 0)
+            throw std::runtime_error("validate");
+        return true;
+    };
+    Pool pool(std::move(options), std::move(hooks));
+
+    std::atomic<int> ran{0};
+    Pool::Callback boom = [&] { ran.fetch_add(1, std::memory_order_relaxed); };
+    Pool::Callback next = [&] { ran.fetch_add(10, std::memory_order_relaxed); };
+    INFRA_CHECK(pool.Submit(MakeOwner(), 0, boom));
+    INFRA_CHECK(WaitUntil(handler, 1, 2s));
+    INFRA_CHECK(pool.Submit(MakeOwner(), 0, next));
+    INFRA_CHECK(WaitUntil(ran, 10, 2s));
+    INFRA_CHECK(ran.load(std::memory_order_acquire) == 10);
+    INFRA_CHECK(pool.FailureCount() >= 1);
+    pool.Shutdown();
+}
+
+void TestHookThrowDoesNotSkipOtherClassifications() {
+    Pool::Options options;
+    options.target_workers = 2;
+    options.timeout = 20ms;
+    std::atomic<int> healthy{0};
+    std::atomic<int> slow{0};
+    Pool::Hooks hooks;
+    hooks.on_healthy = [&](void*) {
+        healthy.fetch_add(1, std::memory_order_relaxed);
+        throw std::runtime_error("healthy");
+    };
+    hooks.on_slow = [&](void*) {
+        slow.fetch_add(1, std::memory_order_relaxed);
+        throw std::runtime_error("slow");
+    };
+    Pool pool(std::move(options), std::move(hooks));
+
+    auto gate = std::make_shared<std::latch>(1);
+    Pool::Callback fast_a = [] {};
+    Pool::Callback fast_b = [] {};
+    Pool::Callback blocked = [gate] { gate->wait(); };
+    INFRA_CHECK(pool.Submit(MakeOwner(), 0, fast_a));
+    INFRA_CHECK(pool.Submit(MakeOwner(), 0, fast_b));
+    INFRA_CHECK(pool.Submit(MakeOwner(), 0, blocked));
+
+    const auto deadline = Pool::Clock::now() + 2s;
+    while ((healthy.load(std::memory_order_acquire) < 2 || slow.load(std::memory_order_acquire) < 1) &&
+           Pool::Clock::now() < deadline) {
+        pool.Poll(Pool::Clock::now());
+        std::this_thread::sleep_for(5ms);
+    }
+    INFRA_CHECK(healthy.load(std::memory_order_acquire) >= 2);
+    INFRA_CHECK(slow.load(std::memory_order_acquire) >= 1);
+    INFRA_CHECK(pool.FailureCount() >= 2);
+    gate->count_down();
+    pool.Shutdown();
+}
+
+void TestConcurrentSubmitReusesJobs() {
+    Pool::Options options;
+    options.target_workers = 4;
+    options.max_workers = 4;
+    options.queue_capacity = 256;
+    options.timeout = Pool::Duration::zero();
+    Pool pool(std::move(options));
+
+    constexpr int kThreads = 8;
+    constexpr int kEach = 200;
+    std::atomic<int> ran{0};
+    std::vector<std::thread> threads;
+    threads.reserve(kThreads);
+    for (int i = 0; i < kThreads; ++i) {
+        threads.emplace_back([&, i] {
+            for (int n = 0; n < kEach; ++n) {
+                Pool::Callback callback = [&] { ran.fetch_add(1, std::memory_order_relaxed); };
+                for (;;) {
+                    auto status = pool.Submit(MakeOwner(), static_cast<std::uint64_t>(i), callback);
+                    if (status) break;
+                    INFRA_CHECK(status.error().code == infra::Errc::queue_full);
+                    INFRA_CHECK(static_cast<bool>(callback));
+                    std::this_thread::yield();
+                }
+            }
+        });
+    }
+    for (auto& thread : threads) thread.join();
+    INFRA_CHECK(WaitUntil(ran, kThreads * kEach, 5s));
+    pool.Shutdown();
+}
+
 void TestShutdownWhileBlockedDoesNotTerminate() {
     for (int i = 0; i < 4; ++i) {
         auto gate = std::make_shared<std::latch>(1);
@@ -205,6 +333,10 @@ int main() {
         TestBlockedCallbackDoesNotStallOthers();
         TestQueueFullDoesNotConsumeCallback();
         TestCallbackExceptionIsolated();
+        TestSkippedInvocationIsNotHealthy();
+        TestValidateThrowDoesNotTerminate();
+        TestHookThrowDoesNotSkipOtherClassifications();
+        TestConcurrentSubmitReusesJobs();
         TestShutdownWhileBlockedDoesNotTerminate();
         std::cout << "infra_callback_pool_tests: PASS\n";
         return 0;
