@@ -1461,6 +1461,85 @@ void TestEmptyWriteOnEngineThread() {
     INFRA_CHECK(runner.run_ok);
 }
 
+void TestIdleTimeout() {
+    TcpEngineOptions options = Small();
+    options.idle_timeout_ms = 800;
+    struct State {
+        Gate gate;
+        Connection mine{};
+        bool mine_set = false;
+        int mine_closes = 0;
+        Errc mine_code = Errc::internal_error;
+    } state;
+    auto engine = TcpEngine::Create(options);
+    INFRA_CHECK(engine.has_value());
+    Runner runner(std::move(*engine));
+    INFRA_CHECK(static_cast<bool>(runner.engine->SetReadHandler(
+        [](void* user, Connection connection, ByteView bytes) {
+            auto* state = static_cast<State*>(user);
+            std::lock_guard lock(state->gate.mu);
+            if (!bytes.empty() && bytes[0] == std::byte{0x11}) {
+                state->mine = connection;
+                state->mine_set = true;
+                state->gate.received.insert(state->gate.received.end(), bytes.begin(), bytes.end());
+            }
+            state->gate.cv.notify_all();
+        },
+        &state)));
+    INFRA_CHECK(static_cast<bool>(runner.engine->SetCloseHandler(
+        [](void* user, Connection connection, const infra::Error& error) {
+            auto* state = static_cast<State*>(user);
+            std::lock_guard lock(state->gate.mu);
+            if (state->mine_set && connection == state->mine) {
+                ++state->mine_closes;
+                state->mine_code = error.code;
+            }
+            ++state->gate.closes;
+            state->gate.cv.notify_all();
+        },
+        &state)));
+    auto bound = runner.engine->Listen(
+        Loopback(0),
+        [](void* user, Connection) {
+            auto* state = static_cast<State*>(user);
+            std::lock_guard lock(state->gate.mu);
+            ++state->gate.accepts;
+            state->gate.cv.notify_all();
+        },
+        &state);
+    INFRA_CHECK(bound.has_value());
+    runner.Start();
+    const Socket fd = Dial(bound->port);
+    INFRA_CHECK(fd != kInvalid);
+    state.gate.WaitAccepts(1);
+    const std::byte ping{0x11};
+    for (int i = 0; i < 3; ++i) {
+        INFRA_CHECK(SendAll(fd, &ping, 1));
+        std::this_thread::sleep_for(std::chrono::milliseconds(500));
+    }
+    {
+        std::unique_lock lock(state.gate.mu);
+        INFRA_CHECK(state.gate.cv.wait_for(lock, std::chrono::seconds(2), [&] {
+            return state.mine_set && !state.gate.received.empty();
+        }));
+        INFRA_CHECK(state.mine_closes == 0);
+    }
+    {
+        std::unique_lock lock(state.gate.mu);
+        INFRA_CHECK(state.gate.cv.wait_for(lock, std::chrono::seconds(5), [&] {
+            return state.mine_closes >= 1;
+        }));
+    }
+    INFRA_CHECK(state.mine_code == Errc::closed);
+    INFRA_CHECK(state.mine_closes == 1);
+    std::byte buf{};
+    INFRA_CHECK(RecvSome(fd, &buf, 1) == 0);
+    CloseSocket(fd);
+    runner.Stop();
+    INFRA_CHECK(runner.run_ok);
+    INFRA_CHECK(runner.engine->Stats().connections == 0);
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -1488,6 +1567,7 @@ int main(int argc, char** argv) {
         TestNoAllocOnEcho();
         TestListenersReuseAndNodelayOff();
         TestShutdownWriteKeepsRead();
+        TestIdleTimeout();
         TestEmptyWriteOnEngineThread();
         if (const char* fault = g_fault.load()) {
             std::cerr << "callback check failed: " << fault << '\n';

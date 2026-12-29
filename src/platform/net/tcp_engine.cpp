@@ -11,6 +11,7 @@
 // ============================================================================
 
 #include "infra/net/tcp_engine.hpp"
+#include "infra/time/timing_wheel.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -21,8 +22,10 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <memory>
 #include <mutex>
 #include <new>
+#include <optional>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -162,6 +165,13 @@ struct PendingConnect {
     bool live = false;
 };
 
+// 空闲回调的参数必须落在连接槽里。槽位向量在创建后不再扩容，指针保持有效。
+struct IdleHook {
+    void* impl = nullptr;
+    std::uint32_t index = 0;
+    std::uint32_t generation = 0;
+};
+
 struct Conn {
     Socket fd = kInvalidSocket;
     std::uint32_t generation = 1;
@@ -184,6 +194,8 @@ struct Conn {
     std::uint64_t send_user = 0;
     Error close_error{};
     std::vector<Buffer> queue;
+    infra::time::TimingWheel<>::Timer idle_timer;
+    IdleHook idle_hook{};
 };
 
 sockaddr_in ToSockaddr(Ipv4Address address) noexcept {
@@ -230,6 +242,7 @@ struct Ring {
     unsigned local_tail = 0;
     unsigned entered_tail = 0;
     unsigned local_head = 0;
+    bool ext_arg = false;
 
     ~Ring() { Reset(); }
 
@@ -302,6 +315,7 @@ struct Ring {
         entered_tail = local_tail;
         local_head = LoadAcquire(cq_head);
         cq_entries = params.cq_entries;
+        ext_arg = (params.features & IORING_FEAT_EXT_ARG) != 0;
         return {};
     }
 
@@ -327,11 +341,20 @@ struct Ring {
         return (LoadAcquire(sq_flags) & kFlush) != 0;
     }
 
-    [[nodiscard]] int Enter(unsigned wait) noexcept {
+    [[nodiscard]] int Enter(unsigned wait, const __kernel_timespec* timeout = nullptr) noexcept {
         const unsigned submit = PendingSubmit();
-        const unsigned flags = (wait > 0 || submit > 0 || NeedsFlush()) ? IORING_ENTER_GETEVENTS : 0u;
+        unsigned flags = (wait > 0 || submit > 0 || NeedsFlush()) ? IORING_ENTER_GETEVENTS : 0u;
+        io_uring_getevents_arg ext{};
+        void* arg = nullptr;
+        std::size_t arg_sz = 0;
+        if (timeout != nullptr) {
+            ext.ts = reinterpret_cast<std::uint64_t>(timeout);
+            flags |= IORING_ENTER_EXT_ARG;
+            arg = &ext;
+            arg_sz = sizeof(ext);
+        }
         for (;;) {
-            const long rc = syscall(__NR_io_uring_enter, fd, submit, wait, flags, nullptr, 0);
+            const long rc = syscall(__NR_io_uring_enter, fd, submit, wait, flags, arg, arg_sz);
             if (rc >= 0) {
                 entered_tail += static_cast<unsigned>(rc);
                 return static_cast<int>(rc);
@@ -364,6 +387,7 @@ struct TcpEngine::Impl {
     std::vector<std::uint32_t> free_ops;
     std::vector<PendingConnect> pending;
     std::vector<std::byte> read_bytes;
+    std::unique_ptr<infra::time::TimingWheel<>> wheel;
     ReadHandler read_handler = nullptr;
     void* read_user = nullptr;
     CloseHandler close_handler = nullptr;
@@ -561,7 +585,18 @@ struct TcpEngine::Impl {
                 return std::unexpected(buffers.error());
             }
         }
+        if (!impl->ring.ext_arg && request.idle_timeout_ms > 0) {
+            return Fail(Errc::not_supported, "io_uring wait timeout");
+        }
 #endif
+        if (request.idle_timeout_ms > 0) {
+            try {
+                impl->wheel = std::make_unique<infra::time::TimingWheel<>>();
+                for (auto& conn : impl->conns) conn.idle_timer = impl->wheel->CreateTimer();
+            } catch (const std::bad_alloc&) {
+                return Fail(Errc::out_of_memory, "idle timing wheel");
+            }
+        }
         return impl;
     }
 
@@ -677,6 +712,7 @@ struct TcpEngine::Impl {
     void Finish(std::uint32_t index) {
         Conn& conn = conns[index];
         if (!conn.used || conn.close_notified || conn.recv_inflight || conn.send_inflight) return;
+        CancelIdle(conn);
         conn.close_notified = true;
         conn.used = false;
         conn.want_recv = false;
@@ -697,6 +733,7 @@ struct TcpEngine::Impl {
         Conn& conn = conns[index];
         if (!conn.used || conn.closing) return;
         conn.closing = true;
+        CancelIdle(conn);
         conn.want_recv = false;
         conn.close_error = std::move(error);
         if (conn.recv_inflight && !conn.recv_cancel) CancelUser(conn.recv_user, conn.recv_cancel);
@@ -752,6 +789,52 @@ struct TcpEngine::Impl {
             return;
         }
         if (!conns[index].closing && conns[index].want_recv) PostRecv(index);
+        ArmIdle(index);
+    }
+
+    static void OnIdleFired(void* arg) {
+        const auto* hook = static_cast<const IdleHook*>(arg);
+        if (hook == nullptr || hook->impl == nullptr) return;
+        static_cast<TcpEngine::Impl*>(hook->impl)->HandleIdle(hook->index, hook->generation);
+    }
+
+    void HandleIdle(std::uint32_t index, std::uint32_t generation) {
+        if (index >= conns.size() || draining) return;
+        Conn& conn = conns[index];
+        if (!conn.used || conn.closing || conn.generation != generation) return;
+        BeginClose(index, Error{Errc::closed, "idle timeout"});
+    }
+
+    void ArmIdle(std::uint32_t index) {
+        if (wheel == nullptr) return;
+        Conn& conn = conns[index];
+        if (!conn.used || conn.closing || draining) return;
+        conn.idle_hook.impl = this;
+        conn.idle_hook.index = index;
+        conn.idle_hook.generation = conn.generation;
+        const auto when = std::chrono::steady_clock::now() +
+                          std::chrono::milliseconds(options.idle_timeout_ms);
+        (void)conn.idle_timer.ArmAt(when, &TcpEngine::Impl::OnIdleFired, &conn.idle_hook);
+    }
+
+    void CancelIdle(Conn& conn) noexcept { conn.idle_timer.Cancel(); }
+
+    void AdvanceIdle() {
+        if (wheel == nullptr) return;
+        try {
+            wheel->AdvanceTo(std::chrono::steady_clock::now());
+        } catch (...) {
+            // 快照分配失败时轮的结构不变，下一轮还能推进。不能让异常逃出 Run。
+        }
+    }
+
+    [[nodiscard]] std::optional<std::chrono::nanoseconds> NextWait() const {
+        if (wheel == nullptr) return std::nullopt;
+        const auto deadline = wheel->NextDeadline();
+        if (!deadline) return std::nullopt;
+        const auto now = std::chrono::steady_clock::now();
+        if (*deadline <= now) return std::chrono::nanoseconds::zero();
+        return *deadline - now;
     }
 
     void ArmAccepts();
@@ -1054,6 +1137,7 @@ void TcpEngine::Impl::OnMultishotRecv(Op& op, int res, unsigned flags) {
         NoteCompletion(res == -ECANCELED);
     };
     if (res > 0) {
+        if (same() && !conns[index].closing) ArmIdle(index);
         const unsigned bid = flags >> IORING_CQE_BUFFER_SHIFT;
         const bool bid_ok = (flags & IORING_CQE_F_BUFFER) != 0 && bid < buf_entries &&
                             static_cast<std::size_t>(res) <= options.read_buffer_bytes;
@@ -1322,6 +1406,7 @@ void TcpEngine::Impl::OnConnect(Op& op, int res) {
         return;
     }
     if (!conns[index].closing && conns[index].want_recv) PostRecv(index);
+    ArmIdle(index);
 }
 
 Status TcpEngine::Impl::TryShutdownWrite(std::uint32_t index) {
@@ -1357,6 +1442,7 @@ void TcpEngine::Impl::OnRecv(Op& op, int res, unsigned flags) {
     NoteCompletion(res == -ECANCELED);
     auto same = [&] { return conns[index].used && conns[index].generation == generation; };
     if (!same()) return;
+    if (res > 0 && !conn.closing) ArmIdle(index);
     if (res > 0 && !conn.closing && read_handler != nullptr) {
         const ByteView view(ReadSlot(index), static_cast<std::size_t>(res));
         const bool ok = Invoke([&] { read_handler(read_user, HandleOf(index), view); });
@@ -1474,13 +1560,25 @@ Status TcpEngine::Impl::Loop() {
         else Pump();
 #if defined(_WIN32)
         if ((draining || fatal) && Idle()) break;
+        AdvanceIdle();
         ULONG count = 0;
+        DWORD timeout = INFINITE;
+        if (const auto budget = NextWait()) {
+            // 已经到期却没排空时歇 1ms，避免把完成端口打成空转。正常到期由下一次 AdvanceIdle 触发。
+            if (budget->count() <= 0) {
+                timeout = 1;
+            } else {
+                const auto ms = std::chrono::ceil<std::chrono::milliseconds>(*budget);
+                timeout = ms.count() <= 0 ? DWORD{1} : static_cast<DWORD>(std::min<std::int64_t>(ms.count(), INFINITE - 1));
+            }
+        }
         const BOOL ok = GetQueuedCompletionStatusEx(
             iocp, completion_buf.data(), static_cast<ULONG>(completion_buf.size()), &count,
-            INFINITE, FALSE);
+            timeout, FALSE);
         // 失败的 ConnectEx 仍可能已经取出完成包。先处理包，再把一次也没取到当成等待失败。
+        // 等到超时不是失败，空闲定时器要在下一轮 AdvanceIdle 里到期。
         if (count == 0) {
-            if (!ok) {
+            if (!ok && GetLastError() != WAIT_TIMEOUT) {
                 fatal = true;
                 fatal_detail = "GetQueuedCompletionStatusEx failed";
                 DrainStop();
@@ -1509,9 +1607,25 @@ Status TcpEngine::Impl::Loop() {
         }
         if (fatal && enter_failures > 2) break;
         if ((draining || fatal) && Idle() && !ring.NeedsFlush() && ring.Peek() == nullptr) break;
+        AdvanceIdle();
         const bool have = ring.Peek() != nullptr || ring.NeedsFlush();
-        const int rc = ring.Enter(have ? 0u : 1u);
-        if (rc < 0 && rc != -EAGAIN && rc != -EBUSY) {
+        __kernel_timespec timeout{};
+        const __kernel_timespec* timeout_ptr = nullptr;
+        if (!have) {
+            if (const auto budget = NextWait()) {
+                if (budget->count() <= 0) {
+                    timeout.tv_nsec = 1000000;
+                } else {
+                    const auto sec = std::chrono::duration_cast<std::chrono::seconds>(*budget);
+                    timeout.tv_sec = static_cast<std::int64_t>(sec.count());
+                    timeout.tv_nsec = static_cast<std::int64_t>((*budget - sec).count());
+                }
+                timeout_ptr = &timeout;
+            }
+        }
+        const int rc = ring.Enter(have ? 0u : 1u, timeout_ptr);
+        // 等到超时不是环故障。空闲定时器在下一轮 AdvanceIdle 里到期。
+        if (rc < 0 && rc != -EAGAIN && rc != -EBUSY && rc != -ETIME) {
             fatal = true;
             fatal_detail = "io_uring_enter failed";
             DrainStop();

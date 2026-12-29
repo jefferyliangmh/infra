@@ -44,6 +44,10 @@ struct TcpEngineOptions final {
     // 默认关闭，单次 recv 仍是默认路径。打开后 Linux 使用 provided-buffer multishot recv，
     // 槽在读回调返回之后归还；-ENOBUFS 会重新武装。Windows 没有这套行为，Create 返回 not_supported。
     bool provided_multishot_recv = false;
+    // 0 表示关闭。非 0 时，连接若这么多毫秒没有收到字节，引擎关闭它，类别是 closed。
+    // 所属线程用时间轮登记，并把下一次到期传给 io_uring 或 IOCP 的等待超时。不修改时间轮。
+    // 收到字节会重新计时。Linux 内核不支持带超时的 enter 时，Create 返回 not_supported。
+    std::uint32_t idle_timeout_ms = 0;
 };
 
 // 用户态观测。内核 TCP 计数不在这里。四个字段都可从任意线程读取，不作为同步手段。

@@ -51,7 +51,7 @@
 - 默认开启 SQPOLL、固定文件表、`SEND_ZC`。这些已存在于文件/套接字后端，网络默认路径不依赖它们。
 - 跨机器的绝对吞吐或延迟门槛。
 
-写半关闭和 provided-buffer multishot receive 已按 FR-9 加入。multishot 是显式选项，默认关闭。把 `SEND_ZC` 做成显式选项，仍然留到有同机分布数据之后，不加入默认路径。
+写半关闭、provided-buffer multishot receive 和空闲超时已按 FR-9 加入。multishot 与空闲超时都是显式选项，默认关闭。把 `SEND_ZC` 做成显式选项，仍然留到有同机分布数据之后，不加入默认路径。
 
 ## 5. 取舍
 
@@ -200,12 +200,12 @@
 
 ### FR-9 以后
 
-写半关闭已经按下面的契约实现。provided-buffer multishot receive 是显式选项，默认关闭；Windows 上 `Create` 返回 `not_supported`。其余各项仍不进入默认路径：
+写半关闭和 provided-buffer multishot receive 已实现，且都不在默认路径上。空闲超时也已实现：`idle_timeout_ms` 为 0 时关闭。非 0 时，连接在这么多毫秒内没有收到字节就被关闭，类别是 `closed`；收到字节会重新计时。引擎线程只用时间轮的 `ArmAt(when, hook, arg)`，并把 `NextDeadline()` 传给 io_uring 的带超时 `enter` 或 `GetQueuedCompletionStatusEx`。时间轮本身不修改。其余各项仍不进入默认路径：
 
 - 写半关闭：`ShutdownWrite` 只在所属线程调用。已经排队的字节发完后 `shutdown(SHUT_WR)` / `SD_SEND`，然后继续接收。成功不表示对端已经看到 FIN，也不触发关闭回调。之后的 `Write`（含空缓冲）返回 `closed` 且不取走缓冲。重复调用成功。句柄过期或全关闭进行中返回 `closed`。非所属线程返回 `busy`。全关闭仍是 `Close`。
 - provided-buffer 的 multishot receive，由 `TcpEngineOptions::provided_multishot_recv` 打开，默认关闭。还槽时机是用户回调返回之后。`-ENOBUFS` 重新武装，不能静默停收。Windows 返回 `not_supported`。
 - 显式 `SEND_ZC` 选项。默认仍关闭。完成条件沿用现有通知 CQE 规则。
-- 引擎线程把下一次时间轮到期传给 io_uring 等待或 `GetQueuedCompletionStatusEx` 的超时。时间轮本身不修改。
+- 引擎线程把下一次时间轮到期传给 io_uring 等待或 `GetQueuedCompletionStatusEx` 的超时。由 `TcpEngineOptions::idle_timeout_ms` 打开，默认 0。Linux 内核不支持 `IORING_ENTER_EXT_ARG` 时 `Create` 返回 `not_supported`。写超时还没有单独的选项。
 - 固定文件表中的 accept、SQPOLL。二者都是测量项，失败时返回 `not_supported` 或 `permission_denied`，不降级成另一套语义。
 
 ## 8. 并发与生命周期
@@ -268,8 +268,9 @@
 | T16 | `Stop` 发生在 `Run` 之前 | 随后的 `Run` 返回，不丢失这次唤醒 |
 | T17 | 回调中销毁引擎 | 进程因 `std::terminate` 结束。不要求这条路径在 ASan 下「干净通过」 |
 | T18 | `ShutdownWrite` 后对端再发数据 | 已排队字节到达后对端读到 EOF；引擎仍收到后续字节；关闭回调仍恰好一次。半关闭后的 `Write` 返回 `closed` 且不取走缓冲 |
+| T19 | `idle_timeout_ms` 内持续收到字节，然后保持沉默 | 有字节期间不关闭；沉默之后恰好一次关闭回调，类别 `closed`；对端读到 EOF |
 
-时间轮尚未接入时，不写空闲超时测试。`EMFILE` 和环分配失败要有确定的注入点之后再测，不把「耗尽整个进程的描述符」当作测试方法。
+空闲超时见 T19。写超时还没有单独的选项。`EMFILE` 和环分配失败要有确定的注入点之后再测，不把「耗尽整个进程的描述符」当作测试方法。
 
 ## 11. 性能
 
