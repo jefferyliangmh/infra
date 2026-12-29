@@ -1841,6 +1841,22 @@ TcpEngine::TestObservation TcpEngine::TestState() const noexcept {
     out.max_send_inflight = impl_->hook_max_send.load(std::memory_order_relaxed);
     return out;
 }
+
+Status TcpEngine::TestSetSendBuffer(Connection connection, int bytes) {
+    if (Status admitted = impl_->Admit(); !admitted) return admitted;
+    Conn* conn = impl_->Lookup(connection);
+    if (conn == nullptr || conn->closing) return Fail(Errc::closed, "connection is closed");
+#if defined(_WIN32)
+    if (setsockopt(conn->fd, SOL_SOCKET, SO_SNDBUF, reinterpret_cast<const char*>(&bytes), sizeof(bytes)) != 0) {
+        return OsFail("SO_SNDBUF", OsErrno());
+    }
+#else
+    if (setsockopt(conn->fd, SOL_SOCKET, SO_SNDBUF, &bytes, sizeof(bytes)) != 0) {
+        return OsFail("SO_SNDBUF", OsErrno());
+    }
+#endif
+    return {};
+}
 #endif
 
 } // namespace infra::net

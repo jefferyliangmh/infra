@@ -137,6 +137,8 @@ public:
         std::uint64_t max_send_inflight = 0;
     };
     [[nodiscard]] TestObservation TestState() const noexcept;
+    // 固定这条连接的发送缓冲，让大块写在对端不读时保持在途。不是公开稳定接口。
+    [[nodiscard]] Status TestSetSendBuffer(Connection connection, int bytes);
 #endif
 
 private:

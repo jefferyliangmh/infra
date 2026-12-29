@@ -171,6 +171,24 @@ Socket DialWithWindow(std::uint16_t port, int recv_buffer) {
 
 Socket Dial(std::uint16_t port) { return DialWithWindow(port, 0); }
 
+std::uint16_t ClosedPort() {
+#if defined(_WIN32)
+    const Socket fd = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+#else
+    const Socket fd = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, IPPROTO_TCP);
+#endif
+    INFRA_CHECK(fd != kInvalid);
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    INFRA_CHECK(::bind(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0);
+    socklen_t len = sizeof(addr);
+    INFRA_CHECK(::getsockname(fd, reinterpret_cast<sockaddr*>(&addr), &len) == 0);
+    const auto port = ntohs(addr.sin_port);
+    CloseSocket(fd);
+    return port;
+}
+
 bool SendAll(Socket fd, const std::byte* data, std::size_t size) {
     std::size_t sent = 0;
     while (sent < size) {
@@ -424,7 +442,7 @@ void TestRefusedConnect() {
         Errc* code;
     } box{&mu, &cv, &done, &code};
     INFRA_CHECK(static_cast<bool>(runner.engine->Connect(
-        Loopback(1),
+        Loopback(ClosedPort()),
         [](void* user, infra::Result<Connection> result) {
             auto* box = static_cast<Box*>(user);
             std::lock_guard lock(*box->mu);
@@ -541,6 +559,9 @@ void TestCloseWhileSendInFlight() {
         Loopback(0),
         [](void* user, Connection connection) {
             auto* state = static_cast<State*>(user);
+            const auto limited = state->runner->engine->TestSetSendBuffer(connection, 4096);
+            NoteFault(static_cast<bool>(limited), "send buffer");
+            if (!limited) return;
             Buffer blob(4 * 1024 * 1024);
             std::memset(blob.MutableView().data(), 0x3c, blob.Size());
             NoteFault(static_cast<bool>(state->runner->engine->Write(connection, blob)), "large write");
@@ -559,7 +580,6 @@ void TestCloseWhileSendInFlight() {
         INFRA_CHECK(std::chrono::steady_clock::now() < stuck_deadline);
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
-    std::this_thread::sleep_for(std::chrono::milliseconds(50));
     INFRA_CHECK(runner.engine->TestState().send_inflight >= 1);
     const std::byte poke{1};
     INFRA_CHECK(SendAll(fd, &poke, 1));
