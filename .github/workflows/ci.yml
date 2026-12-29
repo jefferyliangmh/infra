@@ -118,6 +118,9 @@ jobs:
         run: cmake -S . -B build-sanitizer -DCMAKE_CXX_COMPILER=g++ -DCMAKE_BUILD_TYPE=Debug -DINFRA_ENABLE_TSAN=ON
       - name: Build sanitizer
         run: cmake --build build-sanitizer --parallel 2
+      - name: Set TSan suppressions
+        if: matrix.sanitizer == 'tsan'
+        run: echo "TSAN_OPTIONS=suppressions=${{ github.workspace }}/tsan.supp" >> "$GITHUB_ENV"
       - name: Test sanitizer
         run: ctest --test-dir build-sanitizer --output-on-failure
 

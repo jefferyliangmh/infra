@@ -2,6 +2,7 @@
 #include <infra/codec/crc32c.hpp>
 #include <infra/compression/registry.hpp>
 #include <infra/concurrency/thread_pool.hpp>
+#include <infra/concurrency/callback_pool.hpp>
 #include <infra/concurrency/mpsc_queue.hpp>
 #include <infra/concurrency/epoch_domain.hpp>
 #include <infra/concurrency/snapshot_store.hpp>
@@ -161,6 +162,23 @@ static_assert(!std::move_constructible<infra::ThreadPool>);
 static_assert(std::same_as<decltype(&infra::ThreadPool::TrySubmit), infra::Status (infra::ThreadPool::*)(infra::ThreadPool::Task)>);
 static_assert(std::same_as<decltype(&infra::ThreadPool::Shutdown), infra::Status (infra::ThreadPool::*)(infra::ShutdownMode)>);
 static_assert(std::same_as<decltype(&infra::ThreadPool::Completed), std::size_t (infra::ThreadPool::*)() const noexcept>);
+
+using ApiCallbackPool = infra::concurrency::CallbackPool;
+static_assert(!std::copy_constructible<ApiCallbackPool> && !std::move_constructible<ApiCallbackPool>);
+static_assert(std::same_as<
+    decltype(std::declval<ApiCallbackPool&>().Submit(
+        std::shared_ptr<void>{}, std::uint64_t{},
+        std::declval<ApiCallbackPool::Callback&>())),
+    infra::Status>);
+static_assert(std::same_as<
+    decltype(std::declval<ApiCallbackPool&>().Poll(std::declval<ApiCallbackPool::TimePoint>())),
+    void>);
+static_assert(std::same_as<
+    decltype(std::declval<ApiCallbackPool&>().NextWake(std::declval<ApiCallbackPool::TimePoint>())),
+    std::optional<ApiCallbackPool::TimePoint>>);
+static_assert(std::same_as<decltype(&ApiCallbackPool::Shutdown), void (ApiCallbackPool::*)()>);
+static_assert(std::same_as<decltype(&ApiCallbackPool::InCallback), bool (ApiCallbackPool::*)() const noexcept>);
+static_assert(std::same_as<decltype(&ApiCallbackPool::FailureCount), std::uint64_t (ApiCallbackPool::*)() const noexcept>);
 
 static_assert(std::same_as<typename infra::execution::BasicTokenBucket<>::TimePoint, std::chrono::steady_clock::time_point>);
 static_assert(std::same_as<decltype(&infra::execution::RateLimiter::Acquire), infra::Status (infra::execution::RateLimiter::*)(std::uint64_t, std::stop_token)>);

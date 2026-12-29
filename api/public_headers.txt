@@ -3,6 +3,7 @@
 infra/cache/sharded_lru_cache.hpp
 infra/codec/crc32c.hpp
 infra/compression/registry.hpp
+infra/concurrency/callback_pool.hpp
 infra/concurrency/epoch_domain.hpp
 infra/concurrency/mpsc_queue.hpp
 infra/concurrency/snapshot_store.hpp

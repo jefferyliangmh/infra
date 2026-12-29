@@ -28,6 +28,58 @@ struct ManualClock final {
     inline static std::atomic<rep> ticks{0};
 };
 
+struct NanoClock final {
+    using rep = std::int64_t;
+    using period = std::nano;
+    using duration = std::chrono::duration<rep, period>;
+    using time_point = std::chrono::time_point<NanoClock>;
+    static constexpr bool is_steady = true;
+
+    static time_point now() noexcept {
+        return time_point{duration{ticks.load(std::memory_order_relaxed)}};
+    }
+    static void Advance(duration amount) noexcept {
+        ticks.fetch_add(amount.count(), std::memory_order_relaxed);
+    }
+    inline static std::atomic<rep> ticks{0};
+};
+
+void TestFractionalRefillAccumulates() {
+    using infra::execution::BasicTokenBucket;
+    NanoClock::ticks.store(0, std::memory_order_relaxed);
+    BasicTokenBucket<NanoClock> bucket(100, NanoClock::now());
+    for (int step = 0; step < 9; ++step) {
+        NanoClock::Advance(std::chrono::milliseconds{1});
+        INFRA_CHECK(bucket.ConsumeAvailable(100, NanoClock::now()) == 0);
+    }
+    NanoClock::Advance(std::chrono::milliseconds{1});
+    INFRA_CHECK(bucket.ConsumeAvailable(100, NanoClock::now()) == 1);
+}
+
+void TestHugeRateDoesNotExceedBurst() {
+    using infra::execution::BasicTokenBucket;
+    const std::uint64_t rates[] = {
+        ((1ull << 53) + 3) * 10,
+        ((1ull << 53) + 1) * 10,
+        (std::numeric_limits<std::uint64_t>::max)(),
+    };
+    for (const auto rate : rates) {
+        ManualClock::ticks.store(0, std::memory_order_relaxed);
+        BasicTokenBucket<ManualClock> bucket(rate, ManualClock::time_point{});
+        const auto burst = bucket.BurstCapacity();
+        INFRA_CHECK(burst == rate / 10);
+        const auto later = ManualClock::time_point{std::chrono::seconds{1}};
+        INFRA_CHECK(bucket.ConsumeAvailable(
+                        (std::numeric_limits<std::uint64_t>::max)(), later) == burst);
+        INFRA_CHECK(bucket.ConsumeAvailable(1, later) == 0);
+
+        BasicTokenBucket<ManualClock> again(rate, ManualClock::time_point{});
+        INFRA_CHECK(!again.TryAcquire(burst + 1, later));
+        INFRA_CHECK(again.TryAcquire(burst, later));
+        INFRA_CHECK(!again.TryAcquire(1, later));
+    }
+}
+
 bool WaitForPendingExact(
     const infra::execution::RateLimiter& limiter, std::size_t expected) {
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
@@ -256,6 +308,8 @@ void TestFifoAndTryAcquireDoesNotBypass() {
 int main() {
     try {
         TestTokenBucketWithManualClock();
+        TestFractionalRefillAccumulates();
+        TestHugeRateDoesNotExceedBurst();
         TestUnlimitedAndTryAcquire();
         TestDynamicRateUnblocksWaiter();
         TestIncreasingRateWakesAndRefillsWaiter();

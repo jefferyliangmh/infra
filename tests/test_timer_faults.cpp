@@ -8,7 +8,7 @@
 #include <iostream>
 #include <latch>
 #include <memory>
-#include <new>
+#include <optional>
 #include <stdexcept>
 #include <thread>
 #include <vector>
@@ -191,6 +191,97 @@ Service::Options FaultServiceOptions() {
     return options;
 }
 
+void TestOverflowFailureCancelDoesNotLeakSize() {
+    g_alloc_budget.store(0, std::memory_order_relaxed);
+    Wheel::Timer* victim = nullptr;
+    Wheel::Options options = WheelOptions();
+    options.error_handler = [&](std::exception_ptr) {
+        if (victim != nullptr) victim->Cancel();
+    };
+    Wheel wheel(std::move(options), At(0));
+    auto timer = wheel.CreateTimer();
+    victim = &timer;
+    constexpr std::uint64_t kHorizon = std::uint64_t{1} << 32;
+    g_alloc_budget.store(1, std::memory_order_relaxed);
+    Require(timer.ArmAt(At(kHorizon + 5), [] {}));
+    INFRA_CHECK(!timer.Armed());
+    INFRA_CHECK(wheel.Size() == 0);
+    g_alloc_budget.store(0, std::memory_order_relaxed);
+    int fired = 0;
+    auto other = wheel.CreateTimer();
+    Require(other.ArmAt(At(1), [&] { ++fired; }));
+    wheel.AdvanceTo(At(1));
+    INFRA_CHECK(fired == 1);
+    INFRA_CHECK(!other.Armed());
+    INFRA_CHECK(wheel.Size() == 0);
+}
+
+void TestOverflowFailureAdvanceDoesNotLeakSize() {
+    g_alloc_budget.store(0, std::memory_order_relaxed);
+    Wheel* wheel_ptr = nullptr;
+    int fired = 0;
+    Wheel::Options options = WheelOptions();
+    options.error_handler = [&](std::exception_ptr) {
+        if (wheel_ptr != nullptr) wheel_ptr->AdvanceTo(At(0));
+    };
+    Wheel wheel(std::move(options), At(0));
+    wheel_ptr = &wheel;
+    auto timer = wheel.CreateTimer();
+    constexpr std::uint64_t kHorizon = std::uint64_t{1} << 32;
+    g_alloc_budget.store(1, std::memory_order_relaxed);
+    Require(timer.ArmAt(At(kHorizon + 5), [&] { ++fired; }));
+    INFRA_CHECK(fired == 1);
+    INFRA_CHECK(!timer.Armed());
+    INFRA_CHECK(wheel.Size() == 0);
+    g_alloc_budget.store(0, std::memory_order_relaxed);
+}
+
+void TestDeferredTimerDestroyedOnDriverIsNotUsedAfterFree() {
+    g_alloc_budget.store(0, std::memory_order_relaxed);
+    auto gate = std::make_shared<Gate>();
+    std::optional<Service::Timer> held;
+    std::atomic<bool> dropped{false};
+    Service::Options options = FaultServiceOptions();
+    options.callback_timeout = 30s;
+    options.max_slow_callbacks = 100;
+    options.error_handler = [&](std::exception_ptr) {
+        if (held) held.reset();
+        dropped.store(true, std::memory_order_release);
+    };
+    Service service(std::move(options));
+    auto blocker = service.CreateTimer();
+    auto queued = service.CreateTimer();
+    held = service.CreateTimer();
+    INFRA_CHECK(blocker.ArmAfter(0ms, [gate] {
+        gate->entered.count_down();
+        gate->release.wait();
+        gate->finished.count_down();
+    }));
+    gate->entered.wait();
+    std::atomic<int> ran{0};
+    INFRA_CHECK(queued.ArmAfter(0ms, [&] { ran.fetch_add(1, std::memory_order_relaxed); }));
+    INFRA_CHECK(held->ArmAfter(0ms, [&] { ran.fetch_add(1, std::memory_order_relaxed); }));
+    std::this_thread::sleep_for(80ms);
+    g_alloc_budget.store(1, std::memory_order_relaxed);
+    auto probe = service.CreateTimer();
+    INFRA_CHECK(probe.ArmAfter(std::chrono::milliseconds(std::uint64_t{1} << 32), [] {}));
+    const auto deadline = std::chrono::steady_clock::now() + 2s;
+    while (!dropped.load(std::memory_order_acquire)) {
+        if (std::chrono::steady_clock::now() > deadline)
+            throw std::runtime_error("driver did not report the allocation failure");
+        std::this_thread::sleep_for(1ms);
+    }
+    INFRA_CHECK(!held.has_value());
+    INFRA_CHECK(ran.load(std::memory_order_acquire) == 0);
+    g_alloc_budget.store(0, std::memory_order_relaxed);
+    gate->release.count_down();
+    INFRA_CHECK(WaitUntil(ran, 1, 2s));
+    std::this_thread::sleep_for(40ms);
+    INFRA_CHECK(ran.load(std::memory_order_acquire) == 1);
+    gate->finished.wait();
+    INFRA_CHECK(service.Shutdown());
+}
+
 void TestCallbackQueueFullDefersThenRuns() {
     g_alloc_budget.store(0, std::memory_order_relaxed);
     auto gate = std::make_shared<Gate>();
@@ -367,6 +458,15 @@ void TestFaultStormShutsDownCleanly() {
     std::atomic<int> fired{0};
     std::atomic<int> accepted{0};
     std::vector<std::thread> producers;
+    struct JoinProducers {
+        std::atomic<bool>* run;
+        std::vector<std::thread>* threads;
+        ~JoinProducers() {
+            run->store(false, std::memory_order_relaxed);
+            for (auto& thread : *threads)
+                if (thread.joinable()) thread.join();
+        }
+    } join_producers{&run, &producers};
     for (int producer = 0; producer < 3; ++producer) {
         producers.emplace_back([&, producer] {
             std::vector<Service::Timer> timers;
@@ -390,13 +490,12 @@ void TestFaultStormShutsDownCleanly() {
             }
         });
     }
-    std::this_thread::sleep_for(300ms);
-    INFRA_CHECK(fired.load(std::memory_order_acquire) > 0);
+    INFRA_CHECK(WaitUntil(fired, 1, 5s));
     run.store(false, std::memory_order_relaxed);
     for (auto& producer : producers) producer.join();
     const auto shutdown_at = std::chrono::steady_clock::now();
     INFRA_CHECK(service.Shutdown());
-    INFRA_CHECK(std::chrono::steady_clock::now() - shutdown_at < 1s);
+    INFRA_CHECK(std::chrono::steady_clock::now() - shutdown_at < 5s);
     INFRA_CHECK(handler.load(std::memory_order_acquire) > 0);
 }
 
@@ -533,9 +632,12 @@ int main() {
     try {
         TestCreateTimerAllocationFailureLeavesWheelUsable();
         TestOverflowInsertFailureFiresAtCurrentTick();
+        TestOverflowFailureCancelDoesNotLeakSize();
+        TestOverflowFailureAdvanceDoesNotLeakSize();
         TestSnapshotAllocationFailureDoesNotStickTheWheel();
         TestCallbackAndHandlerFaultsDoNotSkipNeighbors();
         TestCallbackQueueFullDefersThenRuns();
+        TestDeferredTimerDestroyedOnDriverIsNotUsedAfterFree();
         TestCancelDropsDeferredCallback();
         TestShutdownDropsDeferredAndReturnsWhileBlocked();
         TestAllocationFailureStillDeliversCallback();

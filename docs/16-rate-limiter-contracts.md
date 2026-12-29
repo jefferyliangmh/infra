@@ -10,7 +10,7 @@
 
 - 初始令牌数为 0，不预充满 burst。
 - burst capacity = `max(4096, rate / 10)`，即 100ms 配额并设 4KiB 下限。
-- 令牌按 elapsed seconds × rate 线性补充，并限制在 burst capacity 内。
+- 令牌按流逝时间 × rate 线性补充，并限制在 burst capacity 内。补充按整数纳秒累计，不足 1 字节的余数留到下一次；`uint64` 全范围内都不会因为浮点舍入超过 burst。
 - `TryAcquire` 是全量预留；令牌不足时不扣减。
 - `ConsumeAvailable` 消耗当前可用的整数令牌，最多不超过请求数。
 - `TimeUntilAvailable` 返回估算等待时间，至少 50µs；它不是精确调度 SLA。

@@ -227,7 +227,7 @@ set_target_properties(infra_time PROPERTIES EXPORT_NAME time)
 target_include_directories(infra_time INTERFACE
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
     $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>)
-target_link_libraries(infra_time INTERFACE infra::core)
+target_link_libraries(infra_time INTERFACE infra::core infra::observability)
 target_compile_features(infra_time INTERFACE cxx_std_23)
 
 add_library(infra_timer_service INTERFACE)
@@ -236,7 +236,7 @@ set_target_properties(infra_timer_service PROPERTIES EXPORT_NAME timer_service)
 target_include_directories(infra_timer_service INTERFACE
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
     $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>)
-target_link_libraries(infra_timer_service INTERFACE infra::time infra::concurrency)
+target_link_libraries(infra_timer_service INTERFACE infra::time infra::concurrency infra::observability)
 target_compile_features(infra_timer_service INTERFACE cxx_std_23)
 
 add_library(infra_all INTERFACE)
@@ -264,6 +264,7 @@ if(INFRA_BUILD_TESTS)
     infra_add_component_test(infra_mpsc_tests infra::concurrency tests/test_mpsc.cpp)
     infra_add_component_test(infra_snapshot_tests infra::concurrency tests/test_snapshot_store.cpp)
     infra_add_component_test(infra_epoch_domain_tests infra::concurrency tests/test_epoch_domain.cpp)
+    infra_add_component_test(infra_callback_pool_tests infra::concurrency tests/test_callback_pool.cpp)
     infra_add_component_test(infra_io_tests infra::io tests/test_io.cpp)
     target_include_directories(infra_io_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/platform)
     target_compile_definitions(infra_io_tests PRIVATE INFRA_ENABLE_TEST_HOOKS)

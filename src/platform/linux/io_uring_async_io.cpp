@@ -256,6 +256,19 @@ public:
     void AdvanceAppendOffset(std::uint64_t offset) noexcept {
         AdvanceMaximum(append_offset_, offset);
     }
+    // 定位写提交时会把游标抬到请求末尾，避免并发 Append 覆盖仍可能被内核写入的区间。
+    // 完成后若游标仍停在这次预留的末尾，收回未提交的尾部。已经再向前预留的不动。
+    void ReleasePositionedTail(std::uint64_t reserved_end,
+                               std::uint64_t committed_end) noexcept {
+        if (committed_end > reserved_end) return;
+        auto current = append_offset_.load(std::memory_order_relaxed);
+        while (current == reserved_end && committed_end < current) {
+            if (append_offset_.compare_exchange_weak(
+                    current, committed_end, std::memory_order_release,
+                    std::memory_order_relaxed))
+                return;
+        }
+    }
     [[nodiscard]] int Descriptor() const noexcept { return descriptor_; }
     [[nodiscard]] int FixedSlot() const noexcept { return fixed_slot_; }
     [[nodiscard]] std::mutex& AppendMutex() noexcept { return append_mutex_; }
@@ -303,6 +316,7 @@ private:
         std::size_t length{0};
         std::size_t completed{0};
         bool append_full_write{false};
+        std::uint64_t append_before{0};
         unsigned kernel_cancel_retries{0};
         int registered_buffer_index{-1};
         std::atomic<bool> cancel_requested{false};
@@ -491,7 +505,8 @@ public:
     }
 
     // 同一文件上的定位写与 Append 共用 AppendMutex，串行化 offset/append_offset 更新和 SQE 提交。
-    // Submit 成功后才推进 append_offset；提交失败时不得预留一个没有对应内核请求的区间。
+    // 定位写在提交成功后暂时把游标抬到请求末尾；完成时若没有更新的预留，未写入的尾部会收回。
+    // Append 的预留在提交成功后不收回。提交失败时不得预留一个没有对应内核请求的区间。
     [[nodiscard]] Result<NativeAsyncIoRequest<std::size_t>> WriteAt(
         std::shared_ptr<NativeAsyncFileState> file,
         std::uint64_t offset, Buffer data) override {
@@ -515,6 +530,7 @@ public:
             operation->offset = offset;
             operation->length = data.Size();
             operation->buffer = std::move(data);
+            operation->append_before = file_state->AppendOffset();
             auto future = operation->write_completion.get_future();
             auto cancel = MakeCancel(operation);
             const auto submitted = Submit(operation);
@@ -1836,6 +1852,10 @@ private:
                 if (operation->append_full_write && operation->completed != 0)
                     operation->file->UpdateSize(
                         operation->offset, operation->completed);
+                else if (!operation->append_full_write)
+                    operation->file->ReleasePositionedTail(
+                        operation->offset + static_cast<std::uint64_t>(operation->length),
+                        operation->append_before);
                 operation->file.reset();
                 operation->write_completion.set_value(std::unexpected(*failure));
             } else {
@@ -1864,6 +1884,18 @@ private:
             const auto bytes = operation->append_full_write
                 ? operation->completed : static_cast<std::size_t>(result);
             operation->file->UpdateSize(operation->offset, bytes);
+            if (!operation->append_full_write) {
+                std::uint64_t committed = operation->append_before;
+                if (bytes != 0 &&
+                    bytes <= (std::numeric_limits<std::uint64_t>::max)() - operation->offset) {
+                    committed = (std::max)(
+                        committed,
+                        operation->offset + static_cast<std::uint64_t>(bytes));
+                }
+                operation->file->ReleasePositionedTail(
+                    operation->offset + static_cast<std::uint64_t>(operation->length),
+                    committed);
+            }
             operation->file.reset();
             operation->write_completion.set_value(bytes);
             break;
