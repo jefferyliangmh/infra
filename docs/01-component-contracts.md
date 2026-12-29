@@ -35,6 +35,16 @@ Arena 是 thread-confined；Allocate/Create/Reset 不能并发调用。返回 sp
 - worker 不得调用本池 Shutdown；池不得在自身 worker 内析构。
 - 析构前调用者必须停止生产者并确保没有其它线程仍调用对象方法。
 
+## CallbackPool
+
+- 动态、可伸缩的回调执行池，把用户回调在调用方线程之外执行，并按"逻辑所有者"粒度做逐调用超时观测。默认保留 target_workers（2）条回调线程，某条堵住时在 max_workers（64）以内补线程，空闲多余线程回缩到 target。
+- Submit 不等待：成功时消费（移动）callback；失败时不消费 callback、不保留 owner。失败码区分 queue_full / closed / out_of_memory，空回调返回 invalid_argument。tag 原样交给 validate，供调用方判定调用是否过期。
+- 每次调用都带 started/finished/released 三态观测。调用方周期性 Poll 时，池对每个已完成调用恰好分类一次：timeout 内完成记为 healthy、超时仍在运行记为 slow，通过 Hooks 上报。timeout 为 0 时不判超时。NextWake 给出最早的未完成调用可能超时的时刻。
+- validate 在回调线程执行、执行前调用，返回 false 跳过这次过期调用；on_healthy / on_slow 在 Poll 线程执行；on_activity 在工作线程执行。钩子必须线程安全，不得销毁所属 CallbackPool。owner 是不透明句柄，池只持有并原样回传，绝不解引用。
+- 回调抛出的异常只增加 FailureCount 并交给 error_handler，其它回调继续。error_handler 可能从回调线程或 Poll 线程进入，必须线程安全；其自身异常被吞掉。
+- Shutdown 汇合已返回的工作线程、在宽限期内分离仍阻塞的线程；析构只分离不汇合，避免在回调线程上析构 joinable 的 std::thread 导致 terminate。阻塞回调不会被强杀。
+- Submit 可并发；Poll / Shutdown 由单一线程调用。不承诺硬实时、wait-free。
+
 ## TimingWheel
 
 - 线程限定。四层、每层 256 槽的分层时间轮；默认 tick 100 微秒，短于 1 微秒的 tick 在构造时抛出 `invalid_argument`。

@@ -11,6 +11,7 @@ project version and tagged as `vX.Y.Z`.
 - Add a thread-confined 4x256 hierarchical timing wheel (`infra::time`) for high-fanout timers. Arm, cancel, and expiry are O(1) per occupied slot; empty time is skipped with per-level bitmaps instead of a per-timer heap or a thread per timeout. Resolution defaults to 100us and is never finer than 1us. Deadlines beyond 2^32 ticks spill into an ordered overflow list. Callbacks run synchronously on `AdvanceTo`, in deadline then registration order. This is not a hard-realtime facility.
 - Add `infra::timer_service`: one driver thread owns the wheel and accepts arm/cancel commands from many producers through a bounded MPSC queue. User callbacks run on a separate callback lane, so a blocked callback does not stop the wheel or other timers. A timer that stays unresponsive for `max_slow_callbacks` consecutive timeouts is disarmed until `Cancel`. `Arm` returns `queue_full` instead of blocking. `Shutdown` from the driver or a callback returns `would_deadlock`. Cancelling from another thread waits until a not-yet-started callback has been dropped; a callback that has already started runs to completion.
 - Add functional tests for cascade boundaries, overflow horizon, cancel/reschedule, callback re-arm, and a multiplexed service, plus `infra_timing_wheel_benchmarks` comparing the wheel with a binary heap. Benchmarks report throughput only and are not an absolute CI gate.
+- Add `infra::concurrency::CallbackPool`, a dynamic, self-scaling callback worker pool with per-owner timeout accounting. It owns worker lifecycle (grow up to `max_workers` when a callback is stuck, shrink to `target_workers`), a bounded FIFO callback queue, per-invocation started/finished/released observation, and safe shutdown that joins returned workers and detaches still-blocked ones. Hooks report per-owner `validate`/`on_healthy`/`on_slow` and worker `on_activity`, keeping timer-specific policy out of the pool.
 
 ### Fixed
 
@@ -27,6 +28,7 @@ project version and tagged as `vX.Y.Z`.
 
 - Cut timer memory and per-fire allocation under a full load. Wheel sentinels are intrusive links, not callback objects, and `ArmAt(when, hook, arg)` stores a function pointer in the node. `TimerService` keeps one shared cancel wait instead of a condition variable per timer, a dense driver table instead of a node map, and a freelist of callback objects. A driver wakeup is notified once until that wake is consumed.
 - Keep a callback thread that is still starting, or still recorded, at shutdown from being destroyed on itself. The driver detaches it; ThreadSanitizer keeps that detached handle for the rest of the process.
+- Reuse `infra::concurrency::CallbackPool` for `TimerService` callback execution instead of an inline callback lane. The service supplies the timer-specific policy (stale-invocation validation and slow-strike quarantine) through the pool's hooks. `FailureCount` now uses `infra::observability::Counter` in both the wheel and the service.
 
 ## [0.1.0] - 2026-12-20
 

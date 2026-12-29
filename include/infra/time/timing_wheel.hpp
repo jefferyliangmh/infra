@@ -20,6 +20,7 @@
 // ============================================================================
 
 #include "infra/core/error.hpp"
+#include "infra/observability/metrics.hpp"
 
 #include <algorithm>
 #include <array>
@@ -222,7 +223,7 @@ private:
         Node* free_head{nullptr};
         std::uint64_t last_tick{0};
         std::uint64_t next_order{1};
-        std::uint64_t failures{0};
+        observability::Counter failures;
         std::size_t size{0};
         bool dead{false};
         bool in_advance{false};
@@ -355,7 +356,7 @@ private:
             } catch (...) {
                 if (node->where != Where::none) Unlink(node);
                 if (node->where == Where::none) PushDue(node);
-                ++failures;
+                failures.Increment();
                 if (!error_handler) return;
                 try {
                     error_handler(std::current_exception());
@@ -694,7 +695,7 @@ private:
                         if (hook != nullptr) hook(arg);
                         else callback();
                     } catch (...) {
-                        ++failures;
+                        failures.Increment();
                         if (error_handler) {
                             try {
                                 error_handler(std::current_exception());
@@ -948,7 +949,7 @@ std::size_t TimingWheel<Clock>::Size() const noexcept {
 
 template <class Clock>
 std::uint64_t TimingWheel<Clock>::FailureCount() const noexcept {
-    return state_ ? state_->failures : 0;
+    return state_ ? state_->failures.Value() : 0;
 }
 
 template <class Clock>
