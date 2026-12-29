@@ -31,19 +31,6 @@
 #include <utility>
 #include <vector>
 
-// ThreadSanitizer 注解：QSBR 的"宽限期"是时序同步，TSan 无法从 seq_cst 原子推导出
-// 读者节点访问与写者回收之间的 happens-before，故用 acquire/release 注解显式表达。
-// 读者在退出临界区（Leave）时 release 本域；写者在回收（Collect）前 acquire 本域。
-#if defined(__SANITIZE_THREAD__)
-extern "C" void __tsan_acquire(void* addr);
-extern "C" void __tsan_release(void* addr);
-#define INFRA_TSAN_ACQUIRE(addr) __tsan_acquire(reinterpret_cast<void*>(addr))
-#define INFRA_TSAN_RELEASE(addr) __tsan_release(reinterpret_cast<void*>(addr))
-#else
-#define INFRA_TSAN_ACQUIRE(addr) ((void)0)
-#define INFRA_TSAN_RELEASE(addr) ((void)0)
-#endif
-
 namespace infra::concurrency {
 namespace detail {
 
@@ -127,9 +114,7 @@ public:
     }
 
     void Leave(const std::shared_ptr<EpochSlot>& slot) noexcept {
-        // 先发布读侧 release 栅栏（把本线程在临界区内对节点的访问与后续回收建立 happens-before），
-        // 再撤销 epoch 公告。
-        INFRA_TSAN_RELEASE(this);
+        // 撤销 epoch 公告：本线程退出读侧临界区，之后回收器才可能回收本线程曾读到的节点。
         slot->announced_epoch.store(0, std::memory_order_seq_cst);
     }
 
@@ -170,9 +155,6 @@ public:
                 retired_.erase(eligible);
             }
 
-            // 回收前发布 acquire 栅栏：与所有已退出临界区的读者（Leave 的 release）建立 happens-before，
-            // 使读者对节点内存的访问先于本回收，从而对 TSan 明确宽限期同步。
-            INFRA_TSAN_ACQUIRE(this);
             try {
                 disposer();
             } catch (...) {

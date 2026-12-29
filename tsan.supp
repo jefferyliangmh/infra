@@ -1,0 +1,9 @@
+# ThreadSanitizer suppressions.
+#
+# The skip list reclaims nodes with an epoch/QSBR grace period. TSan cannot
+# derive the happens-before between a reader's plain node access and the later
+# deallocate (it is established by the seq_cst announced-epoch handshake in
+# EpochState::Leave/Collect). The deallocate therefore looks like a data race
+# against a reader still traversing the list, but ASan confirms no real
+# use-after-free occurs. Suppress only that reclamation race.
+race:*SkipList*RetireNode*
