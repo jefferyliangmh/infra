@@ -1447,8 +1447,10 @@ Status TcpEngine::Impl::SubmitConnect(Ipv4Address address, ConnectHandler handle
 #ifdef INFRA_ENABLE_TEST_HOOKS
     if (fast_connect_failure) {
         TCP_INITIAL_RTO_PARAMETERS rto{};
-        rto.Rtt = 300;
-        rto.MaxSynRetransmissions = 0;
+        // 0 是“默认重传”，这台运行环境大约 2 秒才失败，和测试时限撞在一起。
+        // 254 表示一次都不重传，关掉的环回端口会马上完成。
+        rto.Rtt = TCP_INITIAL_RTO_UNSPECIFIED_RTT;
+        rto.MaxSynRetransmissions = TCP_INITIAL_RTO_NO_SYN_RETRANSMISSIONS;
         DWORD ignored = 0;
         if (WSAIoctl(socket, SIO_TCP_INITIAL_RTO, &rto, sizeof(rto), nullptr, 0, &ignored, nullptr,
                      nullptr) != 0) {

@@ -139,7 +139,7 @@ public:
     [[nodiscard]] TestObservation TestState() const noexcept;
     // 固定这条连接的发送缓冲，让大块写在对端不读时保持在途。不是公开稳定接口。
     [[nodiscard]] Status TestSetSendBuffer(Connection connection, int bytes);
-    // Windows 上把 SYN 重传收到一次 300ms。用来让被丢掉的连接尝试在测试时限内失败。
+    // Windows 上关闭 SYN 重传。0 表示默认，大约两秒；不重传才会马上失败。
     [[nodiscard]] Status TestArmFastConnectFailure();
 #endif
 
