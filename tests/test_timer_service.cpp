@@ -174,50 +174,75 @@ void TestQueueFullBurst() {
     INFRA_CHECK(saw);
 }
 
-void TestQueueFullKeepsPreviousArm() {
-    bool kept_previous = false;
-    for (int attempt = 0; attempt < 40 && !kept_previous; ++attempt) {
-        Service::Options options;
-        options.tick = 1ms;
-        options.queue_capacity = 2;
-        options.callback_workers = 1;
-        Service service(std::move(options));
-        auto kept = service.CreateTimer();
-        std::atomic<int> fired_b{0};
-        INFRA_CHECK(kept.ArmAfter(1h, [] {}));
-        const auto armed_deadline = Service::Clock::now() + 1s;
-        while (!kept.Armed()) {
-            if (Service::Clock::now() > armed_deadline)
-                throw std::runtime_error("previous arm was not published");
-            std::this_thread::sleep_for(100us);
-        }
-        constexpr int kThreads = 6;
-        std::atomic<bool> run{true};
-        std::vector<Service::Timer> fillers;
-        for (int i = 0; i < kThreads; ++i) fillers.push_back(service.CreateTimer());
-        std::vector<std::thread> threads;
-        for (int i = 0; i < kThreads; ++i) {
-            threads.emplace_back([&, i] {
-                while (run.load(std::memory_order_relaxed)) {
-                    (void)fillers[i].ArmAfter(1h, [] {});
-                }
-            });
-        }
-        bool rejected = false;
-        for (int n = 0; n < 2000; ++n) {
-            auto status = kept.ArmAfter(0ms, [&] { fired_b.fetch_add(1, std::memory_order_relaxed); });
-            if (!status && status.error().code == infra::Errc::queue_full) {
-                rejected = true;
-                break;
-            }
-        }
-        run.store(false, std::memory_order_relaxed);
-        for (auto& thread : threads) thread.join();
-        if (rejected && kept.Armed() && fired_b.load(std::memory_order_acquire) == 0)
-            kept_previous = true;
-        INFRA_CHECK(service.Shutdown());
+// 用 on_allocate 把驱动线程停在“为新定时器分配轮上节点”处：驱动线程停在此时不再消费
+// 命令队列，测试就能确定性地填满一个容量为 2 的队列，从而验证 queue_full 只丢弃新回调、
+// 已经生效的旧登记原样保留。这取代了原先靠多线程赛跑“撞”queue_full 的概率性写法。
+struct AllocationGate {
+    std::atomic<bool> block{false};
+    std::atomic<bool> entered{false};
+    std::atomic<bool> release{false};
+};
+
+AllocationGate g_alloc_gate;
+
+void GateAllocation() {
+    if (!g_alloc_gate.block.load(std::memory_order_acquire)) return;
+    g_alloc_gate.entered.store(true, std::memory_order_release);
+    while (!g_alloc_gate.release.load(std::memory_order_acquire)) {
+        std::this_thread::yield();
     }
-    INFRA_CHECK(kept_previous);
+}
+
+void TestQueueFullKeepsPreviousArm() {
+    g_alloc_gate.block.store(false, std::memory_order_relaxed);
+    g_alloc_gate.entered.store(false, std::memory_order_relaxed);
+    g_alloc_gate.release.store(false, std::memory_order_relaxed);
+
+    Service::Options options;
+    options.tick = 1ms;
+    options.queue_capacity = 2;
+    options.callback_workers = 1;
+    options.on_allocate = &GateAllocation;
+    Service service(std::move(options));
+
+    auto kept = service.CreateTimer();
+    std::atomic<int> fired{0};
+    INFRA_CHECK(kept.ArmAfter(1h, [] {}));
+    const auto armed_deadline = Service::Clock::now() + 2s;
+    while (!kept.Armed()) {
+        if (Service::Clock::now() > armed_deadline)
+            throw std::runtime_error("previous arm was not published");
+        std::this_thread::sleep_for(100us);
+    }
+
+    // 卡住驱动线程：下一条“新定时器”登记时 freelist 为空，会在 on_allocate 里停下。
+    // 此时命令队列不再被消费。
+    g_alloc_gate.block.store(true, std::memory_order_release);
+    auto blocker = service.CreateTimer();
+    INFRA_CHECK(blocker.ArmAfter(1h, [] {}));
+    const auto blocked_deadline = Service::Clock::now() + 2s;
+    while (!g_alloc_gate.entered.load(std::memory_order_acquire)) {
+        if (Service::Clock::now() > blocked_deadline)
+            throw std::runtime_error("driver thread did not reach the allocation gate");
+        std::this_thread::sleep_for(100us);
+    }
+
+    // 队列无人消费，确定性填满容量为 2 的队列。
+    auto filler_a = service.CreateTimer();
+    auto filler_b = service.CreateTimer();
+    INFRA_CHECK(filler_a.ArmAfter(1h, [] {}));
+    INFRA_CHECK(filler_b.ArmAfter(1h, [] {}));
+
+    // 队列已满：重登记 kept 必须得到 queue_full，且 1h 的旧登记原样保留。
+    auto status = kept.ArmAfter(0ms, [&] { fired.fetch_add(1, std::memory_order_relaxed); });
+    INFRA_CHECK(!status && status.error().code == infra::Errc::queue_full);
+    INFRA_CHECK(kept.Armed());
+    INFRA_CHECK(fired.load(std::memory_order_acquire) == 0);
+
+    // 先放行驱动线程，再 Shutdown（Shutdown 会 join 驱动线程，顺序不能反）。
+    g_alloc_gate.block.store(false, std::memory_order_release);
+    g_alloc_gate.release.store(true, std::memory_order_release);
+    INFRA_CHECK(service.Shutdown());
 }
 
 void TestBlockedCallbackDoesNotStallOtherTimers() {
