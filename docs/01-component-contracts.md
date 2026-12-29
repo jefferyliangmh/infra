@@ -37,7 +37,7 @@ Arena 是 thread-confined；Allocate/Create/Reset 不能并发调用。返回 sp
 
 ## CallbackPool
 
-- 动态、可伸缩的回调执行池，把用户回调在调用方线程之外执行，并按"逻辑所有者"粒度做逐调用超时观测。默认保留 target_workers（2）条回调线程，某条堵住时在 max_workers（64）以内补线程，空闲多余线程回缩到 target。
+- 动态、可伸缩的回调执行池，把用户回调在调用方线程之外执行，并按"逻辑所有者"粒度做逐调用超时观测。默认保留 target_workers（2）条回调线程。唯一空闲线程取走一条回调时，若队列里还有回调，就在执行它之前于 max_workers（64）以内补线程；空闲多余线程回缩到 target。
 - Submit 不等待：成功时消费（移动）callback；失败时不消费 callback、不保留 owner。失败码区分 queue_full / closed / out_of_memory，空回调返回 invalid_argument。tag 原样交给 validate，供调用方判定调用是否过期。
 - 每次调用都带 started/finished/released 三态观测。调用方周期性 Poll 时，池对每个真正执行过的调用恰好分类一次：timeout 内完成记为 healthy、超时仍在运行记为 slow，通过 Hooks 上报。validate 拒绝或抛出的调用记为已跳过，不报 healthy/slow。timeout 为 0 时不判超时。NextWake 给出最早的未完成调用可能超时的时刻。
 - validate 在回调线程执行、执行前调用，返回 false 跳过这次过期调用；on_healthy / on_slow 在 Poll 线程执行；on_activity 在工作线程执行。钩子必须线程安全，不得销毁所属 CallbackPool。钩子异常只计入 FailureCount。owner 是不透明句柄，池只持有并原样回传，绝不解引用。空闲回调对象链在并发 Submit 下由独立互斥量保护。

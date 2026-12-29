@@ -7,8 +7,10 @@
 //       用于把"有界 MPSC 命令队列 + 单驱动线程 + 定时器"这类多路复用的控制平面，与
 //       "回调在可伸缩工作线程上执行、慢回调被隔离"的数据平面解耦。
 // 设计要点:
-//   - 固定保留 target_workers 条回调线程；某条线程卡在用户回调里时，其它回调改用空闲线程，
-//     没有空闲线程就再创建，直到 max_workers。空闲回调线程多于目标数时会回缩。
+//   - 固定保留 target_workers 条回调线程。取走一条回调时，如果队列里还有回调、
+//     并且没有其它空闲线程，就在执行当前回调之前补线程，直到 max_workers。
+//     不能只在 Submit 当时看 idle：两条回调可以在唯一线程仍处于等待时一起入队，
+//     线程醒来只取走第一条，第二条会一直停在队列里。空闲线程多于目标数时回缩。
 //   - 有界 FIFO 回调队列。Submit 不等待：队列满返回 queue_full，不消费回调，由调用方决定重试。
 //   - 每次回调执行都带 started/finished/released 三态观测。调用方周期性 Poll 时，池对每个
 //     真正执行过的调用恰好分类一次：在 timeout 内完成记为 healthy，超时仍运行记为 slow，并通过
@@ -330,6 +332,7 @@ struct CallbackPool::State final : std::enable_shared_from_this<State> {
             for (;;) {
                 std::shared_ptr<Invocation> job;
                 bool stop = false;
+                bool spawn = false;
                 {
                     std::unique_lock lock(mu);
                     ++idle;
@@ -346,9 +349,23 @@ struct CallbackPool::State final : std::enable_shared_from_this<State> {
                     } else {
                         job = std::move(queue.front());
                         queue.pop_front();
+                        // idle 还含着当前这条即将离开等待的线程。idle == 1 表示没有别人在等。
+                        // 队列里仍有回调时必须先补线程，再执行刚刚取走的回调；否则这条回调
+                        // 不返回，后面的回调就没有线程来取。
+                        if (!queue.empty() && idle == 1 && live < max_workers && !stopping) {
+                            ++live;
+                            spawn = true;
+                        }
                     }
                 }
                 if (stop) return;
+                if (spawn) {
+                    try {
+                        StartReservedWorker();
+                    } catch (...) {
+                        NoteFailure(std::current_exception());
+                    }
+                }
                 RunInvocation(job);
                 {
                     std::lock_guard lock(mu);

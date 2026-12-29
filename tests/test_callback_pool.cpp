@@ -304,6 +304,34 @@ void TestConcurrentSubmitReusesJobs() {
     pool.Shutdown();
 }
 
+void TestQueuedBehindIdleWorkerStillRuns() {
+    // 唯一工作线程还在等待时，连续放进一条不返回的回调和一条普通回调。
+    // 旧实现只在 Submit 当时 idle==0 才补线程，两条都会看到 idle==1，于是只跑第一条。
+    // 200 次里 Release 卡住 17 次、TSan 卡住 44 次。这里重复足够多次，让回归稳定失败。
+    for (int attempt = 0; attempt < 100; ++attempt) {
+        Pool::Options options;
+        options.target_workers = 1;
+        options.max_workers = 2;
+        options.timeout = Pool::Duration::zero();
+        Pool pool(std::move(options));
+
+        std::atomic<int> primed{0};
+        Pool::Callback prime = [&] { primed.store(1, std::memory_order_release); };
+        INFRA_CHECK(pool.Submit(MakeOwner(), 0, prime));
+        INFRA_CHECK(WaitUntil(primed, 1, 1s));
+
+        auto gate = std::make_shared<std::latch>(1);
+        std::atomic<int> other{0};
+        Pool::Callback blocked = [gate] { gate->wait(); };
+        Pool::Callback next = [&] { other.store(1, std::memory_order_release); };
+        INFRA_CHECK(pool.Submit(MakeOwner(), 0, blocked));
+        INFRA_CHECK(pool.Submit(MakeOwner(), 0, next));
+        INFRA_CHECK(WaitUntil(other, 1, 200ms));
+        gate->count_down();
+        pool.Shutdown();
+    }
+}
+
 void TestShutdownWhileBlockedDoesNotTerminate() {
     for (int i = 0; i < 4; ++i) {
         auto gate = std::make_shared<std::latch>(1);
@@ -337,6 +365,7 @@ int main() {
         TestValidateThrowDoesNotTerminate();
         TestHookThrowDoesNotSkipOtherClassifications();
         TestConcurrentSubmitReusesJobs();
+        TestQueuedBehindIdleWorkerStillRuns();
         TestShutdownWhileBlockedDoesNotTerminate();
         std::cout << "infra_callback_pool_tests: PASS\n";
         return 0;
