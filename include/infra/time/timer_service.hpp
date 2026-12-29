@@ -228,6 +228,7 @@ private:
         std::atomic<int> settle_waiters{0};
         std::vector<DriverTimer> active;
         std::vector<std::uint32_t> free_ids;
+        // 推迟投递的槽。析构或取消必须先把这里的指针清掉，再释放槽，FlushHeld 不能再碰它。
         std::vector<Slot*> held_;
         bool scan_held{false};
         std::unique_ptr<TimingWheel<Clock>> wheel;
@@ -288,6 +289,9 @@ private:
         }
 
         void ReleaseIndex(const std::shared_ptr<Slot>& slot) {
+            // held_ 里是裸指针。先摘掉再丢掉最后一份 shared_ptr，否则本轮 Drain 之后的
+            // FlushHeld 会读到已经释放的槽。
+            ForgetHeld(slot.get());
             const auto index = slot->index;
             if (index == Slot::kNoIndex) return;
             slot->index = Slot::kNoIndex;
@@ -334,6 +338,13 @@ private:
             }
         }
 
+        void ForgetHeld(Slot* slot) noexcept {
+            if (slot == nullptr) return;
+            for (Slot*& existing : held_) {
+                if (existing == slot) existing = nullptr;
+            }
+        }
+
         void RememberHeld(Slot* slot) {
             try {
                 for (Slot* existing : held_) {
@@ -363,6 +374,7 @@ private:
             std::size_t keep = 0;
             for (std::size_t index = 0; index < held_.size(); ++index) {
                 Slot* key = held_[index];
+                if (key == nullptr) continue;
                 auto* found = Find(key);
                 if (found == nullptr || !found->awaiting_dispatch || !found->callback) {
                     if (found != nullptr) found->awaiting_dispatch = false;

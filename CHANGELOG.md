@@ -15,6 +15,8 @@ project version and tagged as `vX.Y.Z`.
 
 ### Fixed
 
+- Count a timer in `Size()` before the overflow insert, not after. An allocation failure runs the error callback while the node is already on the due list; `Cancel` or `AdvanceTo` there used to drop a count that `Arm` then added back, so `Size()` stayed at 1 after the timer was gone.
+- Drop a deferred timer from the driver's held list before releasing its slot. Destroying that timer on the driver thread, after the callback queue had refused it, freed the slot and the next `FlushHeld` read it (`heap-use-after-free` in `Find`).
 - Keep a separate epoch participant per skip-list domain on each thread. One shared participant terminated the process when a comparator entered another list of the same type while the outer guard was still active.
 - Do not leave a failed positioned async write's reservation on the append cursor. `Append` reservations stay put after submit; a `WriteAt` that finishes without a later reservation returns the cursor to the bytes actually committed. A zero-byte `EFBIG` at offset 4096 no longer makes the next append land at 4097.
 - Classify a callback as slow from its own finish time, not from when `Poll` happens to run. A callback that returned inside the timeout was reported slow if the owner polled later, which cleared the wrong strike on `TimerService`.
