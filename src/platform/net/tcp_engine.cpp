@@ -32,6 +32,7 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <mswsock.h>
+#include <mstcpip.h>
 #ifndef ECANCELED
 #define ECANCELED 125
 #endif
@@ -402,6 +403,7 @@ struct TcpEngine::Impl {
     std::atomic<std::uint64_t> hook_io{0};
     std::atomic<std::uint64_t> hook_max_recv{0};
     std::atomic<std::uint64_t> hook_max_send{0};
+    bool fast_connect_failure = false;
 #endif
 
     ~Impl() { Destroy(); }
@@ -903,6 +905,9 @@ bool TcpEngine::Impl::PostAccept(std::uint32_t listener_index, bool multishot) {
 }
 
 Status TcpEngine::Impl::SubmitConnect(Ipv4Address address, ConnectHandler handler, void* user) {
+#ifdef INFRA_ENABLE_TEST_HOOKS
+    (void)fast_connect_failure;
+#endif
     if (!CanSubmit()) return Fail(Errc::closed, "tcp engine is stopped");
     const std::uint32_t op_index = AllocOp();
     if (op_index == kNoOp) {
@@ -1439,6 +1444,21 @@ Status TcpEngine::Impl::SubmitConnect(Ipv4Address address, ConnectHandler handle
         ReleaseOp(op_index);
         return loaded;
     }
+#ifdef INFRA_ENABLE_TEST_HOOKS
+    if (fast_connect_failure) {
+        TCP_INITIAL_RTO_PARAMETERS rto{};
+        rto.Rtt = 300;
+        rto.MaxSynRetransmissions = 0;
+        DWORD ignored = 0;
+        if (WSAIoctl(socket, SIO_TCP_INITIAL_RTO, &rto, sizeof(rto), nullptr, 0, &ignored, nullptr,
+                     nullptr) != 0) {
+            const int err = WSAGetLastError();
+            CloseSocket(socket);
+            ReleaseOp(op_index);
+            return OsFail("SIO_TCP_INITIAL_RTO", err);
+        }
+    }
+#endif
     Op& op = ops[op_index];
     op.kind = OpKind::Connect;
     op.fd = socket;
@@ -1858,6 +1878,12 @@ Status TcpEngine::TestSetSendBuffer(Connection connection, int bytes) {
         return OsFail("SO_SNDBUF", OsErrno());
     }
 #endif
+    return {};
+}
+
+Status TcpEngine::TestArmFastConnectFailure() {
+    if (Status admitted = impl_->Admit(); !admitted) return admitted;
+    impl_->fast_connect_failure = true;
     return {};
 }
 #endif

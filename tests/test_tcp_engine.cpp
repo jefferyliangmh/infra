@@ -448,6 +448,7 @@ void TestRefusedConnect() {
         Errc* code;
     } box{&mu, &cv, &done, &code};
     const auto held = BindWithoutListen();
+    INFRA_CHECK(static_cast<bool>(runner.engine->TestArmFastConnectFailure()));
     INFRA_CHECK(static_cast<bool>(runner.engine->Connect(
         Loopback(held.port),
         [](void* user, infra::Result<Connection> result) {
