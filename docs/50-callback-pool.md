@@ -10,7 +10,7 @@
 
 - 工作线程生命周期：固定保留 `target_workers`。唯一空闲线程一次取走回调时，若队列里还有回调，就在执行这条回调之前于 `max_workers` 以内补线程。只在 `Submit` 当时看 `idle` 不够：两条回调可以在线程仍处于等待时一起入队。空闲多余线程回缩到 `target`。
 - 有界 FIFO 回调队列与回调对象复用：满载反复触发不按次向堆申请。
-- 每次调用的三态观测（started / finished / released）。`Poll` 只对真正开始执行的调用分类一次：timeout 内完成记为 healthy，超时仍在运行记为 slow。`validate` 返回 false 或抛出的调用记为已跳过，不报 healthy、也不报 slow。timeout 为 0 时不判超时。
+- 每次调用的三态观测（started / finished / released）。`Poll` 只对真正开始执行的调用分类一次：用回调自己的完成时刻判断，timeout 内结束的记为 healthy，结束时刻晚于 timeout、或到了 timeout 仍在运行的记为 slow。观察晚了不能把已经按时结束的调用改成 slow。`validate` 返回 false 或抛出的调用记为已跳过，不报 healthy、也不报 slow。timeout 为 0 时不判超时。
 - 安全关闭：汇合已返回的线程、分离仍阻塞的线程，绝不因析构自己的 joinable 句柄而 `terminate`。
 
 池不拥有：

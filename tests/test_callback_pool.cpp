@@ -104,6 +104,55 @@ void TestSlowAndHealthyHooks() {
     pool.Shutdown();
 }
 
+void TestLatePollKeepsFastCallbackHealthy() {
+    // 回调立刻返回。等过了 timeout 再 Poll，仍应按完成时刻记 healthy，不能记 slow。
+    Pool::Options options;
+    options.target_workers = 1;
+    options.max_workers = 1;
+    options.timeout = 40ms;
+    std::atomic<int> healthy{0};
+    std::atomic<int> slow{0};
+    Pool::Hooks hooks;
+    hooks.on_healthy = [&](void*) { healthy.fetch_add(1, std::memory_order_relaxed); };
+    hooks.on_slow = [&](void*) { slow.fetch_add(1, std::memory_order_relaxed); };
+    Pool pool(std::move(options), std::move(hooks));
+
+    std::atomic<int> ran{0};
+    Pool::Callback callback = [&] { ran.store(1, std::memory_order_release); };
+    INFRA_CHECK(pool.Submit(MakeOwner(), 1, callback));
+    INFRA_CHECK(WaitUntil(ran, 1, 1s));
+    std::this_thread::sleep_for(80ms);
+    pool.Poll(Pool::Clock::now());
+    INFRA_CHECK(healthy.load(std::memory_order_acquire) == 1);
+    INFRA_CHECK(slow.load(std::memory_order_acquire) == 0);
+    pool.Shutdown();
+}
+
+void TestOverrunStaysSlowAfterItReturns() {
+    Pool::Options options;
+    options.target_workers = 1;
+    options.max_workers = 1;
+    options.timeout = 20ms;
+    std::atomic<int> healthy{0};
+    std::atomic<int> slow{0};
+    Pool::Hooks hooks;
+    hooks.on_healthy = [&](void*) { healthy.fetch_add(1, std::memory_order_relaxed); };
+    hooks.on_slow = [&](void*) { slow.fetch_add(1, std::memory_order_relaxed); };
+    Pool pool(std::move(options), std::move(hooks));
+
+    std::atomic<int> ran{0};
+    Pool::Callback callback = [&] {
+        std::this_thread::sleep_for(80ms);
+        ran.store(1, std::memory_order_release);
+    };
+    INFRA_CHECK(pool.Submit(MakeOwner(), 1, callback));
+    INFRA_CHECK(WaitUntil(ran, 1, 1s));
+    pool.Poll(Pool::Clock::now());
+    INFRA_CHECK(slow.load(std::memory_order_acquire) == 1);
+    INFRA_CHECK(healthy.load(std::memory_order_acquire) == 0);
+    pool.Shutdown();
+}
+
 void TestBlockedCallbackDoesNotStallOthers() {
     Pool::Options options;
     options.target_workers = 1;
@@ -358,6 +407,8 @@ int main() {
         TestExecuteOffCallerThread();
         TestValidateSkipsStaleInvocation();
         TestSlowAndHealthyHooks();
+        TestLatePollKeepsFastCallbackHealthy();
+        TestOverrunStaysSlowAfterItReturns();
         TestBlockedCallbackDoesNotStallOthers();
         TestQueueFullDoesNotConsumeCallback();
         TestCallbackExceptionIsolated();

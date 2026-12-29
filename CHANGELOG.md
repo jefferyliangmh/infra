@@ -15,6 +15,7 @@ project version and tagged as `vX.Y.Z`.
 
 ### Fixed
 
+- Classify a callback as slow from its own finish time, not from when `Poll` happens to run. A callback that returned inside the timeout was reported slow if the owner polled later, which cleared the wrong strike on `TimerService`.
 - Do not hand out more token-bucket credit than `burst` when the rate is above 2^53. Counts were stored in `double`, so a full bucket granted `burst + 1` (and 103 extra tokens at `UINT64_MAX`) and `TryAcquire(burst + 1)` succeeded. Refill is integer nanoseconds; a leftover fraction of a byte is kept for the next refill.
 - Spawn another callback worker when the only idle worker dequeues one callback and more remain queued, up to `max_workers`. Two callbacks can be queued while that worker is still inside its wait; previously it ran only the first, and the second stayed queued for as long as the first did not return.
 - Do not count a skipped or `validate`-failed callback as healthy. `TimerService` clears its consecutive-slow count on healthy, so a cancelled invocation was wiping a strike that should still lead to quarantine. `validate`, `on_healthy`, and `on_slow` exceptions are now counted and isolated; a throwing `validate` no longer hits `std::terminate` from a `noexcept` worker. The callback-object freelist is guarded so concurrent `Submit` calls do not race on it.

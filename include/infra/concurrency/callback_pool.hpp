@@ -13,7 +13,8 @@
 //     线程醒来只取走第一条，第二条会一直停在队列里。空闲线程多于目标数时回缩。
 //   - 有界 FIFO 回调队列。Submit 不等待：队列满返回 queue_full，不消费回调，由调用方决定重试。
 //   - 每次回调执行都带 started/finished/released 三态观测。调用方周期性 Poll 时，池对每个
-//     真正执行过的调用恰好分类一次：在 timeout 内完成记为 healthy，超时仍运行记为 slow，并通过
+//     真正执行过的调用恰好分类一次：完成时刻在 timeout 内记为 healthy，完成时刻超出 timeout
+//     或到点仍在运行记为 slow。分类看回调自己的时间，不看 Poll 来得有多晚，并通过
 //     Hooks 回调上报，由调用方实施策略（例如连续 slow 触发隔离）。validate 拒绝或抛出的调用
 //     记为已跳过，不报 healthy、也不报 slow，避免一次过期调用把调用方的连续超时计数清零。
 //     timeout 为 0 时不判超时。
@@ -136,6 +137,7 @@ struct CallbackPool::State final : std::enable_shared_from_this<State> {
         std::uint64_t tag{0};
         Callback callback;
         std::atomic<std::int64_t> started_ns{-1};
+        std::atomic<std::int64_t> finished_ns{-1};
         // 0 = 未分类，1 = 已按 slow 上报，2 = 已按 healthy 上报，3 = 已跳过（过期或 validate 失败）。
         std::atomic<std::uint8_t> account{0};
         std::atomic<bool> finished{false};
@@ -414,6 +416,7 @@ struct CallbackPool::State final : std::enable_shared_from_this<State> {
         } catch (...) {
             NoteFailure(std::current_exception());
         }
+        job->finished_ns.store(Clock::now().time_since_epoch().count(), std::memory_order_release);
         job->finished.store(true, std::memory_order_release);
         job->released.store(true, std::memory_order_release);
         WakeOwner();
@@ -429,6 +432,7 @@ struct CallbackPool::State final : std::enable_shared_from_this<State> {
                 job->callback = nullptr;
                 job->tag = 0;
                 job->started_ns.store(-1, std::memory_order_relaxed);
+                job->finished_ns.store(-1, std::memory_order_relaxed);
                 job->account.store(0, std::memory_order_relaxed);
                 job->finished.store(false, std::memory_order_relaxed);
                 job->released.store(false, std::memory_order_relaxed);
@@ -536,10 +540,22 @@ struct CallbackPool::State final : std::enable_shared_from_this<State> {
             for (auto& job : inflight) {
                 const bool done = job->finished.load(std::memory_order_acquire);
                 const auto started = job->started_ns.load(std::memory_order_acquire);
-                const bool timed =
-                    timing && started >= 0 && now >= TimePoint{Duration{started}} + timeout;
                 const auto account = job->account.load(std::memory_order_acquire);
-                if (timed && account == 0) poll_slow.push_back(job);
+                // 用回调自己的完成时刻，不用这次 Poll 的时刻。Poll 来晚了，不能把按时
+                // 结束的调用记成 slow；仍在跑并且已经超过 timeout 的，才是 slow。
+                bool overrun = false;
+                if (account == 0 && timing && started >= 0) {
+                    const auto deadline = TimePoint{Duration{started}} + timeout;
+                    if (!done) {
+                        overrun = now >= deadline;
+                    } else {
+                        const auto finished_ns =
+                            job->finished_ns.load(std::memory_order_acquire);
+                        overrun = finished_ns >= 0 &&
+                                  TimePoint{Duration{finished_ns}} >= deadline;
+                    }
+                }
+                if (overrun) poll_slow.push_back(job);
                 else if (done && account == 0) poll_healthy.push_back(job);
                 if (done) {
                     poll_done.push_back(std::move(job));
