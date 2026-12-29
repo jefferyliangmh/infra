@@ -48,6 +48,10 @@ struct TcpEngineOptions final {
     // 所属线程用时间轮登记，并把下一次到期传给 io_uring 或 IOCP 的等待超时。不修改时间轮。
     // 收到字节会重新计时。Linux 内核不支持带超时的 enter 时，Create 返回 not_supported。
     std::uint32_t idle_timeout_ms = 0;
+    // 默认关闭，发送仍是普通 send / WSASend。打开后 Linux 使用 SEND_ZC。
+    // 数据 CQE 带 IORING_CQE_F_MORE 时，缓冲一直持有到 IORING_CQE_F_NOTIF。
+    // 提交成功不表示这次没有拷贝。Windows 没有这套行为，Create 返回 not_supported。
+    bool send_zero_copy = false;
 };
 
 // 用户态观测。内核 TCP 计数不在这里。四个字段都可从任意线程读取，不作为同步手段。

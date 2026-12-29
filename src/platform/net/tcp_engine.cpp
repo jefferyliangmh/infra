@@ -136,6 +136,9 @@ struct Op {
     std::uint32_t slot = 0;
     bool live = false;
     bool cancel_posted = false;
+    bool zc_data = false;
+    bool zc_notif = false;
+    int zc_res = 0;
     Socket fd = kInvalidSocket;
     sockaddr_in addr{};
     socklen_t addr_len = 0;
@@ -527,6 +530,9 @@ struct TcpEngine::Impl {
         if (request.provided_multishot_recv) {
             return Fail(Errc::not_supported, "provided-buffer multishot receive is not a Windows behavior");
         }
+        if (request.send_zero_copy) {
+            return Fail(Errc::not_supported, "zero-copy send is not a Windows behavior");
+        }
 #endif
         if (request.max_connections < 1 || request.max_connections > 100000) {
             return Fail(Errc::invalid_argument, "max_connections is out of range");
@@ -635,6 +641,9 @@ struct TcpEngine::Impl {
         ops[index].fd = kInvalidSocket;
         ops[index].on_connect = nullptr;
         ops[index].connect_user = nullptr;
+        ops[index].zc_data = false;
+        ops[index].zc_notif = false;
+        ops[index].zc_res = 0;
         return index;
     }
 
@@ -673,12 +682,19 @@ struct TcpEngine::Impl {
     }
 
     void ApplySocketOptions(Socket socket) noexcept {
-        if (!options.tcp_nodelay) return;
+        if (!options.tcp_nodelay && !options.send_zero_copy) return;
         const int on = 1;
 #if defined(_WIN32)
-        setsockopt(socket, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&on), sizeof(on));
+        if (options.tcp_nodelay) {
+            setsockopt(socket, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&on), sizeof(on));
+        }
 #else
-        setsockopt(socket, IPPROTO_TCP, TCP_NODELAY, &on, sizeof(on));
+        if (options.tcp_nodelay) {
+            setsockopt(socket, IPPROTO_TCP, TCP_NODELAY, &on, sizeof(on));
+        }
+        if (options.send_zero_copy) {
+            setsockopt(socket, SOL_SOCKET, SO_ZEROCOPY, &on, sizeof(on));
+        }
 #endif
     }
 
@@ -857,7 +873,7 @@ struct TcpEngine::Impl {
     void OnAccept(Op& op, int res, bool more);
     void OnConnect(Op& op, int res);
     void OnRecv(Op& op, int res, unsigned flags);
-    void OnSend(Op& op, int res);
+    void OnSend(Op& op, int res, unsigned flags);
     void OnCancel(std::uint32_t index);
     void OnWake(std::uint32_t index);
     [[nodiscard]] Status Loop();
@@ -1249,7 +1265,7 @@ void TcpEngine::Impl::PostSend(std::uint32_t index) {
     Op& op = ops[op_index];
     op.kind = OpKind::Send;
     op.slot = index;
-    sqe->opcode = IORING_OP_SEND;
+    sqe->opcode = options.send_zero_copy ? IORING_OP_SEND_ZC : IORING_OP_SEND;
     sqe->fd = conn.fd;
     sqe->addr = reinterpret_cast<std::uint64_t>(view.data() + conn.send_offset);
     sqe->len = static_cast<std::uint32_t>(view.size() - conn.send_offset);
@@ -1310,7 +1326,7 @@ void TcpEngine::Impl::HandleLinuxCqe(const io_uring_cqe& cqe) {
     case OpKind::Accept: OnAccept(*op, cqe.res, more); break;
     case OpKind::Connect: OnConnect(*op, cqe.res); break;
     case OpKind::Recv: OnRecv(*op, cqe.res, cqe.flags); break;
-    case OpKind::Send: OnSend(*op, cqe.res); break;
+    case OpKind::Send: OnSend(*op, cqe.res, cqe.flags); break;
     case OpKind::Cancel: OnCancel(index); break;
     case OpKind::Wake: OnWake(index); break;
     }
@@ -1465,9 +1481,26 @@ void TcpEngine::Impl::OnRecv(Op& op, int res, unsigned flags) {
     if (conns[index].closing) Finish(index);
 }
 
-void TcpEngine::Impl::OnSend(Op& op, int res) {
+void TcpEngine::Impl::OnSend(Op& op, int res, unsigned flags) {
     const std::uint32_t op_index = static_cast<std::uint32_t>(&op - ops.data());
     const std::uint32_t index = op.slot;
+#if !defined(_WIN32)
+    // 数据 CQE 带 F_MORE 时内核还引用着缓冲。操作槽和 user_data 必须留到 NOTIF，
+    // 否则通知会落到复用后的槽上，缓冲也会提前释放。
+    if (options.send_zero_copy) {
+        if ((flags & IORING_CQE_F_NOTIF) != 0) {
+            op.zc_notif = true;
+        } else {
+            op.zc_data = true;
+            op.zc_res = res;
+            if ((flags & IORING_CQE_F_MORE) == 0) op.zc_notif = true;
+        }
+        if (!op.zc_data || !op.zc_notif) return;
+        res = op.zc_res;
+    }
+#else
+    (void)flags;
+#endif
     ReleaseOp(op_index);
     if (outstanding > 0) --outstanding;
     Conn& conn = conns[index];
@@ -1904,7 +1937,7 @@ void TcpEngine::Impl::HandleWindows(const OVERLAPPED_ENTRY& entry) {
     switch (op->kind) {
     case OpKind::Connect: OnConnect(*op, res); break;
     case OpKind::Recv: OnRecv(*op, res, 0); break;
-    case OpKind::Send: OnSend(*op, res); break;
+    case OpKind::Send: OnSend(*op, res, 0); break;
     case OpKind::Cancel: OnCancel(static_cast<std::uint32_t>(op - ops.data())); break;
     case OpKind::Wake: OnWake(static_cast<std::uint32_t>(op - ops.data())); break;
     case OpKind::Accept: break;

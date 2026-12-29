@@ -1540,6 +1540,70 @@ void TestIdleTimeout() {
     INFRA_CHECK(runner.engine->Stats().connections == 0);
 }
 
+void TestSendZeroCopy() {
+    TcpEngineOptions options = Small();
+    options.send_zero_copy = true;
+    options.read_buffer_bytes = 4096;
+    options.max_queued_buffers = 64;
+#if defined(_WIN32)
+    auto created = TcpEngine::Create(options);
+    INFRA_CHECK(!created);
+    INFRA_CHECK(created.error().code == Errc::not_supported);
+#else
+    Gate gate;
+    auto engine = TcpEngine::Create(options);
+    INFRA_CHECK(engine.has_value());
+    Runner runner(std::move(*engine));
+    INFRA_CHECK(static_cast<bool>(runner.engine->SetReadHandler(
+        [](void* user, Connection connection, ByteView bytes) {
+            auto* runner = static_cast<Runner*>(user);
+            Buffer out(bytes.size());
+            std::memcpy(out.MutableView().data(), bytes.data(), bytes.size());
+            NoteFault(static_cast<bool>(runner->engine->Write(connection, out)), "zero-copy echo");
+        },
+        &runner)));
+    INFRA_CHECK(static_cast<bool>(runner.engine->SetCloseHandler(
+        [](void* user, Connection, const infra::Error& error) {
+            auto* gate = static_cast<Gate*>(user);
+            std::lock_guard lock(gate->mu);
+            ++gate->closes;
+            gate->close_code = error.code;
+            gate->cv.notify_all();
+        },
+        &gate)));
+    auto bound = runner.engine->Listen(
+        Loopback(0),
+        [](void* user, Connection) {
+            auto* gate = static_cast<Gate*>(user);
+            std::lock_guard lock(gate->mu);
+            ++gate->accepts;
+            gate->cv.notify_all();
+        },
+        &gate);
+    INFRA_CHECK(bound.has_value());
+    runner.Start();
+    const Socket fd = Dial(bound->port);
+    INFRA_CHECK(fd != kInvalid);
+    gate.WaitAccepts(1);
+    std::vector<std::byte> payload(65536);
+    for (std::size_t i = 0; i < payload.size(); ++i) {
+        payload[i] = static_cast<std::byte>((i * 13u) & 0xffu);
+    }
+    INFRA_CHECK(SendAll(fd, payload.data(), payload.size()));
+    std::vector<std::byte> back(payload.size());
+    INFRA_CHECK(RecvExact(fd, back.data(), back.size()));
+    INFRA_CHECK(back == payload);
+    ::shutdown(fd, SHUT_WR);
+    gate.WaitCloses(1);
+    INFRA_CHECK(gate.close_code == Errc::closed);
+    INFRA_CHECK(gate.closes == 1);
+    CloseSocket(fd);
+    runner.Stop();
+    INFRA_CHECK(runner.run_ok);
+    INFRA_CHECK(runner.engine->Stats().connections == 0);
+#endif
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -1568,6 +1632,7 @@ int main(int argc, char** argv) {
         TestListenersReuseAndNodelayOff();
         TestShutdownWriteKeepsRead();
         TestIdleTimeout();
+        TestSendZeroCopy();
         TestEmptyWriteOnEngineThread();
         if (const char* fault = g_fault.load()) {
             std::cerr << "callback check failed: " << fault << '\n';
