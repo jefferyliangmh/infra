@@ -140,6 +140,18 @@ public:
     void AdvanceAppendOffset(std::uint64_t offset) noexcept {
         AdvanceMaximum(append_offset_, offset);
     }
+    // 定位写只在自己仍占着尾部预留时收回未提交的部分。后来的预留不回退。
+    void ReleasePositionedTail(std::uint64_t reserved_end,
+                               std::uint64_t committed_end) noexcept {
+        if (committed_end > reserved_end) return;
+        auto current = append_offset_.load(std::memory_order_relaxed);
+        while (current == reserved_end && committed_end < current) {
+            if (append_offset_.compare_exchange_weak(
+                    current, committed_end, std::memory_order_release,
+                    std::memory_order_relaxed))
+                return;
+        }
+    }
 
 private:
     // 并发写请求的完成顺序可能不同，文件长度与 Append 游标只能单调增加，不能被旧完成回退。
@@ -178,6 +190,7 @@ private:
         std::size_t length{0};
         std::size_t completed{0};
         bool append_full_write{false};
+        std::uint64_t append_before{0};
         std::atomic<bool> cancel_requested{false};
         std::promise<Result<Buffer>> read_completion;
         std::promise<Result<std::size_t>> write_completion;
@@ -307,6 +320,7 @@ public:
             operation->offset = offset;
             operation->length = data.Size();
             operation->buffer = std::move(data);
+            operation->append_before = file_state->AppendOffset();
             auto future = operation->write_completion.get_future();
             auto cancel = MakeCancel(operation);
             const Status submitted = Submit(operation);
@@ -795,6 +809,10 @@ private:
                 if (operation->append_full_write && operation->completed != 0)
                     operation->file->UpdateSize(
                         operation->offset, operation->completed);
+                else if (!operation->append_full_write && operation->file)
+                    operation->file->ReleasePositionedTail(
+                        operation->offset + static_cast<std::uint64_t>(operation->length),
+                        operation->append_before);
                 operation->file.reset();
                 operation->write_completion.set_value(
                     std::unexpected(*failure));
@@ -823,6 +841,18 @@ private:
             const auto written = operation->append_full_write
                 ? operation->completed : static_cast<std::size_t>(bytes);
             operation->file->UpdateSize(operation->offset, written);
+            if (!operation->append_full_write) {
+                std::uint64_t committed = operation->append_before;
+                if (written != 0 &&
+                    written <= (std::numeric_limits<std::uint64_t>::max)() - operation->offset) {
+                    committed = (std::max)(
+                        committed,
+                        operation->offset + static_cast<std::uint64_t>(written));
+                }
+                operation->file->ReleasePositionedTail(
+                    operation->offset + static_cast<std::uint64_t>(operation->length),
+                    committed);
+            }
             operation->file.reset();
             operation->write_completion.set_value(written);
         }
