@@ -416,8 +416,11 @@ private:
             node->hook_arg = hook_arg;
             node->deadline_tick = TickOf(when);
             node->order = next_order++;
-            Schedule(node);
+            // 先计入 Size，再 Schedule。溢出表分配失败时，错误回调里可以 Cancel 或
+            // AdvanceTo 把这个节点当场清掉；那些路径会减计数。若等 Schedule 返回再加，
+            // 回调已经按“还没加上”处理过，这里会留下一个消不掉的 1。
             if (!was_armed) ++size;
+            Schedule(node);
             return {};
         }
 

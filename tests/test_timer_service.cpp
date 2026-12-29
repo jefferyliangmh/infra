@@ -333,6 +333,52 @@ void TestRepeatedUnresponsiveCallbackIsReclaimed() {
     INFRA_CHECK(service.Shutdown());
 }
 
+void TestCancelledInvocationDoesNotClearSlowStrikes() {
+    // 不调用 Cancel：Cancel 会主动把 slow 计数清零，测不到“跳过的调用被当成 healthy”。
+    // 唯一回调线程先被堵住并记一次超时；下一次登记先进入回调队列，再被更新的登记盖过纪元。
+    // 旧实现会把这次跳过报成 healthy，把计数清零，于是后面只再超时一次还不够回收。
+    Service::Options options;
+    options.tick = 1ms;
+    options.callback_workers = 1;
+    options.max_callback_threads = 1;
+    options.callback_queue_capacity = 8;
+    options.callback_timeout = 20ms;
+    options.max_slow_callbacks = 2;
+    std::atomic<int> reclaimed{0};
+    options.error_handler = [&](std::exception_ptr) {
+        reclaimed.fetch_add(1, std::memory_order_relaxed);
+    };
+    Service service(std::move(options));
+
+    std::latch entered(1);
+    std::latch release(1);
+    auto timer = service.CreateTimer();
+    INFRA_CHECK(timer.ArmAfter(0ms, [&] {
+        entered.count_down();
+        release.wait();
+    }));
+    entered.wait();
+    std::this_thread::sleep_for(80ms);
+
+    std::atomic<int> stale_ran{0};
+    INFRA_CHECK(timer.ArmAfter(0ms, [&] { stale_ran.fetch_add(1, std::memory_order_relaxed); }));
+    // 等驱动线程把这次登记提交进回调队列，再盖过它的纪元。两条命令不能同一轮 Drain 里合并。
+    std::this_thread::sleep_for(50ms);
+    std::latch slow_done(1);
+    INFRA_CHECK(timer.ArmAfter(0ms, [&] {
+        std::this_thread::sleep_for(80ms);
+        slow_done.count_down();
+    }));
+    release.count_down();
+    slow_done.wait();
+    std::this_thread::sleep_for(40ms);
+    INFRA_CHECK(stale_ran.load(std::memory_order_acquire) == 0);
+    auto rejected = timer.ArmAfter(0ms, [] {});
+    INFRA_CHECK(!rejected && rejected.error().code == infra::Errc::cancelled);
+    INFRA_CHECK(reclaimed.load(std::memory_order_acquire) >= 1);
+    INFRA_CHECK(service.Shutdown());
+}
+
 void TestInvalidDelayAndMove() {
     Service service;
     auto timer = service.CreateTimer();
@@ -523,6 +569,7 @@ int main() {
         TestQueueFullKeepsPreviousArm();
         TestBlockedCallbackDoesNotStallOtherTimers();
         TestRepeatedUnresponsiveCallbackIsReclaimed();
+        TestCancelledInvocationDoesNotClearSlowStrikes();
         TestManyCancelsShareOneWait();
         TestFullLoadReusesCallbacks();
         std::cout << "infra_timer_service_tests: PASS\n";

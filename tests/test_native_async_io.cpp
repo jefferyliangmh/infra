@@ -25,7 +25,9 @@
 #include <vector>
 #if defined(__linux__)
 #include <arpa/inet.h>
+#include <csignal>
 #include <netinet/in.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -971,6 +973,90 @@ bool TestNativeBackend(bool require_native) {
     return true;
 }
 
+#if defined(__linux__)
+class FileSizeLimitGuard final {
+public:
+    explicit FileSizeLimitGuard(rlim_t bytes) {
+        if (::getrlimit(RLIMIT_FSIZE, &original_limit_) != 0)
+            throw std::runtime_error("getrlimit(RLIMIT_FSIZE) failed");
+        struct sigaction ignored {};
+        ignored.sa_handler = SIG_IGN;
+        ::sigemptyset(&ignored.sa_mask);
+        if (::sigaction(SIGXFSZ, &ignored, &original_action_) != 0)
+            throw std::runtime_error("sigaction(SIGXFSZ) failed");
+        signal_changed_ = true;
+        rlimit restricted = original_limit_;
+        restricted.rlim_cur = bytes;
+        if (::setrlimit(RLIMIT_FSIZE, &restricted) != 0) {
+            (void)::sigaction(SIGXFSZ, &original_action_, nullptr);
+            signal_changed_ = false;
+            throw std::runtime_error("setrlimit(RLIMIT_FSIZE) failed");
+        }
+        limit_changed_ = true;
+    }
+    ~FileSizeLimitGuard() noexcept {
+        if (limit_changed_) (void)::setrlimit(RLIMIT_FSIZE, &original_limit_);
+        if (signal_changed_) (void)::sigaction(SIGXFSZ, &original_action_, nullptr);
+    }
+    FileSizeLimitGuard(const FileSizeLimitGuard&) = delete;
+    FileSizeLimitGuard& operator=(const FileSizeLimitGuard&) = delete;
+
+private:
+    rlimit original_limit_{};
+    struct sigaction original_action_{};
+    bool signal_changed_{false};
+    bool limit_changed_{false};
+};
+
+void TestFailedPositionedWriteDoesNotMoveAppendCursor() {
+    infra::io::NativeAsyncIoOptions options{};
+    options.queue_depth = 8;
+    options.completion_threads = 1;
+    auto created = infra::io::NativeAsyncIoService::Create(options);
+    if (!created) {
+        if (IsOptionalKernelFeatureError(created.error())) return;
+        throw std::runtime_error(created.error().ToString());
+    }
+    auto service = std::move(*created);
+    const auto path = std::filesystem::temp_directory_path() /
+        ("infra-positioned-fail-" +
+         std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) +
+         ".bin");
+    auto opened = service->OpenWrite(path, infra::io::WriteMode::truncate);
+    INFRA_CHECK(opened);
+    auto writer = std::move(*opened);
+    {
+        FileSizeLimitGuard limit(0);
+        auto failed = service->WriteAt(writer, 4096, MakeBuffer({0x5a}));
+        INFRA_CHECK(failed);
+        auto result = failed->Get();
+        INFRA_CHECK(!result && result.error().code == infra::Errc::io_error);
+        INFRA_CHECK(result.error().system_error.value() == EFBIG);
+        INFRA_CHECK(writer->Size() == 0);
+    }
+    auto appended = service->Append(writer, MakeBuffer({static_cast<unsigned>('A')}));
+    INFRA_CHECK(appended);
+    auto wrote = appended->Get();
+    INFRA_CHECK(wrote && *wrote == 1);
+    auto synced = service->Sync(writer);
+    INFRA_CHECK(synced && synced->Get());
+    INFRA_CHECK(writer->Size() == 1);
+    INFRA_CHECK(std::filesystem::file_size(path) == 1);
+    auto reader_result = service->OpenRead(path);
+    INFRA_CHECK(reader_result);
+    auto reader = std::move(*reader_result);
+    auto read = service->ReadAt(reader, 0, 1);
+    INFRA_CHECK(read);
+    auto data = read->Get();
+    INFRA_CHECK(data && data->Size() == 1);
+    INFRA_CHECK(data->View()[0] == std::byte{'A'});
+    writer.reset();
+    reader.reset();
+    INFRA_CHECK(service->Shutdown());
+    INFRA_CHECK(std::filesystem::remove(path));
+}
+#endif
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -988,6 +1074,9 @@ int main(int argc, char** argv) {
         TestIocpPartialWorkerStartupRollback();
 #endif
         if (!TestNativeBackend(require_native)) return 77;
+#if defined(__linux__)
+        TestFailedPositionedWriteDoesNotMoveAppendCursor();
+#endif
         std::cout << "infra_native_async_io_tests: PASS\n";
         return 0;
     } catch (const std::exception& exception) {

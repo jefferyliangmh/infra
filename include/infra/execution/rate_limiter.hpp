@@ -5,7 +5,8 @@
 // 模块: 执行控制组件：FIFO 令牌桶限速器
 // 职责: 按字节速率限制后台/低优先级 I/O，允许受控短时突发，并为多个等待请求提供 FIFO 公平顺序。
 // 设计要点:
-//   - BasicTokenBucket 将时钟注入，按 steady_clock 流逝时间补充令牌，无需后台补充线程。
+//   - BasicTokenBucket 将时钟注入，按流逝时间补充令牌，无需后台补充线程。
+//     整字节用整数累计，不足 1 字节的余数留到下次；桶容量是精确上界，不经过 double。
 //   - 桶容量约等于 100ms 配额且至少 4KiB；超出桶容量的大请求分段消费，避免永久等待。
 //   - RateLimiter 用等待链表保证 FIFO；TryAcquire 不得越过已有阻塞等待者。
 //   - Acquire 取消时不返还已扣减令牌，避免已经发放/消费的配额被重复使用。
@@ -16,7 +17,6 @@
 
 #include <algorithm>
 #include <chrono>
-#include <cmath>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
@@ -47,7 +47,10 @@ public:
         Refill(now);
         rate_ = bytes_per_second;
         burst_capacity_ = (std::max)(std::uint64_t{4096}, bytes_per_second / 10);
-        tokens_ = (std::min)(tokens_, static_cast<double>(burst_capacity_));
+        if (tokens_ > burst_capacity_) {
+            tokens_ = burst_capacity_;
+            residual_numer_ = 0;
+        }
         last_refill_ = now;
     }
 
@@ -61,9 +64,8 @@ public:
     [[nodiscard]] bool TryAcquire(std::uint64_t bytes, TimePoint now) noexcept {
         if (bytes == 0 || rate_ == 0) return true;
         Refill(now);
-        const double requested = static_cast<double>(bytes);
-        if (tokens_ < requested) return false;
-        tokens_ -= requested;
+        if (tokens_ < bytes) return false;
+        tokens_ -= bytes;
         return true;
     }
 
@@ -74,9 +76,8 @@ public:
         if (maximum == 0) return 0;
         if (rate_ == 0) return maximum;
         Refill(now);
-        const auto whole_tokens = static_cast<std::uint64_t>(tokens_);
-        const auto granted = (std::min)(maximum, whole_tokens);
-        tokens_ -= static_cast<double>(granted);
+        const auto granted = (std::min)(maximum, tokens_);
+        tokens_ -= granted;
         return granted;
     }
 
@@ -87,33 +88,71 @@ public:
         if (requested == 0 || rate_ == 0) return std::chrono::duration<double>::zero();
         Refill(now);
         const auto target_bytes = (std::min)(requested, burst_capacity_);
-        const double deficit = static_cast<double>(target_bytes) - tokens_;
-        if (deficit <= 0.0) return std::chrono::duration<double>::zero();
-
+        if (tokens_ >= target_bytes) return std::chrono::duration<double>::zero();
+        const auto deficit = target_bytes - tokens_;
         const auto estimate = std::chrono::duration<double>(
-            deficit / static_cast<double>(rate_));
+            static_cast<double>(deficit) / static_cast<double>(rate_));
         const auto minimum = std::chrono::duration<double>(
             std::chrono::microseconds{50});
         return (std::max)(estimate, minimum);
     }
 
 private:
-    // 按 elapsed_seconds * rate 线性补充，并在 burst_capacity 处封顶；倒退/相同时间不补充。
-    // 令牌使用 double 保存分数部分，实际授权时只发放整数字节，避免高频小间隔丢失累计配额。
+    // 按流逝时间补充整数字节，余数留到下一次，凑满 1 字节才发放。
+    // 不用 double：速率超过 2^53 后 double 不能表示每一个整数，封顶会多发或少发。
+    // 先拆成整秒和不足 1 秒的纳秒，避免把很长的时间一次性换成纳秒时溢出。
     void Refill(TimePoint now) noexcept {
         if (rate_ == 0 || now <= last_refill_) return;
-        const double elapsed =
-            std::chrono::duration<double>(now - last_refill_).count();
-        const double replenished =
-            tokens_ + elapsed * static_cast<double>(rate_);
-        tokens_ = (std::min)(
-            replenished, static_cast<double>(burst_capacity_));
+        const auto elapsed = now - last_refill_;
         last_refill_ = now;
+        if (tokens_ >= burst_capacity_) {
+            residual_numer_ = 0;
+            return;
+        }
+        const auto whole_seconds = std::chrono::duration_cast<std::chrono::seconds>(elapsed);
+        const auto sub_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+            elapsed - whole_seconds);
+        const auto seconds = static_cast<std::uint64_t>(
+            whole_seconds.count() > 0 ? whole_seconds.count() : 0);
+        const auto subns = static_cast<std::uint64_t>(sub_ns.count() > 0 ? sub_ns.count() : 0);
+        if (seconds > 0) {
+            const auto room = burst_capacity_ - tokens_;
+            if (rate_ > room / seconds) {
+                tokens_ = burst_capacity_;
+                residual_numer_ = 0;
+                return;
+            }
+            if (Saturate(seconds * rate_)) return;
+        }
+        constexpr std::uint64_t kNanosPerSecond = 1000000000ull;
+        const std::uint64_t hi = rate_ / kNanosPerSecond;
+        const std::uint64_t lo = rate_ % kNanosPerSecond;
+        const std::uint64_t from_sub = subns * hi + (subns * lo) / kNanosPerSecond;
+        const std::uint64_t frac = (subns * lo) % kNanosPerSecond;
+        if (Saturate(from_sub)) return;
+        const std::uint64_t sum = residual_numer_ + frac;
+        if (Saturate(sum / kNanosPerSecond)) return;
+        residual_numer_ = sum % kNanosPerSecond;
+    }
+
+    // 加上 whole 个令牌。达到桶容量时清掉余数并返回 true。
+    [[nodiscard]] bool Saturate(std::uint64_t whole) noexcept {
+        if (whole == 0) return tokens_ >= burst_capacity_;
+        const auto room = burst_capacity_ - tokens_;
+        if (whole >= room) {
+            tokens_ = burst_capacity_;
+            residual_numer_ = 0;
+            return true;
+        }
+        tokens_ += whole;
+        return false;
     }
 
     std::uint64_t rate_{0};
     std::uint64_t burst_capacity_{4096};
-    double tokens_{0.0};
+    std::uint64_t tokens_{0};
+    // 不足 1 字节的余数，单位是 (纳秒 × (rate % 10^9)) 的分子，分母是 10^9。
+    std::uint64_t residual_numer_{0};
     TimePoint last_refill_{};
 };
 

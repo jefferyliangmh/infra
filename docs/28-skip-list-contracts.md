@@ -71,7 +71,10 @@ process default PMR resource. A null resource is rejected with
   thread already holds a guard (re-entrant) throws `std::logic_error`.
 
 User-supplied `Compare` operations and `Key`/`Value` copy/destructor logic must
-not re-enter the same SkipList. `Key`/`Value` destructors must be `noexcept`.
+not re-enter the same SkipList. Another SkipList of the same type may be used:
+each domain keeps its own thread-local epoch participant, so a nested call does
+not move the outer participant while its guard is still active. `Key`/`Value`
+destructors must be `noexcept`.
 A throwing comparator propagates the exception and does not corrupt the
 structure; a mutating operation interrupted before publishing a node releases it,
 while an already-published node is reclaimed by the normal path. Copy and move

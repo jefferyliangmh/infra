@@ -228,6 +228,7 @@ private:
         std::atomic<int> settle_waiters{0};
         std::vector<DriverTimer> active;
         std::vector<std::uint32_t> free_ids;
+        // 推迟投递的槽。析构或取消必须先把这里的指针清掉，再释放槽，FlushHeld 不能再碰它。
         std::vector<Slot*> held_;
         bool scan_held{false};
         std::unique_ptr<TimingWheel<Clock>> wheel;
@@ -288,6 +289,9 @@ private:
         }
 
         void ReleaseIndex(const std::shared_ptr<Slot>& slot) {
+            // held_ 里是裸指针。先摘掉再丢掉最后一份 shared_ptr，否则本轮 Drain 之后的
+            // FlushHeld 会读到已经释放的槽。
+            ForgetHeld(slot.get());
             const auto index = slot->index;
             if (index == Slot::kNoIndex) return;
             slot->index = Slot::kNoIndex;
@@ -334,6 +338,13 @@ private:
             }
         }
 
+        void ForgetHeld(Slot* slot) noexcept {
+            if (slot == nullptr) return;
+            for (Slot*& existing : held_) {
+                if (existing == slot) existing = nullptr;
+            }
+        }
+
         void RememberHeld(Slot* slot) {
             try {
                 for (Slot* existing : held_) {
@@ -363,6 +374,7 @@ private:
             std::size_t keep = 0;
             for (std::size_t index = 0; index < held_.size(); ++index) {
                 Slot* key = held_[index];
+                if (key == nullptr) continue;
                 auto* found = Find(key);
                 if (found == nullptr || !found->awaiting_dispatch || !found->callback) {
                     if (found != nullptr) found->awaiting_dispatch = false;
@@ -593,16 +605,19 @@ private:
             }
         }
 
-        void Drain() {
+        // 返回 true 表示这一批已经到上限，队列里可能还有命令。调用方不能因此去睡觉，
+        // 否则本轮没排完的登记会一直留在队列里，直到下一次无关的唤醒。
+        [[nodiscard]] bool Drain() {
             // 有界批处理：若生产者持续入队，一次把命令队列排空会让驱动线程被新命令
             // 一直牵住、到不了 AdvanceTo，到期定时器永不触发（回调 never fire）。每轮
             // 只处理一批，把推进时间轮的机会留出来。
             constexpr std::size_t kDrainBatch = 256;
             for (std::size_t i = 0; i < kDrainBatch; ++i) {
                 auto command = queue.TryPop();
-                if (!command) break;
+                if (!command) return false;
                 Apply(std::move(*command));
             }
+            return true;
         }
 
         void ReleaseAll() {
@@ -653,6 +668,8 @@ private:
                            slot->epoch.load(std::memory_order_acquire) <= tag;
                 };
                 pool_hooks.on_healthy = [](void* owner) {
+                    // 只有真正在时限内跑完的调用会走到这里。被 validate 跳过的调用不是 healthy，
+                    // 不能把这条定时器已经累计的无响应次数清掉。
                     static_cast<Slot*>(owner)->slow_strikes.store(0, std::memory_order_relaxed);
                 };
                 pool_hooks.on_slow = [this](void* owner) {
@@ -693,7 +710,7 @@ private:
                 ~Exit() {
                     try {
                         for (;;) {
-                            self->Drain();
+                            (void)self->Drain();
                             std::lock_guard lock(self->admit_mu);
                             if (self->queue.ApproximateSize() == 0) {
                                 self->closed.store(true, std::memory_order_release);
@@ -725,7 +742,7 @@ private:
                 try {
                     const auto now = Clock::now();
                     pool->Poll(now);
-                    Drain();
+                    const bool backlog = Drain();
                     FlushHeld();
                     const auto next = wheel->NextDeadline();
                     if (next && *next <= now) {
@@ -734,6 +751,7 @@ private:
                     }
                     const auto callback_wake = pool->NextWake(now);
                     if (callback_wake && *callback_wake <= now) continue;
+                    if (backlog) continue;
                     std::unique_lock lock(mu);
                     if (work || stopping.load(std::memory_order_acquire)) {
                         work = false;
