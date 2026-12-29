@@ -409,11 +409,10 @@ private:
             curr = NextOf(pred, level);
             while (curr != nullptr) {
                 if (IsNodeMarked(curr)) {
-                    if (TryUnlink(pred, curr, level)) {
-                        curr = NextOf(pred, level);
-                    } else {
-                        curr = NextOf(pred, level);
-                    }
+                    // 尽力帮助摘除标记节点，但无论如何都沿 curr 自身的后继越过它：
+                    // 若 pred 也被并发标记，NextOf(pred, level) 会剥掉标记位后仍返回 curr 本身，导致死循环。
+                    (void)TryUnlink(pred, curr, level);
+                    curr = NextOf(curr, level);
                     continue;
                 }
                 if (compare_(curr->key, key)) {
@@ -437,8 +436,9 @@ private:
             Node* curr = NextOf(pred, level);
             while (curr != target && curr != nullptr) {
                 if (IsNodeMarked(curr)) {
-                    if (TryUnlink(pred, curr, level)) curr = NextOf(pred, level);
-                    else curr = NextOf(pred, level);
+                    // 同上：越过标记节点用 curr 自身后继，避免 pred 被标记时死循环。
+                    (void)TryUnlink(pred, curr, level);
+                    curr = NextOf(curr, level);
                     continue;
                 }
                 pred = curr;
