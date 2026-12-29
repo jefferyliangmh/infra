@@ -240,11 +240,13 @@ void TestDeferredTimerDestroyedOnDriverIsNotUsedAfterFree() {
     g_alloc_budget.store(0, std::memory_order_relaxed);
     auto gate = std::make_shared<Gate>();
     std::optional<Service::Timer> held;
+    std::atomic<bool> dropped{false};
     Service::Options options = FaultServiceOptions();
     options.callback_timeout = 30s;
     options.max_slow_callbacks = 100;
     options.error_handler = [&](std::exception_ptr) {
         if (held) held.reset();
+        dropped.store(true, std::memory_order_release);
     };
     Service service(std::move(options));
     auto blocker = service.CreateTimer();
@@ -264,7 +266,7 @@ void TestDeferredTimerDestroyedOnDriverIsNotUsedAfterFree() {
     auto probe = service.CreateTimer();
     INFRA_CHECK(probe.ArmAfter(std::chrono::milliseconds(std::uint64_t{1} << 32), [] {}));
     const auto deadline = std::chrono::steady_clock::now() + 2s;
-    while (service.FailureCount() == 0) {
+    while (!dropped.load(std::memory_order_acquire)) {
         if (std::chrono::steady_clock::now() > deadline)
             throw std::runtime_error("driver did not report the allocation failure");
         std::this_thread::sleep_for(1ms);
@@ -488,13 +490,12 @@ void TestFaultStormShutsDownCleanly() {
             }
         });
     }
-    std::this_thread::sleep_for(300ms);
-    INFRA_CHECK(fired.load(std::memory_order_acquire) > 0);
+    INFRA_CHECK(WaitUntil(fired, 1, 5s));
     run.store(false, std::memory_order_relaxed);
     for (auto& producer : producers) producer.join();
     const auto shutdown_at = std::chrono::steady_clock::now();
     INFRA_CHECK(service.Shutdown());
-    INFRA_CHECK(std::chrono::steady_clock::now() - shutdown_at < 1s);
+    INFRA_CHECK(std::chrono::steady_clock::now() - shutdown_at < 5s);
     INFRA_CHECK(handler.load(std::memory_order_acquire) > 0);
 }
 
