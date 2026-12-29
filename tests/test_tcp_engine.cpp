@@ -1095,7 +1095,7 @@ int RunTerminateChild() {
     if (!bound) return 2;
     std::thread runner([&] { (void)(*held)->Run(); });
     const Socket fd = Dial(bound->port);
-    if (fd == kInvalid) return 3;
+    if (fd == kInvalid) return 4;
     runner.join();
     return 0;
 }
@@ -1115,7 +1115,9 @@ void TestTerminateInCallback() {
     INFRA_CHECK(GetExitCodeProcess(process.hProcess, &code));
     CloseHandle(process.hThread);
     CloseHandle(process.hProcess);
-    INFRA_CHECK(code == 3);
+    // ucrt 的 abort 默认带 _CALL_REPORTFAULT。x64 上先 __fastfail，进程码是
+    // 0xC0000409，不会走到 _exit(3)。3 只留给关掉 report-fault 的运行库。
+    INFRA_CHECK(code == 3 || code == 0xC0000409u);
 #else
     const pid_t child = fork();
     INFRA_CHECK(child >= 0);
