@@ -15,6 +15,8 @@ project version and tagged as `vX.Y.Z`.
 
 ### Fixed
 
+- Keep a separate epoch participant per skip-list domain on each thread. One shared participant terminated the process when a comparator entered another list of the same type while the outer guard was still active.
+- Do not leave a failed positioned async write's reservation on the append cursor. `Append` reservations stay put after submit; a `WriteAt` that finishes without a later reservation returns the cursor to the bytes actually committed. A zero-byte `EFBIG` at offset 4096 no longer makes the next append land at 4097.
 - Classify a callback as slow from its own finish time, not from when `Poll` happens to run. A callback that returned inside the timeout was reported slow if the owner polled later, which cleared the wrong strike on `TimerService`.
 - Do not hand out more token-bucket credit than `burst` when the rate is above 2^53. Counts were stored in `double`, so a full bucket granted `burst + 1` (and 103 extra tokens at `UINT64_MAX`) and `TryAcquire(burst + 1)` succeeded. Refill is integer nanoseconds; a leftover fraction of a byte is kept for the next refill.
 - Spawn another callback worker when the only idle worker dequeues one callback and more remain queued, up to `max_workers`. Two callbacks can be queued while that worker is still inside its wait; previously it ran only the first, and the second stayed queued for as long as the first did not return.

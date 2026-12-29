@@ -34,6 +34,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <memory_resource>
 #include <optional>
 #include <stdexcept>
@@ -504,26 +505,34 @@ private:
             UnlinkAtLevel(target, level);
     }
 
-    // 每个线程对每个 SkipList 实例类型缓存一个已注册的读参与者，避免每次操作重复注册。
-    struct ThreadLocalReader final {
+    // 每个线程按 Epoch 域各缓存一个参与者。不能全类型只留一个：比较器进入另一张
+    // 同类型表时会在外层 Guard 仍有效时移动那个参与者，而持有 Guard 的参与者禁止被移动。
+    struct ThreadLocalSlot final {
         const void* state_id = nullptr;
-        std::optional<Participant> participant;
+        std::unique_ptr<Participant> participant;
     };
 
-    [[nodiscard]] static ThreadLocalReader& LocalReader() {
-        static thread_local ThreadLocalReader slot;
-        return slot;
+    [[nodiscard]] static std::vector<ThreadLocalSlot>& LocalSlots() {
+        static thread_local std::vector<ThreadLocalSlot> slots;
+        return slots;
     }
 
     [[nodiscard]] Participant& GetParticipant() const {
-        ThreadLocalReader& slot = LocalReader();
-        if (!slot.participant.has_value() || slot.state_id != domain_.StateId()) {
-            auto registered = domain_.RegisterParticipant();
-            if (!registered) throw std::bad_alloc{};
-            slot.participant = std::move(*registered);
-            slot.state_id = domain_.StateId();
+        auto& slots = LocalSlots();
+        const void* const state_id = domain_.StateId();
+        for (const auto& slot : slots) {
+            if (slot.state_id == state_id && slot.participant)
+                return *slot.participant;
         }
-        return *slot.participant;
+        auto registered = domain_.RegisterParticipant();
+        if (!registered) throw std::bad_alloc{};
+        // 只丢掉已经离开临界区的其它域。嵌套调用时外层参与者仍 Active，不能析构。
+        std::erase_if(slots, [](const ThreadLocalSlot& slot) {
+            return slot.participant && !slot.participant->Active();
+        });
+        slots.push_back(ThreadLocalSlot{
+            state_id, std::make_unique<Participant>(std::move(*registered))});
+        return *slots.back().participant;
     }
 
     [[nodiscard]] Guard EnterGuard() const {

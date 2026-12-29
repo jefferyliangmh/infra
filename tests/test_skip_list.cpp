@@ -354,6 +354,27 @@ void TestReentrantDestructor() {
     INFRA_CHECK(reentrant.Empty());
 }
 
+struct CrossListCompare {
+    infra::containers::SkipList<int, int, CrossListCompare>* other = nullptr;
+    bool operator()(const int& left, const int& right) const {
+        if (other != nullptr) (void)other->Contains(left);
+        return left < right;
+    }
+};
+
+void TestNestedSameTypeListDoesNotTerminate() {
+    using List = infra::containers::SkipList<int, int, CrossListCompare>;
+    List inner(std::pmr::get_default_resource(), CrossListCompare{});
+    CrossListCompare compare;
+    compare.other = &inner;
+    List outer(std::pmr::get_default_resource(), compare);
+    INFRA_CHECK(inner.Insert(1, 1));
+    INFRA_CHECK(outer.Insert(0, 0));
+    INFRA_CHECK(outer.Insert(2, 2));
+    INFRA_CHECK(outer.Contains(2));
+    INFRA_CHECK(inner.Find(1) == 1);
+}
+
 void TestSynchronizedPoolResource() {
     // 显式线程安全资源：并发插入/删除共享同一个资源应安全且不串行化。
     std::pmr::synchronized_pool_resource resource;
@@ -483,6 +504,7 @@ int main() {
         TestConcurrentClearAndInsert();
         TestComparatorExceptionsPreserveStructure();
         TestReentrantDestructor();
+        TestNestedSameTypeListDoesNotTerminate();
         TestSynchronizedPoolResource();
         TestCollectGarbage();
         std::cout << "infra_containers_tests: PASS\n";
