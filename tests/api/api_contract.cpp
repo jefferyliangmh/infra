@@ -27,6 +27,8 @@
 #include <infra/observability/metrics.hpp>
 #include <infra/observability/trace_context.hpp>
 #include <infra/observability/tracing.hpp>
+#include <infra/time/timer_service.hpp>
+#include <infra/time/timing_wheel.hpp>
 
 #include <array>
 #include <chrono>
@@ -207,6 +209,29 @@ static_assert(std::is_trivially_copyable_v<infra::observability::SpanId>);
 static_assert(std::is_trivially_copyable_v<infra::observability::TraceContext>);
 static_assert(std::same_as<infra::observability::TraceParent, std::array<char, 55>>);
 static_assert(noexcept(std::declval<const infra::observability::TraceContext&>().IsValid()));
+
+using ApiTimingWheel = infra::time::TimingWheel<>;
+using ApiTimingWheelTimer = decltype(std::declval<ApiTimingWheel&>().CreateTimer());
+static_assert(!std::copy_constructible<ApiTimingWheel> && !std::move_constructible<ApiTimingWheel>);
+static_assert(!std::copy_constructible<ApiTimingWheelTimer> && std::move_constructible<ApiTimingWheelTimer>);
+static_assert(std::same_as<
+    decltype(std::declval<ApiTimingWheelTimer&>().ArmAfter(
+        std::chrono::milliseconds(1), ApiTimingWheel::Callback{})),
+    infra::Status>);
+static_assert(std::same_as<
+    decltype(std::declval<ApiTimingWheel&>().AdvanceTo(std::declval<ApiTimingWheel::TimePoint>())),
+    void>);
+static_assert(std::same_as<
+    decltype(std::declval<const ApiTimingWheel&>().NextDeadline()),
+    std::optional<ApiTimingWheel::TimePoint>>);
+
+using ApiTimerService = infra::time::TimerService;
+using ApiServiceTimer = decltype(std::declval<ApiTimerService&>().CreateTimer());
+static_assert(!std::copy_constructible<ApiTimerService> && !std::move_constructible<ApiTimerService>);
+static_assert(!std::copy_constructible<ApiServiceTimer> && std::move_constructible<ApiServiceTimer>);
+static_assert(std::same_as<decltype(&ApiTimerService::Shutdown), infra::Status (ApiTimerService::*)()>);
+static_assert(std::same_as<decltype(&ApiTimerService::OnDriverThread), bool (ApiTimerService::*)() const noexcept>);
+static_assert(std::same_as<decltype(&ApiTimerService::FailureCount), std::uint64_t (ApiTimerService::*)() const noexcept>);
 static_assert(noexcept(std::declval<const infra::observability::TraceContext&>().IsSampled()));
 static_assert(std::is_abstract_v<infra::observability::ITraceSink>);
 static_assert(std::has_virtual_destructor_v<infra::observability::ITraceSink>);

@@ -5,6 +5,8 @@
 Applications
 - infra::observability / execution / cache / containers
 - infra::concurrency：ThreadPool、BoundedMpscQueue、SnapshotStore、EpochDomain、EpochParticipant、EpochGuard
+- infra::time：线程限定的四层分层时间轮
+- infra::timer_service：单驱动线程推进时间轮，用户回调在可扩容的回调线程上执行，连续无响应的定时器会被取消并回收
 - infra::io：Linux POSIX / Windows native file handles
 - infra::async_io：portable ThreadPool offload facade
 - infra::native_async_io：Linux liburing/io_uring SQE -> CQE dispatcher；Windows FILE_FLAG_OVERLAPPED / IOCP -> GQCS workers

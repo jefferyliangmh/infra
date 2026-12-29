@@ -17,9 +17,11 @@
 | `infra::hash` | XXH64 单条与批量哈希 | P2b 全矩阵验证通过 |
 | `infra::filter` | 内存态 Bloom Filter 构建与并发查询 | P2c 已交付；退化探测边界、批量一致性及模型 Fuzz 已覆盖 |
 | `infra::cache` | 泛型分片 LRU 缓存 | P2d 已交付；事务边界、同键并发及模型 Fuzz 已覆盖 |
-| `infra::containers` | PMR 支持的泛型有序 SkipList | P2e 已交付；比较器异常、PMR 并发和 std::map 模型 Fuzz 已覆盖 |
+| `infra::containers` | 锁无关（lock-free）泛型有序 SkipList，CAS + 标记位 + Epoch/QSBR 延迟回收 | 比较器异常、并发插入/删除/混合读写、std::map 模型 Fuzz 已覆盖 |
 | `infra::compression` | 可插拔压缩 Codec Registry 与输出大小策略 | P2f 已交付；并发注册与共享 Codec 调用已验证 |
 | `infra::encoding` | 有界字节读写、LE 定宽整数、varint、长度前缀与重启式前缀压缩块 | P2i 已交付；ByteWriter 事务性、自引用追加和畸形 Block 验证已覆盖 |
+| `infra::time` | 四层 256 槽分层时间轮，线程内高频多路定时 | 单线程 O(1) 登记/取消，空转按占用槽跳跃 |
+| `infra::timer_service` | 一个驱动线程加回调线程池的多生产者定时服务 | 用户回调不在驱动线程执行；堵住的回调不拖住其它定时器；连续无响应会被回收 |
 
 ## 技术要求
 
@@ -37,7 +39,7 @@ cmake --build build --parallel
 ctest --test-dir build --output-on-failure
 ```
 
-可单独运行模块测试：`infra_core_tests`、`infra_memory_tests`、`infra_concurrency_tests`、`infra_mpsc_tests`、`infra_snapshot_tests`、`infra_epoch_domain_tests`、`infra_io_tests`、`infra_async_io_tests`、`infra_native_async_io_tests`、`infra_observability_tests`、`infra_trace_context_tests`、`infra_tracing_tests`、`infra_execution_tests`、`infra_codec_tests`、`infra_hash_tests`、`infra_filter_tests`、`infra_cache_tests`、`infra_containers_tests`、`infra_compression_tests`、`infra_encoding_tests`。
+可单独运行模块测试：`infra_core_tests`、`infra_memory_tests`、`infra_concurrency_tests`、`infra_mpsc_tests`、`infra_snapshot_tests`、`infra_epoch_domain_tests`、`infra_io_tests`、`infra_async_io_tests`、`infra_native_async_io_tests`、`infra_observability_tests`、`infra_trace_context_tests`、`infra_tracing_tests`、`infra_execution_tests`、`infra_codec_tests`、`infra_hash_tests`、`infra_filter_tests`、`infra_cache_tests`、`infra_containers_tests`、`infra_compression_tests`、`infra_encoding_tests`、`infra_timing_wheel_tests`、`infra_timer_service_tests`、`infra_timer_fault_tests`。
 
 ## 下游集成
 

@@ -6,6 +6,28 @@ project version and tagged as `vX.Y.Z`.
 
 ## [Unreleased]
 
+### Added
+
+- Add a thread-confined 4x256 hierarchical timing wheel (`infra::time`) for high-fanout timers. Arm, cancel, and expiry are O(1) per occupied slot; empty time is skipped with per-level bitmaps instead of a per-timer heap or a thread per timeout. Resolution defaults to 100us and is never finer than 1us. Deadlines beyond 2^32 ticks spill into an ordered overflow list. Callbacks run synchronously on `AdvanceTo`, in deadline then registration order. This is not a hard-realtime facility.
+- Add `infra::timer_service`: one driver thread owns the wheel and accepts arm/cancel commands from many producers through a bounded MPSC queue. User callbacks run on a separate callback lane, so a blocked callback does not stop the wheel or other timers. A timer that stays unresponsive for `max_slow_callbacks` consecutive timeouts is disarmed until `Cancel`. `Arm` returns `queue_full` instead of blocking. `Shutdown` from the driver or a callback returns `would_deadlock`. Cancelling from another thread waits until a not-yet-started callback has been dropped; a callback that has already started runs to completion.
+- Add functional tests for cascade boundaries, overflow horizon, cancel/reschedule, callback re-arm, and a multiplexed service, plus `infra_timing_wheel_benchmarks` comparing the wheel with a binary heap. Benchmarks report throughput only and are not an absolute CI gate.
+
+### Fixed
+
+- Keep later timers behind a zero-delay rearm chain. After 1024 generations, `AdvanceTo` stops at the current tick, remembers the requested target, and a later call — even with the same or an earlier timestamp — finishes that chain before moving time forward.
+- Do not drop a timer when the overflow list cannot allocate; it is scheduled at the current tick instead. Rebucketing collects pointers before unlinking, so a failed allocation leaves the wheel unchanged. Cancelling recycles nodes on an intrusive freelist and cannot throw out of a destructor.
+- Isolate driver-thread failures in `TimerService`. Unexpected exceptions are counted and the loop continues; shutdown still publishes `stopped` and wakes threads waiting on cancel. A failed service startup reports the exception from the constructor instead of waiting forever. `queue_full` still discards only the new callback. Callbacks are stored in the command itself, without a per-arm heap allocation.
+- Run timer callbacks off the driver thread. A stuck callback does not stop other timers; the service adds a replacement callback thread up to `max_callback_threads`. After `max_slow_callbacks` consecutive overruns of `callback_timeout`, that timer is disarmed and `Arm` returns `cancelled` until `Cancel`. Shutdown detaches a callback that still has not returned.
+- Keep a due callback when the callback lane is full instead of dropping it. The driver retries the dispatch when a callback thread frees a slot, and still does not run the callback itself. `Shutdown` drops that not-yet-started callback.
+- A timing-wheel snapshot allocation failure no longer leaves the wheel unable to advance. `AdvanceTo` may throw `bad_alloc`, then a later call continues from the same tick. `Options::on_allocate` is a null production hook for injecting that failure.
+- Publish timer-service shutdown on the driver mutex before waking it. Setting the stop flag outside that mutex can drop the wakeup, so `Shutdown` waits forever.
+- Join callback threads that have already returned, and detach only a callback that is still running. The `std::thread` handle is never destroyed on that callback's thread; doing so calls `std::terminate` on both libstdc++ and MSVC. ThreadSanitizer also terminates if that detached handle is destroyed immediately, so the handle is kept for the rest of the process only in TSan builds.
+
+### Changed
+
+- Cut timer memory and per-fire allocation under a full load. Wheel sentinels are intrusive links, not callback objects, and `ArmAt(when, hook, arg)` stores a function pointer in the node. `TimerService` keeps one shared cancel wait instead of a condition variable per timer, a dense driver table instead of a node map, and a freelist of callback objects. A driver wakeup is notified once until that wake is consumed.
+- Keep a callback thread that is still starting, or still recorded, at shutdown from being destroyed on itself. The driver detaches it; ThreadSanitizer keeps that detached handle for the rest of the process.
+
 ## [0.1.0] - 2026-12-20
 
 ### Added

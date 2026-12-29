@@ -198,7 +198,8 @@ set_target_properties(infra_containers PROPERTIES EXPORT_NAME containers)
 target_include_directories(infra_containers INTERFACE
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
     $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>)
-target_link_libraries(infra_containers INTERFACE Threads::Threads)
+# SkipList 依赖 Epoch/QSBR 延迟回收（infra::concurrency）。
+target_link_libraries(infra_containers INTERFACE infra::concurrency)
 target_compile_features(infra_containers INTERFACE cxx_std_23)
 
 add_library(infra_encoding INTERFACE)
@@ -220,11 +221,29 @@ target_compile_features(infra_compression PUBLIC cxx_std_23)
 set_target_properties(infra_compression PROPERTIES
     CXX_STANDARD 23 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
 
+add_library(infra_time INTERFACE)
+add_library(infra::time ALIAS infra_time)
+set_target_properties(infra_time PROPERTIES EXPORT_NAME time)
+target_include_directories(infra_time INTERFACE
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+    $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>)
+target_link_libraries(infra_time INTERFACE infra::core)
+target_compile_features(infra_time INTERFACE cxx_std_23)
+
+add_library(infra_timer_service INTERFACE)
+add_library(infra::timer_service ALIAS infra_timer_service)
+set_target_properties(infra_timer_service PROPERTIES EXPORT_NAME timer_service)
+target_include_directories(infra_timer_service INTERFACE
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+    $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>)
+target_link_libraries(infra_timer_service INTERFACE infra::time infra::concurrency)
+target_compile_features(infra_timer_service INTERFACE cxx_std_23)
+
 add_library(infra_all INTERFACE)
 add_library(infra::infra ALIAS infra_all)
 set_target_properties(infra_all PROPERTIES EXPORT_NAME infra)
 target_link_libraries(infra_all INTERFACE
-    infra::core infra::memory infra::concurrency infra::io infra::async_io infra::native_async_io infra::observability infra::execution infra::codec infra::hash infra::filter infra::cache infra::containers infra::compression infra::encoding)
+    infra::core infra::memory infra::concurrency infra::io infra::async_io infra::native_async_io infra::observability infra::execution infra::codec infra::hash infra::filter infra::cache infra::containers infra::compression infra::encoding infra::time infra::timer_service)
 target_compile_features(infra_all INTERFACE cxx_std_23)
 
 if(INFRA_BUILD_TESTS)
@@ -267,8 +286,12 @@ if(INFRA_BUILD_TESTS)
     infra_add_component_test(infra_filter_tests infra::filter tests/test_bloom_filter.cpp)
     infra_add_component_test(infra_cache_tests infra::cache tests/test_sharded_lru_cache.cpp)
     infra_add_component_test(infra_containers_tests infra::containers tests/test_skip_list.cpp)
+    infra_add_component_test(infra_tsan_stress infra::containers tests/tsan_stress.cpp)
     infra_add_component_test(infra_compression_tests infra::compression tests/test_compression_registry.cpp)
     infra_add_component_test(infra_encoding_tests infra::encoding tests/test_byte_codec.cpp)
+    infra_add_component_test(infra_timing_wheel_tests infra::time tests/test_timing_wheel.cpp)
+    infra_add_component_test(infra_timer_service_tests infra::timer_service tests/test_timer_service.cpp)
+    infra_add_component_test(infra_timer_fault_tests infra::timer_service tests/test_timer_faults.cpp)
     infra_add_component_test(infra_integration_tests infra::infra tests/test_integration.cpp)
     infra_add_component_test(infra_production_workload_tests infra::infra tests/test_production_workload.cpp)
 
@@ -287,7 +310,7 @@ if(INFRA_BUILD_EXAMPLES)
 endif()
 
 install(DIRECTORY include/ DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
-install(TARGETS infra_core infra_memory infra_concurrency infra_io infra_async_io infra_native_async_io infra_observability infra_execution infra_codec infra_hash infra_filter infra_cache infra_containers infra_compression infra_encoding infra_all
+install(TARGETS infra_core infra_memory infra_concurrency infra_io infra_async_io infra_native_async_io infra_observability infra_execution infra_codec infra_hash infra_filter infra_cache infra_containers infra_compression infra_encoding infra_time infra_timer_service infra_all
     EXPORT infraTargets)
 install(EXPORT infraTargets FILE infraTargets.cmake NAMESPACE infra::
     DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/infra)
@@ -337,6 +360,13 @@ if(INFRA_BUILD_BENCHMARKS)
     target_link_libraries(infra_native_async_io_benchmarks PRIVATE infra::native_async_io)
     target_compile_features(infra_native_async_io_benchmarks PRIVATE cxx_std_23)
     set_target_properties(infra_native_async_io_benchmarks PROPERTIES
+        CXX_STANDARD 23 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
+
+    add_executable(infra_timing_wheel_benchmarks
+        benchmarks/infra_timing_wheel_benchmarks.cpp)
+    target_link_libraries(infra_timing_wheel_benchmarks PRIVATE infra::timer_service)
+    target_compile_features(infra_timing_wheel_benchmarks PRIVATE cxx_std_23)
+    set_target_properties(infra_timing_wheel_benchmarks PROPERTIES
         CXX_STANDARD 23 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
 endif()
 
