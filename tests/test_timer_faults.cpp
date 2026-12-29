@@ -456,6 +456,15 @@ void TestFaultStormShutsDownCleanly() {
     std::atomic<int> fired{0};
     std::atomic<int> accepted{0};
     std::vector<std::thread> producers;
+    struct JoinProducers {
+        std::atomic<bool>* run;
+        std::vector<std::thread>* threads;
+        ~JoinProducers() {
+            run->store(false, std::memory_order_relaxed);
+            for (auto& thread : *threads)
+                if (thread.joinable()) thread.join();
+        }
+    } join_producers{&run, &producers};
     for (int producer = 0; producer < 3; ++producer) {
         producers.emplace_back([&, producer] {
             std::vector<Service::Timer> timers;

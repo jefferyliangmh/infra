@@ -606,7 +606,15 @@ private:
         }
 
         void Drain() {
-            while (auto command = queue.TryPop()) Apply(std::move(*command));
+            // 有界批处理：若生产者持续入队，一次把命令队列排空会让驱动线程被新命令
+            // 一直牵住、到不了 AdvanceTo，到期定时器永不触发（回调 never fire）。每轮
+            // 只处理一批，把推进时间轮的机会留出来。
+            constexpr std::size_t kDrainBatch = 256;
+            for (std::size_t i = 0; i < kDrainBatch; ++i) {
+                auto command = queue.TryPop();
+                if (!command) break;
+                Apply(std::move(*command));
+            }
         }
 
         void ReleaseAll() {
