@@ -20,10 +20,16 @@ reader that entered before the retirement has quiesced.
   memory. Node copying happens under the guard; `Snapshot` returns owned copies
   and exposes no node pointers or iterators.
 - Writes link level 0 first (the linearization point of `Insert`), then link
-  upper levels best-effort. `Erase` marks the node's `next[0]` mark bit (the
-  linearization point of `Erase`), fully unlinks it, and retires it. A node is
-  reclaimed only after it is fully unlinked and all pre-retirement readers are
-  gone.
+  upper levels best-effort. Those CAS operations are the last stores that can
+  publish the node. The inserter then `seq_cst`-stores `links_frozen` and
+  `seq_cst`-loads the deletion mark. `Erase` `seq_cst`-CASes the mark into
+  `next[0]` (the linearization point) and `seq_cst`-loads `links_frozen`.
+  In the seq_cst total order it is impossible for both loads to miss the other
+  side's store. The side that observes the other flag unlinks every level and
+  claims the only retirement. A failed helping unlink restarts from the head of
+  that level instead of following a marked node off the live tower; otherwise a
+  still-reachable node can be retired. Reclamation happens only after that
+  unlink and after every pre-retirement reader has quiesced.
 - `Clear` is a rare, **atomic** bulk reset, not a lock-free one: it sets a
   `clearing_` flag, waits for every in-flight operation to leave its guard via
   the epoch grace period, atomically detaches the whole list, then unseals and

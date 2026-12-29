@@ -10,8 +10,14 @@
 //   - 逻辑删除采用 Harris/Fraser 式"标记指针"：节点 X 的 next[0] 低位是标记位，置位即表示 X 已被逻辑删除。
 //     把标记位放在 next[0] 上（而非独立字段）保证：并发删除把前驱标记后，插入到该前驱之后的 level-0 CAS
 //     会因 expected 值与实际（已带标记）不匹配而失败，从而避免把新节点挂到已删除节点之后被孤立。
-//   - 插入自底向上链接，level 0 的 CAS 是插入线性化点；链接完成后若发现节点被并发删除则自我摘链，
-//     避免把已删除节点重新挂回高层。
+//   - 插入自底向上链接，level 0 的 CAS 是插入线性化点。最后一次可能把节点挂进跳表的
+//     CAS 完成之后，插入线程用 seq_cst 存储置位 links_frozen，再 seq_cst 读取删除标记。
+//     删除线程用 seq_cst CAS 置标记，再 seq_cst 读取 links_frozen。四个操作都在同一
+//     seq_cst 全序里，因此不可能两边都看不见对方：看见标记的插入线程，或看见
+//     links_frozen 的删除线程，会在此之后把节点摘干净并争夺唯一的退休权。seq_cst
+//     存储同时把此前的挂接同步给读到该标志的删除线程。节点不会在仍可能被重新挂接时
+//     进入退休队列。帮助摘链若失败则从 head 重走，避免沿着已脱离主链的标记节点把
+//     仍可达的目标误判为不存在后提前退休。
 //   - 读侧用 EpochGuard 保护节点解引用；写侧在发布节点后、自我检查前也持 Guard，使并发删除的延迟回收
 //     不会在写入者仍访问节点时提前释放。
 // 线程安全与生命周期: 结构操作 lock-free；节点回收基于 Epoch/QSBR（Retire/Collect 内部有互斥量，不承诺 lock-free 回收）。
@@ -93,6 +99,10 @@ class SkipList final {
         // 各层前向指针；bit 0 是"本节点已逻辑删除"标记（仅对 next[0] 有意义，上层恒为 0）。
         // level 0 构成完整有序链表，高层只是加速索引。
         std::array<std::atomic<std::uintptr_t>, MaxHeight> next{};
+        // 插入线程不会再把本节点挂进任何层。与删除侧的 seq_cst 栅栏配对，见类注释。
+        std::atomic<bool> links_frozen{false};
+        // 保证 Insert 自救路径和 Erase 里只有一方调用 Retire。
+        std::atomic<bool> retirement_claimed{false};
     };
 
     using Allocator = std::pmr::polymorphic_allocator<Node>;
@@ -166,6 +176,7 @@ public:
                 published = true;
 
                 // level 0 已链接，节点对其它线程可见；尽力链接上层（失败仅损失加速，不影响正确性）。
+                // 这些 CAS 是本线程最后一次可能把 node 挂进跳表的写。
                 for (std::size_t level = 1; level < height; ++level) {
                     std::atomic<std::uintptr_t>& link =
                         preds[level] ? preds[level]->next[level] : head_[level];
@@ -175,8 +186,14 @@ public:
                                                  std::memory_order_acquire);
                 }
 
-                // 链接期间若被并发删除，则自我摘链，避免把已删除节点重新挂回高层。
-                if (IsNodeMarked(node)) UnlinkNode(node);
+                node->links_frozen.store(true, std::memory_order_seq_cst);
+                // 与 Erase 的 seq_cst 标记 CAS / links_frozen 加载组成 Dekker：
+                // 不可能“插入线程看不见标记”且“删除线程看不见 links_frozen”。
+                // seq_cst 存储与删除侧的 seq_cst 加载同步，因此删除线程能看见前面的全部挂接。
+                if ((node->next[0].load(std::memory_order_seq_cst) & kMarkBit) != 0) {
+                    UnlinkNode(node);
+                    RetireIfOwner(guard, node);
+                }
                 size_.fetch_add(1, std::memory_order_relaxed);
                 return true;
             }
@@ -215,12 +232,16 @@ public:
         if (!TryMark(target)) return false;  // 已被并发删除
         size_.fetch_sub(1, std::memory_order_relaxed);  // 在线性化点（标记）递减
 
-        // 快路径：用 FindNode 得到的前驱直接摘链（期望 O(log N)）；失败则回退到该层的完整重遍历。
-        for (std::size_t level = 0; level < target->height; ++level) {
-            if (!TryUnlink(preds[level], target, level)) UnlinkAtLevel(target, level);
+        // 与 Insert 在最后一次挂接之后的 seq_cst 存储配对。看不见 links_frozen 时，插入线程
+        // 一定能看见本标记，并在自己的挂接全部完成之后摘链、退休。看见 links_frozen
+        // 则插入线程已经不会再挂接，这里摘链后退休是安全的。
+        if (target->links_frozen.load(std::memory_order_seq_cst)) {
+            for (std::size_t level = 0; level < target->height; ++level) {
+                if (TryUnlink(preds[level], target, level)) continue;
+                UnlinkAtLevel(target, level);
+            }
+            RetireIfOwner(guard, target);
         }
-        guard = {};
-        RetireNode(target);
         return true;
     }
 
@@ -316,6 +337,20 @@ private:
         allocator_.deallocate(node, 1);
     }
 
+    // 调用方已经把 node 从所有层摘掉，并且仍持有 guard（因此 node 不可能已被回收）。
+    // 插入自救与 Erase 都会走到这里，CAS 保证只有一方退休。胜者先退出临界区再退休，
+    // 避免自己的公告挡住 Collect；败者不再触碰 node。
+    void RetireIfOwner(Guard& guard, Node* node) noexcept {
+        bool expected = false;
+        if (!node->retirement_claimed.compare_exchange_strong(
+                expected, true, std::memory_order_acq_rel,
+                std::memory_order_relaxed)) {
+            return;
+        }
+        guard = {};
+        RetireNode(node);
+    }
+
     // 节点已完整摘链后登记延迟回收；回收回调销毁并归还内存。Retire 可能因分配失败返回错误，此处阻塞重试，
     // 因为已摘链节点不能立即释放（可能有读者持旧指针），也不能泄漏。回调内重建本地 allocator 以免 const 捕获。
     void RetireNode(Node* node) noexcept {
@@ -359,8 +394,8 @@ private:
         for (;;) {
             if (value & kMarkBit) return false;  // 已被并发标记
             if (node->next[0].compare_exchange_weak(value, value | kMarkBit,
-                                                    std::memory_order_acq_rel,
-                                                    std::memory_order_acquire))
+                                                    std::memory_order_seq_cst,
+                                                    std::memory_order_seq_cst))
                 break;
         }
         // 标记上层：仅用于快路径检测陈旧前驱，顺序在 unlink 之前即可。
@@ -400,51 +435,66 @@ private:
 
     // 写路径定位：在 Locate 基础上"帮助"摘除沿途遇到的已标记节点，并填充各层前驱/后继。
     // 返回 true 表示 level 0 上存在未删除的等价键。
+    // 帮助摘链失败时整次查找从头重走。此时前驱已经失效：若改沿被标记节点自己的后继往下走，
+    // 会离开仍从 head 可达的主链，既可能把主链上的目标看成“不存在”，也可能在前驱 next 带标记位时
+    // 原地打转。失败后重走才能继续沿主链前进。
     [[nodiscard]] bool FindNode(const Key& key,
                                 std::array<Node*, MaxHeight>& preds,
                                 std::array<Node*, MaxHeight>& succs) {
-        Node* pred = nullptr;
-        Node* curr = nullptr;
-        for (std::size_t level = MaxHeight; level-- > 0;) {
-            curr = NextOf(pred, level);
-            while (curr != nullptr) {
-                if (IsNodeMarked(curr)) {
-                    // 尽力帮助摘除标记节点，但无论如何都沿 curr 自身的后继越过它：
-                    // 若 pred 也被并发标记，NextOf(pred, level) 会剥掉标记位后仍返回 curr 本身，导致死循环。
-                    (void)TryUnlink(pred, curr, level);
-                    curr = NextOf(curr, level);
-                    continue;
+        for (;;) {
+            Node* pred = nullptr;
+            bool restart = false;
+            for (std::size_t level = MaxHeight; level-- > 0;) {
+                Node* curr = NextOf(pred, level);
+                while (curr != nullptr) {
+                    if (IsNodeMarked(curr)) {
+                        if (!TryUnlink(pred, curr, level)) {
+                            restart = true;
+                            break;
+                        }
+                        curr = NextOf(pred, level);
+                        continue;
+                    }
+                    if (compare_(curr->key, key)) {
+                        pred = curr;
+                        curr = NextOf(curr, level);
+                        continue;
+                    }
+                    break;
                 }
-                if (compare_(curr->key, key)) {
-                    pred = curr;
-                    curr = NextOf(curr, level);
-                    continue;
-                }
-                break;
+                if (restart) break;
+                preds[level] = pred;
+                succs[level] = curr;
             }
-            preds[level] = pred;
-            succs[level] = curr;
+            if (restart) continue;
+            return succs[0] != nullptr && Equivalent(succs[0]->key, key);
         }
-        return succs[0] != nullptr && Equivalent(succs[0]->key, key);
     }
 
     // 在指定层完整摘除节点 target（已标记）。沿该层前向指针按"指针身份"线性遍历到 target 并 CAS 摘链，
-    // 直到确认 target 不在该层。不调用用户提供的 Compare，因此 noexcept，杜绝摘链阶段抛异常导致的节点泄漏。
+    // 直到从 head 出发的一次完整行走看不到 target。不调用用户提供的 Compare，因此 noexcept。
+    // 帮助摘链失败必须从 head 重走：沿被标记节点的旧后继继续走，可能走进已经脱离主链的片段，
+    // 然后误判 target 不在本层。Erase 随后会退休一个仍被 head 指到的节点，后进入 epoch 的
+    // FindNode 读到它时 Collect 已经把它释放了（ASan: heap-use-after-free）。
     void UnlinkAtLevel(Node* target, std::size_t level) noexcept {
         for (;;) {
             Node* pred = nullptr;
             Node* curr = NextOf(pred, level);
+            bool restart = false;
             while (curr != target && curr != nullptr) {
                 if (IsNodeMarked(curr)) {
-                    // 同上：越过标记节点用 curr 自身后继，避免 pred 被标记时死循环。
-                    (void)TryUnlink(pred, curr, level);
-                    curr = NextOf(curr, level);
+                    if (!TryUnlink(pred, curr, level)) {
+                        restart = true;
+                        break;
+                    }
+                    curr = NextOf(pred, level);
                     continue;
                 }
                 pred = curr;
                 curr = NextOf(curr, level);
             }
-            if (curr == nullptr) return;  // target 已不在该层
+            if (restart) continue;
+            if (curr == nullptr) return;  // 从 head 走完，target 已不在该层
             if (TryUnlink(pred, target, level)) return;
         }
     }
