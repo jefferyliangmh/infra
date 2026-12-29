@@ -15,6 +15,7 @@ set(_infra_component_headers
     "io|infra/io/native_file_system.hpp"
     "async_io|infra/io/async_io_service.hpp"
     "native_async_io|infra/io/native_async_io_service.hpp"
+    "net|infra/net/tcp_engine.hpp"
     "observability|infra/observability/tracing.hpp"
     "execution|infra/execution/rate_limiter.hpp"
     "codec|infra/codec/crc32c.hpp"
