@@ -171,22 +171,28 @@ Socket DialWithWindow(std::uint16_t port, int recv_buffer) {
 
 Socket Dial(std::uint16_t port) { return DialWithWindow(port, 0); }
 
-std::uint16_t ClosedPort() {
+struct HeldPort {
+    Socket fd = kInvalid;
+    std::uint16_t port = 0;
+};
+
+// 端口上留着已绑定但未 listen 的套接字。关掉再连，Windows 可能把 SYN 丢掉直到超时。
+HeldPort BindWithoutListen() {
+    HeldPort held;
 #if defined(_WIN32)
-    const Socket fd = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    held.fd = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
 #else
-    const Socket fd = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, IPPROTO_TCP);
+    held.fd = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, IPPROTO_TCP);
 #endif
-    INFRA_CHECK(fd != kInvalid);
+    INFRA_CHECK(held.fd != kInvalid);
     sockaddr_in addr{};
     addr.sin_family = AF_INET;
     addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    INFRA_CHECK(::bind(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0);
+    INFRA_CHECK(::bind(held.fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0);
     socklen_t len = sizeof(addr);
-    INFRA_CHECK(::getsockname(fd, reinterpret_cast<sockaddr*>(&addr), &len) == 0);
-    const auto port = ntohs(addr.sin_port);
-    CloseSocket(fd);
-    return port;
+    INFRA_CHECK(::getsockname(held.fd, reinterpret_cast<sockaddr*>(&addr), &len) == 0);
+    held.port = ntohs(addr.sin_port);
+    return held;
 }
 
 bool SendAll(Socket fd, const std::byte* data, std::size_t size) {
@@ -441,8 +447,9 @@ void TestRefusedConnect() {
         bool* done;
         Errc* code;
     } box{&mu, &cv, &done, &code};
+    const auto held = BindWithoutListen();
     INFRA_CHECK(static_cast<bool>(runner.engine->Connect(
-        Loopback(ClosedPort()),
+        Loopback(held.port),
         [](void* user, infra::Result<Connection> result) {
             auto* box = static_cast<Box*>(user);
             std::lock_guard lock(*box->mu);
@@ -461,6 +468,7 @@ void TestRefusedConnect() {
     runner.Stop();
     INFRA_CHECK(runner.run_ok);
     runner.engine.reset();
+    CloseSocket(held.fd);
     INFRA_CHECK(CountDescriptors() == before);
 }
 

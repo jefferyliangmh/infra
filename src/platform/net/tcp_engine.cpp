@@ -1302,11 +1302,14 @@ Status TcpEngine::Impl::Loop() {
         const BOOL ok = GetQueuedCompletionStatusEx(
             iocp, completion_buf.data(), static_cast<ULONG>(completion_buf.size()), &count,
             INFINITE, FALSE);
-        if (!ok) {
-            fatal = true;
-            fatal_detail = "GetQueuedCompletionStatusEx failed";
-            DrainStop();
-            if (++enter_failures > 2) break;
+        // 失败的 ConnectEx 仍可能已经取出完成包。先处理包，再把一次也没取到当成等待失败。
+        if (count == 0) {
+            if (!ok) {
+                fatal = true;
+                fatal_detail = "GetQueuedCompletionStatusEx failed";
+                DrainStop();
+                if (++enter_failures > 2) break;
+            }
             continue;
         }
         enter_failures = 0;
