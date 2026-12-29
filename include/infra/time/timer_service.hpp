@@ -605,16 +605,19 @@ private:
             }
         }
 
-        void Drain() {
+        // 返回 true 表示这一批已经到上限，队列里可能还有命令。调用方不能因此去睡觉，
+        // 否则本轮没排完的登记会一直留在队列里，直到下一次无关的唤醒。
+        [[nodiscard]] bool Drain() {
             // 有界批处理：若生产者持续入队，一次把命令队列排空会让驱动线程被新命令
             // 一直牵住、到不了 AdvanceTo，到期定时器永不触发（回调 never fire）。每轮
             // 只处理一批，把推进时间轮的机会留出来。
             constexpr std::size_t kDrainBatch = 256;
             for (std::size_t i = 0; i < kDrainBatch; ++i) {
                 auto command = queue.TryPop();
-                if (!command) break;
+                if (!command) return false;
                 Apply(std::move(*command));
             }
+            return true;
         }
 
         void ReleaseAll() {
@@ -707,7 +710,7 @@ private:
                 ~Exit() {
                     try {
                         for (;;) {
-                            self->Drain();
+                            (void)self->Drain();
                             std::lock_guard lock(self->admit_mu);
                             if (self->queue.ApproximateSize() == 0) {
                                 self->closed.store(true, std::memory_order_release);
@@ -739,7 +742,7 @@ private:
                 try {
                     const auto now = Clock::now();
                     pool->Poll(now);
-                    Drain();
+                    const bool backlog = Drain();
                     FlushHeld();
                     const auto next = wheel->NextDeadline();
                     if (next && *next <= now) {
@@ -748,6 +751,7 @@ private:
                     }
                     const auto callback_wake = pool->NextWake(now);
                     if (callback_wake && *callback_wake <= now) continue;
+                    if (backlog) continue;
                     std::unique_lock lock(mu);
                     if (work || stopping.load(std::memory_order_acquire)) {
                         work = false;
