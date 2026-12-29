@@ -41,6 +41,9 @@ struct TcpEngineOptions final {
     std::uint32_t queue_depth = 0;
     bool tcp_nodelay = true;
     bool reuse_port = false;
+    // 默认关闭，单次 recv 仍是默认路径。打开后 Linux 使用 provided-buffer multishot recv，
+    // 槽在读回调返回之后归还；-ENOBUFS 会重新武装。Windows 没有这套行为，Create 返回 not_supported。
+    bool provided_multishot_recv = false;
 };
 
 // 用户态观测。内核 TCP 计数不在这里。四个字段都可从任意线程读取，不作为同步手段。

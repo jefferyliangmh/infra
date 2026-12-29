@@ -14,9 +14,11 @@
 
 #include <algorithm>
 #include <atomic>
+#include <bit>
 #include <cerrno>
 #include <chrono>
 #include <condition_variable>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <mutex>
@@ -394,6 +396,11 @@ struct TcpEngine::Impl {
 #else
     Ring ring;
     int event_fd = -1;
+    void* buf_ring = nullptr;
+    std::byte* recv_pool = nullptr;
+    unsigned buf_entries = 0;
+    unsigned buf_mask = 0;
+    std::uint16_t buf_tail = 0;
 #endif
 
 #ifdef INFRA_ENABLE_TEST_HOOKS
@@ -410,6 +417,17 @@ struct TcpEngine::Impl {
 
     void Destroy() noexcept {
 #if !defined(_WIN32)
+        if (buf_ring != nullptr && ring.fd >= 0) {
+            io_uring_buf_reg reg{};
+            reg.ring_addr = reinterpret_cast<std::uint64_t>(buf_ring);
+            reg.ring_entries = buf_entries;
+            reg.bgid = 1;
+            (void)syscall(__NR_io_uring_register, ring.fd, IORING_UNREGISTER_PBUF_RING, &reg, 1);
+        }
+        std::free(buf_ring);
+        std::free(recv_pool);
+        buf_ring = nullptr;
+        recv_pool = nullptr;
         if (event_fd >= 0) ::close(event_fd);
         event_fd = -1;
         ring.Reset();
@@ -481,6 +499,11 @@ struct TcpEngine::Impl {
     }
 
     [[nodiscard]] static Result<std::unique_ptr<Impl>> Open(TcpEngineOptions request) {
+#if defined(_WIN32)
+        if (request.provided_multishot_recv) {
+            return Fail(Errc::not_supported, "provided-buffer multishot receive is not a Windows behavior");
+        }
+#endif
         if (request.max_connections < 1 || request.max_connections > 100000) {
             return Fail(Errc::invalid_argument, "max_connections is out of range");
         }
@@ -524,11 +547,21 @@ struct TcpEngine::Impl {
             impl->free_ops.reserve(request.queue_depth);
             for (std::uint32_t i = request.queue_depth; i > 0; --i) impl->free_ops.push_back(i - 1);
             impl->pending.reserve(request.max_connections);
-            impl->read_bytes.resize(static_cast<std::size_t>(request.max_connections) * request.read_buffer_bytes);
+            if (!request.provided_multishot_recv) {
+                impl->read_bytes.resize(static_cast<std::size_t>(request.max_connections) *
+                                        request.read_buffer_bytes);
+            }
         } catch (const std::bad_alloc&) {
             return Fail(Errc::out_of_memory, "tcp engine");
         }
         if (Status opened = impl->OpenPlatform(); !opened) return std::unexpected(opened.error());
+#if !defined(_WIN32)
+        if (request.provided_multishot_recv) {
+            if (Status buffers = impl->SetupProvidedBuffers(); !buffers) {
+                return std::unexpected(buffers.error());
+            }
+        }
+#endif
         return impl;
     }
 
@@ -740,16 +773,18 @@ struct TcpEngine::Impl {
     void Pump();
     void OnAccept(Op& op, int res, bool more);
     void OnConnect(Op& op, int res);
-    void OnRecv(Op& op, int res);
+    void OnRecv(Op& op, int res, unsigned flags);
     void OnSend(Op& op, int res);
     void OnCancel(std::uint32_t index);
     void OnWake(std::uint32_t index);
     [[nodiscard]] Status Loop();
     void Wake() noexcept;
 #if !defined(_WIN32)
-    // 收割当前可见的完成。完成队列满时新的 accept 描述符进溢出链表，不冲掉就会在关环时泄漏。
     void Reap();
     void HandleLinuxCqe(const io_uring_cqe& cqe);
+    [[nodiscard]] Status SetupProvidedBuffers();
+    void RecycleRecvBuffer(std::uint16_t bid) noexcept;
+    void OnMultishotRecv(Op& op, int res, unsigned flags);
 #else
     [[nodiscard]] Status EnsureAcceptEx(Socket socket);
     [[nodiscard]] Status EnsureConnectEx(Socket socket);
@@ -944,6 +979,128 @@ Status TcpEngine::Impl::SubmitConnect(Ipv4Address address, ConnectHandler handle
     return {};
 }
 
+Status TcpEngine::Impl::SetupProvidedBuffers() {
+    const unsigned capped = std::min(options.max_connections, 32768u);
+    const unsigned entries = std::bit_ceil(std::max(2u, capped));
+    const std::size_t bytes = options.read_buffer_bytes;
+    if (entries > std::numeric_limits<std::uint16_t>::max() ||
+        bytes > (std::numeric_limits<std::size_t>::max() / entries)) {
+        return Fail(Errc::invalid_argument, "provided buffer ring is too large");
+    }
+    void* ring_memory = nullptr;
+    void* pool_memory = nullptr;
+    if (posix_memalign(&ring_memory, 4096, static_cast<std::size_t>(entries) * sizeof(io_uring_buf)) != 0 ||
+        posix_memalign(&pool_memory, 4096, static_cast<std::size_t>(entries) * bytes) != 0) {
+        std::free(ring_memory);
+        std::free(pool_memory);
+        return Fail(Errc::out_of_memory, "provided buffer ring");
+    }
+    std::memset(ring_memory, 0, static_cast<std::size_t>(entries) * sizeof(io_uring_buf));
+    // 内核按 C 布局把 tail 叠在 bufs[0].resv（偏移 14），槽从偏移 0 开始。
+    // C++ 的空结构体会把 io_uring_buf_ring::bufs 推到偏移 8，内核读到的地址是 0，
+    // 选择缓冲区时会把它当成空环并返回 -ENOBUFS。这里只按 io_uring_buf 数组写。
+    auto* bufs = static_cast<io_uring_buf*>(ring_memory);
+    auto* pool = static_cast<std::byte*>(pool_memory);
+    for (unsigned bid = 0; bid < entries; ++bid) {
+        bufs[bid].addr = reinterpret_cast<std::uint64_t>(pool + static_cast<std::size_t>(bid) * bytes);
+        bufs[bid].len = static_cast<std::uint32_t>(bytes);
+        bufs[bid].bid = static_cast<std::uint16_t>(bid);
+    }
+    std::atomic_ref<std::uint16_t>(bufs[0].resv).store(static_cast<std::uint16_t>(entries),
+                                                       std::memory_order_release);
+    io_uring_buf_reg reg{};
+    reg.ring_addr = reinterpret_cast<std::uint64_t>(ring_memory);
+    reg.ring_entries = entries;
+    reg.bgid = 1;
+    const long rc = syscall(__NR_io_uring_register, ring.fd, IORING_REGISTER_PBUF_RING, &reg, 1);
+    if (rc < 0) {
+        const int err = errno;
+        std::free(ring_memory);
+        std::free(pool_memory);
+        if (err == EOPNOTSUPP || err == ENOTSUP) return Fail(Errc::not_supported, "provided buffer ring");
+        return OsFail("io_uring_register", err);
+    }
+    buf_ring = ring_memory;
+    recv_pool = pool;
+    buf_entries = entries;
+    buf_mask = entries - 1;
+    buf_tail = static_cast<std::uint16_t>(entries);
+    return {};
+}
+
+void TcpEngine::Impl::RecycleRecvBuffer(std::uint16_t bid) noexcept {
+    auto* bufs = static_cast<io_uring_buf*>(buf_ring);
+    io_uring_buf* slot = &bufs[buf_tail & buf_mask];
+    const std::size_t bytes = options.read_buffer_bytes;
+    slot->addr = reinterpret_cast<std::uint64_t>(recv_pool + static_cast<std::size_t>(bid) * bytes);
+    slot->len = static_cast<std::uint32_t>(bytes);
+    slot->bid = bid;
+    const auto next = static_cast<std::uint16_t>(buf_tail + 1);
+    std::atomic_ref<std::uint16_t>(bufs[0].resv).store(next, std::memory_order_release);
+    buf_tail = next;
+}
+
+void TcpEngine::Impl::OnMultishotRecv(Op& op, int res, unsigned flags) {
+    const bool more = (flags & IORING_CQE_F_MORE) != 0;
+    const std::uint32_t op_index = static_cast<std::uint32_t>(&op - ops.data());
+    const std::uint32_t index = op.slot;
+    const std::uint32_t generation = conns[index].generation;
+    auto same = [&] { return conns[index].used && conns[index].generation == generation; };
+    auto finish_op = [&] {
+        ReleaseOp(op_index);
+        if (outstanding > 0) --outstanding;
+        if (conns[index].recv_inflight) NoteIo(true, false);
+        conns[index].recv_inflight = false;
+        NoteCompletion(res == -ECANCELED);
+    };
+    if (res > 0) {
+        const unsigned bid = flags >> IORING_CQE_BUFFER_SHIFT;
+        const bool bid_ok = (flags & IORING_CQE_F_BUFFER) != 0 && bid < buf_entries &&
+                            static_cast<std::size_t>(res) <= options.read_buffer_bytes;
+        if (!bid_ok) {
+            if (same() && !conns[index].closing) {
+                BeginClose(index, Error{Errc::io_error, "multishot receive buffer"});
+            }
+        } else if (same() && !conns[index].closing && read_handler != nullptr) {
+            const ByteView view(recv_pool + static_cast<std::size_t>(bid) * options.read_buffer_bytes,
+                                static_cast<std::size_t>(res));
+            const bool ok = Invoke([&] { read_handler(read_user, HandleOf(index), view); });
+            RecycleRecvBuffer(static_cast<std::uint16_t>(bid));
+            if (same() && !ok && !conns[index].closing) {
+                BeginClose(index, Error{Errc::io_error, "read callback failed"});
+            }
+        } else {
+            RecycleRecvBuffer(static_cast<std::uint16_t>(bid));
+        }
+        if (more) return;
+        finish_op();
+        if (!same()) return;
+        if (conns[index].closing) Finish(index);
+        else if (conns[index].want_recv) PostRecv(index);
+        return;
+    }
+    if (more) {
+        if (same() && !conns[index].closing) BeginClose(index, Error{Errc::io_error, "multishot receive"});
+        return;
+    }
+    finish_op();
+    if (!same()) return;
+    if (res == -ENOBUFS) {
+        if (!conns[index].closing && conns[index].want_recv) PostRecv(index);
+        else if (conns[index].closing) Finish(index);
+        return;
+    }
+    if (res == 0 && !conns[index].closing) {
+        BeginClose(index, Error{Errc::closed, "peer closed"});
+        return;
+    }
+    if (res < 0 && res != -ECANCELED && !conns[index].closing) {
+        BeginClose(index, OsError("recv", -res));
+        return;
+    }
+    if (conns[index].closing) Finish(index);
+}
+
 void TcpEngine::Impl::PostRecv(std::uint32_t index) {
     Conn& conn = conns[index];
     if (!CanSubmit()) return;
@@ -964,8 +1121,14 @@ void TcpEngine::Impl::PostRecv(std::uint32_t index) {
     op.slot = index;
     sqe->opcode = IORING_OP_RECV;
     sqe->fd = conn.fd;
-    sqe->addr = reinterpret_cast<std::uint64_t>(ReadSlot(index));
-    sqe->len = options.read_buffer_bytes;
+    if (options.provided_multishot_recv) {
+        sqe->ioprio = static_cast<std::uint16_t>(IORING_RECV_MULTISHOT);
+        sqe->flags = IOSQE_BUFFER_SELECT;
+        sqe->buf_group = 1;
+    } else {
+        sqe->addr = reinterpret_cast<std::uint64_t>(ReadSlot(index));
+        sqe->len = options.read_buffer_bytes;
+    }
     sqe->user_data = UserData(op_index);
     ring.Commit();
     conn.recv_inflight = true;
@@ -1062,7 +1225,7 @@ void TcpEngine::Impl::HandleLinuxCqe(const io_uring_cqe& cqe) {
     switch (op->kind) {
     case OpKind::Accept: OnAccept(*op, cqe.res, more); break;
     case OpKind::Connect: OnConnect(*op, cqe.res); break;
-    case OpKind::Recv: OnRecv(*op, cqe.res); break;
+    case OpKind::Recv: OnRecv(*op, cqe.res, cqe.flags); break;
     case OpKind::Send: OnSend(*op, cqe.res); break;
     case OpKind::Cancel: OnCancel(index); break;
     case OpKind::Wake: OnWake(index); break;
@@ -1174,7 +1337,15 @@ Status TcpEngine::Impl::TryShutdownWrite(std::uint32_t index) {
     return {};
 }
 
-void TcpEngine::Impl::OnRecv(Op& op, int res) {
+void TcpEngine::Impl::OnRecv(Op& op, int res, unsigned flags) {
+#if !defined(_WIN32)
+    if (options.provided_multishot_recv) {
+        OnMultishotRecv(op, res, flags);
+        return;
+    }
+#else
+    (void)flags;
+#endif
     const std::uint32_t op_index = static_cast<std::uint32_t>(&op - ops.data());
     const std::uint32_t index = op.slot;
     const std::uint32_t generation = conns[index].generation;
@@ -1618,7 +1789,7 @@ void TcpEngine::Impl::HandleWindows(const OVERLAPPED_ENTRY& entry) {
     }
     switch (op->kind) {
     case OpKind::Connect: OnConnect(*op, res); break;
-    case OpKind::Recv: OnRecv(*op, res); break;
+    case OpKind::Recv: OnRecv(*op, res, 0); break;
     case OpKind::Send: OnSend(*op, res); break;
     case OpKind::Cancel: OnCancel(static_cast<std::uint32_t>(op - ops.data())); break;
     case OpKind::Wake: OnWake(static_cast<std::uint32_t>(op - ops.data())); break;

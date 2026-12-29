@@ -51,7 +51,7 @@
 - 默认开启 SQPOLL、固定文件表、`SEND_ZC`。这些已存在于文件/套接字后端，网络默认路径不依赖它们。
 - 跨机器的绝对吞吐或延迟门槛。
 
-写半关闭在第一版验收之后按 FR-9 的契约加入。provided-buffer multishot receive、把 `SEND_ZC` 做成显式选项，仍然留到有同机分布数据之后，不加入默认路径。
+写半关闭和 provided-buffer multishot receive 已按 FR-9 加入。multishot 是显式选项，默认关闭。把 `SEND_ZC` 做成显式选项，仍然留到有同机分布数据之后，不加入默认路径。
 
 ## 5. 取舍
 
@@ -65,7 +65,7 @@
 | nginx：一条连接一个读事件、一个写事件；事件带 instance 代际 | 每条连接最多一个在途接收和一个在途发送；句柄带槽位代际 | epoll 本身 |
 | Seastar 有界输出流 | 写队列到达上限返回 `queue_full`，调用不睡觉 | 用户态拥塞窗口。内核 TCP 已经限制未确认字节 |
 | Windows `AcceptEx` 预投递、`ConnectEx`、`WSARecv`、`WSASend` | 同一套公开行为的另一后端 | 在 Windows 上声明 multishot 或零拷贝 |
-| provided buffer + multishot recv | 第二阶段再换。缓冲环耗尽会以 `-ENOBUFS` 停掉接收 | 第一版就把正确性绑在缓冲环上 |
+| provided buffer + multishot recv | 显式选项，默认关闭。槽在回调返回后归还；`-ENOBUFS` 重新武装，不能停收 | 默认路径改走缓冲环 |
 | `SEND_ZC` | 不作为默认发送。通知 CQE 到达前不能复用缓冲 | 把「提交了 SEND_ZC」说成「这次没有拷贝」 |
 
 ## 6. 现有组件
@@ -200,10 +200,10 @@
 
 ### FR-9 以后
 
-写半关闭已经按下面的契约实现。其余各项仍不进入默认路径，避免没有测量数据时改变第一版语义：
+写半关闭已经按下面的契约实现。provided-buffer multishot receive 是显式选项，默认关闭；Windows 上 `Create` 返回 `not_supported`。其余各项仍不进入默认路径：
 
 - 写半关闭：`ShutdownWrite` 只在所属线程调用。已经排队的字节发完后 `shutdown(SHUT_WR)` / `SD_SEND`，然后继续接收。成功不表示对端已经看到 FIN，也不触发关闭回调。之后的 `Write`（含空缓冲）返回 `closed` 且不取走缓冲。重复调用成功。句柄过期或全关闭进行中返回 `closed`。非所属线程返回 `busy`。全关闭仍是 `Close`。
-- provided-buffer 的 multishot receive。还槽时机仍是「用户回调返回之后」。`-ENOBUFS` 必须重新武装，不能静默停收。
+- provided-buffer 的 multishot receive，由 `TcpEngineOptions::provided_multishot_recv` 打开，默认关闭。还槽时机是用户回调返回之后。`-ENOBUFS` 重新武装，不能静默停收。Windows 返回 `not_supported`。
 - 显式 `SEND_ZC` 选项。默认仍关闭。完成条件沿用现有通知 CQE 规则。
 - 引擎线程把下一次时间轮到期传给 io_uring 等待或 `GetQueuedCompletionStatusEx` 的超时。时间轮本身不修改。
 - 固定文件表中的 accept、SQPOLL。二者都是测量项，失败时返回 `not_supported` 或 `permission_denied`，不降级成另一套语义。

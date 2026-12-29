@@ -1365,6 +1365,69 @@ void TestShutdownWriteKeepsRead() {
     INFRA_CHECK(runner.run_ok);
 }
 
+void TestProvidedMultishotRecv() {
+    TcpEngineOptions options = Small();
+    options.provided_multishot_recv = true;
+    options.read_buffer_bytes = 32;
+    options.max_queued_buffers = 128;
+#if defined(_WIN32)
+    auto created = TcpEngine::Create(options);
+    INFRA_CHECK(!created);
+    INFRA_CHECK(created.error().code == Errc::not_supported);
+#else
+    Gate gate;
+    auto engine = TcpEngine::Create(options);
+    INFRA_CHECK(engine.has_value());
+    Runner runner(std::move(*engine));
+    INFRA_CHECK(static_cast<bool>(runner.engine->SetReadHandler(
+        [](void* user, Connection connection, ByteView bytes) {
+            auto* runner = static_cast<Runner*>(user);
+            Buffer out(bytes.size());
+            std::memcpy(out.MutableView().data(), bytes.data(), bytes.size());
+            NoteFault(static_cast<bool>(runner->engine->Write(connection, out)), "multishot echo");
+        },
+        &runner)));
+    INFRA_CHECK(static_cast<bool>(runner.engine->SetCloseHandler(
+        [](void* user, Connection, const infra::Error& error) {
+            auto* gate = static_cast<Gate*>(user);
+            std::lock_guard lock(gate->mu);
+            ++gate->closes;
+            gate->close_code = error.code;
+            gate->cv.notify_all();
+        },
+        &gate)));
+    auto bound = runner.engine->Listen(
+        Loopback(0),
+        [](void* user, Connection) {
+            auto* gate = static_cast<Gate*>(user);
+            std::lock_guard lock(gate->mu);
+            ++gate->accepts;
+            gate->cv.notify_all();
+        },
+        &gate);
+    INFRA_CHECK(bound.has_value());
+    runner.Start();
+    const Socket fd = Dial(bound->port);
+    INFRA_CHECK(fd != kInvalid);
+    gate.WaitAccepts(1);
+    std::vector<std::byte> payload(4000);
+    for (std::size_t i = 0; i < payload.size(); ++i) {
+        payload[i] = static_cast<std::byte>((i * 17u) & 0xffu);
+    }
+    INFRA_CHECK(SendAll(fd, payload.data(), payload.size()));
+    std::vector<std::byte> back(payload.size());
+    INFRA_CHECK(RecvExact(fd, back.data(), back.size()));
+    INFRA_CHECK(back == payload);
+    ::shutdown(fd, SHUT_WR);
+    gate.WaitCloses(1);
+    INFRA_CHECK(gate.close_code == Errc::closed);
+    CloseSocket(fd);
+    runner.Stop();
+    INFRA_CHECK(runner.run_ok);
+    INFRA_CHECK(runner.engine->Stats().connections == 0);
+#endif
+}
+
 void TestEmptyWriteOnEngineThread() {
     struct State {
         Runner* runner = nullptr;
@@ -1410,6 +1473,7 @@ int main(int argc, char** argv) {
         TestRejectsBadOptions();
         TestPortZeroEchoAndPeerClose();
         TestFragmentedEcho();
+        TestProvidedMultishotRecv();
         TestRefusedConnect();
         TestLocalCloseAndEmptyWrite();
         TestCloseWhileSendInFlight();
