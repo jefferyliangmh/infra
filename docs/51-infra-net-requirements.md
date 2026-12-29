@@ -51,7 +51,7 @@
 - 默认开启 SQPOLL、固定文件表、`SEND_ZC`。这些已存在于文件/套接字后端，网络默认路径不依赖它们。
 - 跨机器的绝对吞吐或延迟门槛。
 
-写半关闭、provided-buffer multishot receive、空闲超时和 `SEND_ZC` 已按 FR-9 加入。multishot、空闲超时和 `SEND_ZC` 都是显式选项，默认关闭。提交 `SEND_ZC` 不表示这次没有拷贝。
+写半关闭、provided-buffer multishot receive、空闲超时、`SEND_ZC`、固定文件 accept 和 SQPOLL 已按 FR-9 加入。后五项都是显式选项，默认关闭。提交 `SEND_ZC` 不表示这次没有拷贝。固定文件 accept 和 SQPOLL 失败时返回 `not_supported` 或 `permission_denied`，不降级成另一套语义。
 
 ## 5. 取舍
 
@@ -60,7 +60,7 @@
 | 现成做法 | 采纳 | 不采纳 |
 |---|---|---|
 | Seastar shard、Glommio、Monoio：thread-per-core | 一个引擎不共享连接，热路径不加锁 | future/任务调度、Glommio 三环和份额调度、用户态 TCP |
-| io_uring multishot accept（Linux 5.19+） | 一支 SQE 持续接入；检查 `IORING_CQE_F_MORE`；`-EINVAL` 时退回单次 accept 并重新提交 | 把接受的描述符直接放进固定文件表。那是以后的测量项 |
+| io_uring multishot accept（Linux 5.19+） | 一支 SQE 持续接入；检查 `IORING_CQE_F_MORE`；`-EINVAL` 时退回单次 accept 并重新提交 | 默认路径不把接受的描述符放进固定文件表。那是显式测量项 |
 | nginx `SO_REUSEPORT` | 多核由调用方启动多个引擎，每个引擎自己监听；内核按四元组分配 | 库内负载均衡、accept mutex、连接移交 |
 | nginx：一条连接一个读事件、一个写事件；事件带 instance 代际 | 每条连接最多一个在途接收和一个在途发送；句柄带槽位代际 | epoll 本身 |
 | Seastar 有界输出流 | 写队列到达上限返回 `queue_full`，调用不睡觉 | 用户态拥塞窗口。内核 TCP 已经限制未确认字节 |
@@ -200,13 +200,13 @@
 
 ### FR-9 以后
 
-写半关闭、provided-buffer multishot receive、空闲超时和 `SEND_ZC` 已实现，且后三者都不在默认路径上。空闲超时：`idle_timeout_ms` 为 0 时关闭。非 0 时，连接在这么多毫秒内没有收到字节就被关闭，类别是 `closed`；收到字节会重新计时。引擎线程只用时间轮的 `ArmAt(when, hook, arg)`，并把 `NextDeadline()` 传给 io_uring 的带超时 `enter` 或 `GetQueuedCompletionStatusEx`。时间轮本身不修改。`SEND_ZC` 由 `TcpEngineOptions::send_zero_copy` 打开，默认关闭。数据 CQE 带 `IORING_CQE_F_MORE` 时，缓冲留到 `IORING_CQE_F_NOTIF`。Windows 上 `Create` 返回 `not_supported`。其余各项仍不进入默认路径：
+写半关闭、provided-buffer multishot receive、空闲超时、`SEND_ZC`、固定文件 accept 和 SQPOLL 已实现。除写半关闭外都是显式选项，默认关闭。空闲超时：`idle_timeout_ms` 为 0 时关闭。非 0 时，连接在这么多毫秒内没有收到字节就被关闭，类别是 `closed`；收到字节会重新计时。引擎线程只用时间轮的 `ArmAt(when, hook, arg)`，并把 `NextDeadline()` 传给 io_uring 的带超时 `enter` 或 `GetQueuedCompletionStatusEx`。时间轮本身不修改。`SEND_ZC` 由 `TcpEngineOptions::send_zero_copy` 打开，默认关闭。数据 CQE 带 `IORING_CQE_F_MORE` 时，缓冲留到 `IORING_CQE_F_NOTIF`。Windows 上 `Create` 返回 `not_supported`。固定文件 accept 由 `fixed_file_accept` 打开，SQPOLL 由 `sqpoll` 打开，二者默认关闭。失败返回 `not_supported` 或 `permission_denied`，不退回普通描述符或普通环。其余没有单独选项的能力仍不进入默认路径。
 
 - 写半关闭：`ShutdownWrite` 只在所属线程调用。已经排队的字节发完后 `shutdown(SHUT_WR)` / `SD_SEND`，然后继续接收。成功不表示对端已经看到 FIN，也不触发关闭回调。之后的 `Write`（含空缓冲）返回 `closed` 且不取走缓冲。重复调用成功。句柄过期或全关闭进行中返回 `closed`。非所属线程返回 `busy`。全关闭仍是 `Close`。
 - provided-buffer 的 multishot receive，由 `TcpEngineOptions::provided_multishot_recv` 打开，默认关闭。还槽时机是用户回调返回之后。`-ENOBUFS` 重新武装，不能静默停收。Windows 返回 `not_supported`。
 - 显式 `SEND_ZC` 选项，由 `TcpEngineOptions::send_zero_copy` 打开，默认关闭。完成条件是数据 CQE 与通知 CQE 都到达；数据 CQE 没有 `IORING_CQE_F_MORE` 时不再等通知。Windows 返回 `not_supported`。
 - 引擎线程把下一次时间轮到期传给 io_uring 等待或 `GetQueuedCompletionStatusEx` 的超时。由 `TcpEngineOptions::idle_timeout_ms` 打开，默认 0。Linux 内核不支持 `IORING_ENTER_EXT_ARG` 时 `Create` 返回 `not_supported`。写超时还没有单独的选项。
-- 固定文件表中的 accept、SQPOLL。二者都是测量项，失败时返回 `not_supported` 或 `permission_denied`，不降级成另一套语义。
+- 固定文件表中的 accept、SQPOLL。二者都是显式测量项，默认关闭。`fixed_file_accept` 把接受的描述符直接装进固定文件表，槽在原始收发完成前不释放、更新失败不复用。`sqpoll` 创建 SQPOLL 环。失败时返回 `not_supported` 或 `permission_denied`，不降级成另一套语义。Windows 返回 `not_supported`。
 
 ## 8. 并发与生命周期
 
@@ -270,6 +270,8 @@
 | T18 | `ShutdownWrite` 后对端再发数据 | 已排队字节到达后对端读到 EOF；引擎仍收到后续字节；关闭回调仍恰好一次。半关闭后的 `Write` 返回 `closed` 且不取走缓冲 |
 | T19 | `idle_timeout_ms` 内持续收到字节，然后保持沉默 | 有字节期间不关闭；沉默之后恰好一次关闭回调，类别 `closed`；对端读到 EOF |
 | T20 | `send_zero_copy` 回环回显 | 载荷逐字节相同；关闭回调恰好一次。Windows 上 `Create` 返回 `not_supported`。通知到达前不释放缓冲 |
+| T21 | `fixed_file_accept` 回环回显两次 | 载荷逐字节相同；连接期间进程 fd 不增加被接受的套接字；两次都能关闭。内核不支持时 `Create` 返回 `not_supported` 或 `permission_denied`。Windows 返回 `not_supported` |
+| T22 | `sqpoll` 回环回显 | 载荷逐字节相同；关闭回调恰好一次。内核不支持或没有权限时 `Create` 返回 `not_supported` 或 `permission_denied`，而不是一个普通环。Windows 返回 `not_supported` |
 
 空闲超时见 T19。写超时还没有单独的选项。`EMFILE` 和环分配失败要有确定的注入点之后再测，不把「耗尽整个进程的描述符」当作测试方法。
 

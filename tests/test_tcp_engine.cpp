@@ -1604,6 +1604,148 @@ void TestSendZeroCopy() {
 #endif
 }
 
+#if !defined(_WIN32)
+int CountFds() {
+    int count = 0;
+    DIR* dir = ::opendir("/proc/self/fd");
+    if (dir == nullptr) return -1;
+    while (::readdir(dir) != nullptr) ++count;
+    ::closedir(dir);
+    return count > 2 ? count - 2 : 0;
+}
+#endif
+
+bool OptionalFeature(const infra::Error& error) {
+    return error.code == Errc::not_supported || error.code == Errc::permission_denied;
+}
+
+void TestFixedFileAccept() {
+    TcpEngineOptions options = Small();
+    options.fixed_file_accept = true;
+#if defined(_WIN32)
+    auto created = TcpEngine::Create(options);
+    INFRA_CHECK(!created);
+    INFRA_CHECK(created.error().code == Errc::not_supported);
+#else
+    auto engine = TcpEngine::Create(options);
+    if (!engine) {
+        INFRA_CHECK(OptionalFeature(engine.error()));
+        return;
+    }
+    Gate gate;
+    Runner runner(std::move(*engine));
+    INFRA_CHECK(static_cast<bool>(runner.engine->SetReadHandler(
+        [](void* user, Connection connection, ByteView bytes) {
+            auto* runner = static_cast<Runner*>(user);
+            Buffer out(bytes.size());
+            std::memcpy(out.MutableView().data(), bytes.data(), bytes.size());
+            NoteFault(static_cast<bool>(runner->engine->Write(connection, out)), "fixed-file echo");
+        },
+        &runner)));
+    INFRA_CHECK(static_cast<bool>(runner.engine->SetCloseHandler(
+        [](void* user, Connection, const infra::Error& error) {
+            auto* gate = static_cast<Gate*>(user);
+            std::lock_guard lock(gate->mu);
+            ++gate->closes;
+            gate->close_code = error.code;
+            gate->cv.notify_all();
+        },
+        &gate)));
+    auto bound = runner.engine->Listen(
+        Loopback(0),
+        [](void* user, Connection) {
+            auto* gate = static_cast<Gate*>(user);
+            std::lock_guard lock(gate->mu);
+            ++gate->accepts;
+            gate->cv.notify_all();
+        },
+        &gate);
+    INFRA_CHECK(bound.has_value());
+    runner.Start();
+    const int before = CountFds();
+    const std::vector<std::byte> payload{std::byte{1}, std::byte{2}, std::byte{3}, std::byte{9}};
+    for (int round = 0; round < 2; ++round) {
+        const Socket fd = Dial(bound->port);
+        INFRA_CHECK(fd != kInvalid);
+        gate.WaitAccepts(round + 1);
+        if (round == 0) INFRA_CHECK(CountFds() == before + 1);
+        INFRA_CHECK(SendAll(fd, payload.data(), payload.size()));
+        std::vector<std::byte> back(payload.size());
+        INFRA_CHECK(RecvExact(fd, back.data(), back.size()));
+        INFRA_CHECK(back == payload);
+        ::shutdown(fd, SHUT_WR);
+        gate.WaitCloses(round + 1);
+        CloseSocket(fd);
+    }
+    INFRA_CHECK(gate.close_code == Errc::closed);
+    INFRA_CHECK(gate.closes == 2);
+    runner.Stop();
+    INFRA_CHECK(runner.run_ok);
+    INFRA_CHECK(runner.engine->Stats().connections == 0);
+#endif
+}
+
+void TestSqpoll() {
+    TcpEngineOptions options = Small();
+    options.sqpoll = true;
+#if defined(_WIN32)
+    auto created = TcpEngine::Create(options);
+    INFRA_CHECK(!created);
+    INFRA_CHECK(created.error().code == Errc::not_supported);
+#else
+    auto engine = TcpEngine::Create(options);
+    if (!engine) {
+        INFRA_CHECK(OptionalFeature(engine.error()));
+        return;
+    }
+    Gate gate;
+    Runner runner(std::move(*engine));
+    INFRA_CHECK(static_cast<bool>(runner.engine->SetReadHandler(
+        [](void* user, Connection connection, ByteView bytes) {
+            auto* runner = static_cast<Runner*>(user);
+            Buffer out(bytes.size());
+            std::memcpy(out.MutableView().data(), bytes.data(), bytes.size());
+            NoteFault(static_cast<bool>(runner->engine->Write(connection, out)), "sqpoll echo");
+        },
+        &runner)));
+    INFRA_CHECK(static_cast<bool>(runner.engine->SetCloseHandler(
+        [](void* user, Connection, const infra::Error& error) {
+            auto* gate = static_cast<Gate*>(user);
+            std::lock_guard lock(gate->mu);
+            ++gate->closes;
+            gate->close_code = error.code;
+            gate->cv.notify_all();
+        },
+        &gate)));
+    auto bound = runner.engine->Listen(
+        Loopback(0),
+        [](void* user, Connection) {
+            auto* gate = static_cast<Gate*>(user);
+            std::lock_guard lock(gate->mu);
+            ++gate->accepts;
+            gate->cv.notify_all();
+        },
+        &gate);
+    INFRA_CHECK(bound.has_value());
+    runner.Start();
+    const Socket fd = Dial(bound->port);
+    INFRA_CHECK(fd != kInvalid);
+    gate.WaitAccepts(1);
+    const std::vector<std::byte> payload{std::byte{4}, std::byte{5}, std::byte{6}};
+    INFRA_CHECK(SendAll(fd, payload.data(), payload.size()));
+    std::vector<std::byte> back(payload.size());
+    INFRA_CHECK(RecvExact(fd, back.data(), back.size()));
+    INFRA_CHECK(back == payload);
+    ::shutdown(fd, SHUT_WR);
+    gate.WaitCloses(1);
+    INFRA_CHECK(gate.close_code == Errc::closed);
+    CloseSocket(fd);
+    runner.Stop();
+    INFRA_CHECK(runner.run_ok);
+    INFRA_CHECK(runner.engine->Stats().connections == 0);
+#endif
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -1633,6 +1775,8 @@ int main(int argc, char** argv) {
         TestShutdownWriteKeepsRead();
         TestIdleTimeout();
         TestSendZeroCopy();
+        TestFixedFileAccept();
+        TestSqpoll();
         TestEmptyWriteOnEngineThread();
         if (const char* fault = g_fault.load()) {
             std::cerr << "callback check failed: " << fault << '\n';

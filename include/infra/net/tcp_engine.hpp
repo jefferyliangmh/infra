@@ -52,6 +52,13 @@ struct TcpEngineOptions final {
     // 数据 CQE 带 IORING_CQE_F_MORE 时，缓冲一直持有到 IORING_CQE_F_NOTIF。
     // 提交成功不表示这次没有拷贝。Windows 没有这套行为，Create 返回 not_supported。
     bool send_zero_copy = false;
+    // 默认关闭。打开后 Linux 把 accept 得到的描述符直接放进固定文件表，不再进入进程 fd 表。
+    // 槽在这条连接的原始收发完成之后才释放；更新失败的槽不再复用。
+    // 注册失败返回 not_supported 或 permission_denied，不退回普通 accept。Windows 返回 not_supported。
+    bool fixed_file_accept = false;
+    // 默认关闭。打开后 Linux 用 SQPOLL 创建环。失败返回 not_supported 或 permission_denied，
+    // 不降级成普通环。内核不支持 SQPOLL 与非固定描述符混用时也返回 not_supported。Windows 返回 not_supported。
+    bool sqpoll = false;
 };
 
 // 用户态观测。内核 TCP 计数不在这里。四个字段都可从任意线程读取，不作为同步手段。
