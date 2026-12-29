@@ -540,6 +540,7 @@ void TestCloseWhileSendInFlight() {
         Runner* runner = nullptr;
         Gate gate;
         std::uint64_t send_at_close = 0;
+        std::uint64_t send_at_notify = 99;
         std::uint64_t io_before = 0;
         std::uint64_t cancel_before = 0;
     } state;
@@ -548,20 +549,11 @@ void TestCloseWhileSendInFlight() {
     INFRA_CHECK(static_cast<bool>(runner.engine->SetCloseHandler(
         [](void* user, Connection, const infra::Error& error) {
             auto* state = static_cast<State*>(user);
+            state->send_at_notify = state->runner->engine->TestState().send_inflight;
             std::lock_guard lock(state->gate.mu);
             ++state->gate.closes;
             state->gate.close_code = error.code;
             state->gate.cv.notify_all();
-        },
-        &state)));
-    INFRA_CHECK(static_cast<bool>(runner.engine->SetReadHandler(
-        [](void* user, Connection connection, ByteView) {
-            auto* state = static_cast<State*>(user);
-            const auto before = state->runner->engine->TestState();
-            state->send_at_close = before.send_inflight;
-            state->io_before = before.io_completions;
-            state->cancel_before = before.cancel_completions;
-            NoteFault(static_cast<bool>(state->runner->engine->Close(connection)), "close in read");
         },
         &state)));
     auto bound = runner.engine->Listen(
@@ -574,30 +566,31 @@ void TestCloseWhileSendInFlight() {
             Buffer blob(4 * 1024 * 1024);
             std::memset(blob.MutableView().data(), 0x3c, blob.Size());
             NoteFault(static_cast<bool>(state->runner->engine->Write(connection, blob)), "large write");
-            std::lock_guard lock(state->gate.mu);
-            ++state->gate.accepts;
-            state->gate.cv.notify_all();
+            // 完成还没出队。在这里关，发送计数仍然是 1。环回上等到读回调再关，
+            // Windows 已经把整块写收进内核了。
+            const auto before = state->runner->engine->TestState();
+            state->send_at_close = before.send_inflight;
+            state->io_before = before.io_completions;
+            state->cancel_before = before.cancel_completions;
+            NoteFault(static_cast<bool>(state->runner->engine->Close(connection)), "close while sending");
         },
         &state);
     INFRA_CHECK(bound.has_value());
     runner.Start();
     const Socket fd = DialWithWindow(bound->port, 4096);
     INFRA_CHECK(fd != kInvalid);
-    state.gate.WaitAccepts(1);
-    const auto stuck_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
-    while (runner.engine->TestState().send_inflight < 1) {
-        INFRA_CHECK(std::chrono::steady_clock::now() < stuck_deadline);
-        std::this_thread::sleep_for(std::chrono::milliseconds(1));
-    }
-    INFRA_CHECK(runner.engine->TestState().send_inflight >= 1);
-    const std::byte poke{1};
-    INFRA_CHECK(SendAll(fd, &poke, 1));
     state.gate.WaitCloses(1);
     INFRA_CHECK(state.gate.close_code == Errc::closed);
     INFRA_CHECK(state.send_at_close >= 1);
+    INFRA_CHECK(state.send_at_notify == 0);
     const auto after = runner.engine->TestState();
+#if defined(_WIN32)
+    // CancelIoEx 不另产生完成。原始的 WSASend 完成一次，无论是成功还是被取消。
+    INFRA_CHECK(after.io_completions >= state.io_before + 1);
+#else
     INFRA_CHECK(after.cancel_completions > state.cancel_before);
     INFRA_CHECK(after.io_completions >= state.io_before + 2);
+#endif
     INFRA_CHECK(after.max_recv_inflight <= 1);
     INFRA_CHECK(after.max_send_inflight <= 1);
     CloseSocket(fd);
