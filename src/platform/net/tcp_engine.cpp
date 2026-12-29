@@ -1049,17 +1049,6 @@ bool TcpEngine::Impl::ArmWake() {
     return true;
 }
 
-void TcpEngine::Impl::Pump() {
-    ArmAccepts();
-    if (!need_pump) return;
-    need_pump = false;
-    for (std::uint32_t i = 0; i < conns.size(); ++i) {
-        if (!conns[i].used || conns[i].closing) continue;
-        PostRecv(i);
-        PostSend(i);
-    }
-}
-
 void TcpEngine::Impl::HandleLinuxCqe(const io_uring_cqe& cqe) {
     Op* op = FindOp(cqe.user_data);
     if (op == nullptr) return;
@@ -1075,6 +1064,17 @@ void TcpEngine::Impl::HandleLinuxCqe(const io_uring_cqe& cqe) {
     }
 }
 #endif
+
+void TcpEngine::Impl::Pump() {
+    ArmAccepts();
+    if (!need_pump) return;
+    need_pump = false;
+    for (std::uint32_t i = 0; i < conns.size(); ++i) {
+        if (!conns[i].used || conns[i].closing) continue;
+        PostRecv(i);
+        PostSend(i);
+    }
+}
 
 void TcpEngine::Impl::OnAccept(Op& op, int res, bool more) {
     const std::uint32_t op_index = static_cast<std::uint32_t>(&op - ops.data());
