@@ -40,7 +40,7 @@ The installed consumer verifies the umbrella target (infra::infra) and each expo
     cmake --build consumer-build --parallel
     ctest --test-dir consumer-build --output-on-failure
 
-The dedicated GitHub Actions workflow runs the gate on Linux GCC, Linux Clang, and Windows MSVC.
+The infra-ci Build jobs on Linux GCC, Linux Clang, and Windows MSVC compile these checks, run the tests, and exercise the installed consumer. There is no separate API Compatibility Gate workflow.
 
 ## Deliberate limits
 

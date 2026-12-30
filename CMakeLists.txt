@@ -130,6 +130,32 @@ target_compile_features(infra_native_async_io PUBLIC cxx_std_23)
 set_target_properties(infra_native_async_io PROPERTIES
     CXX_STANDARD 23 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
 
+if(WIN32)
+    set(INFRA_NET_SOURCE
+        src/platform/net/tcp_engine.cpp
+        src/platform/net/peer_socket_windows.cpp)
+else()
+    set(INFRA_NET_SOURCE
+        src/platform/net/tcp_engine.cpp
+        src/platform/net/peer_socket_posix.cpp)
+endif()
+add_library(infra_net STATIC ${INFRA_NET_SOURCE})
+if(INFRA_BUILD_TESTS)
+    target_compile_definitions(infra_net PRIVATE INFRA_ENABLE_TEST_HOOKS)
+endif()
+add_library(infra::net ALIAS infra_net)
+set_target_properties(infra_net PROPERTIES EXPORT_NAME net)
+target_include_directories(infra_net PUBLIC
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+    $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>)
+target_link_libraries(infra_net PUBLIC infra::core Threads::Threads)
+if(WIN32)
+    target_link_libraries(infra_net PUBLIC ws2_32 mswsock)
+endif()
+target_compile_features(infra_net PUBLIC cxx_std_23)
+set_target_properties(infra_net PROPERTIES
+    CXX_STANDARD 23 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
+
 add_library(infra_observability STATIC src/observability/logger.cpp)
 if(INFRA_BUILD_TESTS)
     target_compile_definitions(infra_observability PRIVATE INFRA_ENABLE_TEST_HOOKS)
@@ -243,7 +269,7 @@ add_library(infra_all INTERFACE)
 add_library(infra::infra ALIAS infra_all)
 set_target_properties(infra_all PROPERTIES EXPORT_NAME infra)
 target_link_libraries(infra_all INTERFACE
-    infra::core infra::memory infra::concurrency infra::io infra::async_io infra::native_async_io infra::observability infra::execution infra::codec infra::hash infra::filter infra::cache infra::containers infra::compression infra::encoding infra::time infra::timer_service)
+    infra::core infra::memory infra::concurrency infra::io infra::async_io infra::native_async_io infra::net infra::observability infra::execution infra::codec infra::hash infra::filter infra::cache infra::containers infra::compression infra::encoding infra::time infra::timer_service)
 target_compile_features(infra_all INTERFACE cxx_std_23)
 
 if(INFRA_BUILD_TESTS)
@@ -276,6 +302,13 @@ if(INFRA_BUILD_TESTS)
     if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
         set_tests_properties(infra_native_async_io_tests PROPERTIES SKIP_RETURN_CODE 77)
     endif()
+    infra_add_component_test(infra_net_tests infra::net tests/test_tcp_engine.cpp)
+    if(WIN32)
+        target_sources(infra_net_tests PRIVATE tests/child_abort_windows.cpp)
+    else()
+        target_sources(infra_net_tests PRIVATE tests/child_abort_posix.cpp)
+    endif()
+    target_compile_definitions(infra_net_tests PRIVATE INFRA_ENABLE_TEST_HOOKS)
     infra_add_component_test(infra_observability_tests infra::observability tests/test_observability.cpp)
     target_include_directories(infra_observability_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/platform)
     target_compile_definitions(infra_observability_tests PRIVATE INFRA_ENABLE_TEST_HOOKS)
@@ -311,7 +344,7 @@ if(INFRA_BUILD_EXAMPLES)
 endif()
 
 install(DIRECTORY include/ DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
-install(TARGETS infra_core infra_memory infra_concurrency infra_io infra_async_io infra_native_async_io infra_observability infra_execution infra_codec infra_hash infra_filter infra_cache infra_containers infra_compression infra_encoding infra_time infra_timer_service infra_all
+install(TARGETS infra_core infra_memory infra_concurrency infra_io infra_async_io infra_native_async_io infra_net infra_observability infra_execution infra_codec infra_hash infra_filter infra_cache infra_containers infra_compression infra_encoding infra_time infra_timer_service infra_all
     EXPORT infraTargets)
 install(EXPORT infraTargets FILE infraTargets.cmake NAMESPACE infra::
     DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/infra)
@@ -368,6 +401,13 @@ if(INFRA_BUILD_BENCHMARKS)
     target_link_libraries(infra_timing_wheel_benchmarks PRIVATE infra::timer_service)
     target_compile_features(infra_timing_wheel_benchmarks PRIVATE cxx_std_23)
     set_target_properties(infra_timing_wheel_benchmarks PROPERTIES
+        CXX_STANDARD 23 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
+
+    add_executable(infra_tcp_engine_benchmarks
+        benchmarks/infra_tcp_engine_benchmarks.cpp)
+    target_link_libraries(infra_tcp_engine_benchmarks PRIVATE infra::net infra::hash)
+    target_compile_features(infra_tcp_engine_benchmarks PRIVATE cxx_std_23)
+    set_target_properties(infra_tcp_engine_benchmarks PROPERTIES
         CXX_STANDARD 23 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
 endif()
 
