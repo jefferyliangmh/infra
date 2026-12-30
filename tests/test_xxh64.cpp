@@ -18,6 +18,7 @@ namespace {
 void TestKnownVectors() {
     using infra::hash::XXH64;
     INFRA_CHECK(XXH64::Compute(infra::AsBytes("")) == 0xEF46DB3751D8E999ULL);
+    INFRA_CHECK(XXH64::Compute(infra::ByteView{}) == 0xEF46DB3751D8E999ULL);
     INFRA_CHECK(XXH64::Compute(infra::AsBytes("a")) == 0xD24EC4F1A98C6E5BULL);
     INFRA_CHECK(XXH64::Compute(infra::AsBytes("abc")) == 0x44BC2CF5AD770999ULL);
     INFRA_CHECK(XXH64::Compute(infra::AsBytes("message digest")) == 0x066ED728FCEEB3BEULL);
