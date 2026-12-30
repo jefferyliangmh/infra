@@ -11,6 +11,7 @@
 // ============================================================================
 
 #include "infra/net/tcp_engine.hpp"
+#include "infra/observability/metrics.hpp"
 #include "infra/time/timing_wheel.hpp"
 
 #include <algorithm>
@@ -142,6 +143,7 @@ struct Op {
     bool zc_data = false;
     bool zc_notif = false;
     int zc_res = 0;
+    int fixed_slot = -1;
     Socket fd = kInvalidSocket;
     sockaddr_in addr{};
     socklen_t addr_len = 0;
@@ -155,6 +157,7 @@ struct Op {
 
 struct Listener {
     Socket fd = kInvalidSocket;
+    int fixed_slot = -1;
     bool active = false;
     bool multishot = true;
     bool saw_accept = false;
@@ -203,7 +206,9 @@ struct Conn {
     Error close_error{};
     std::vector<Buffer> queue;
     infra::time::TimingWheel<>::Timer idle_timer;
+    infra::time::TimingWheel<>::Timer write_timer;
     IdleHook idle_hook{};
+    IdleHook write_hook{};
 };
 
 sockaddr_in ToSockaddr(Ipv4Address address) noexcept {
@@ -435,16 +440,23 @@ struct TcpEngine::Impl {
     std::atomic<std::thread::id> owner{};
     std::atomic<bool> running{false};
     std::atomic<bool> stop{false};
-    std::atomic<std::uint64_t> stat_queue_full{0};
-    std::atomic<std::uint64_t> stat_dropped{0};
-    std::atomic<std::uint64_t> stat_exceptions{0};
-    std::atomic<std::uint64_t> stat_connections{0};
+    infra::observability::Counter stat_queue_full;
+    infra::observability::Counter stat_dropped;
+    infra::observability::Counter stat_exceptions;
+    infra::observability::Gauge stat_connections;
+    infra::observability::Counter stat_bytes_received;
+    infra::observability::Counter stat_bytes_sent;
     int callback_depth = 0;
     bool draining = false;
     bool fatal = false;
     bool need_pump = false;
     bool accept_multishot = true;
     bool fixed_files = false;
+    bool refs_fixed = false;
+    int event_slot = -1;
+    std::uint32_t managed_off = 0;
+    std::uint32_t managed_len = 0;
+    std::vector<int> free_managed;
     int enter_failures = 0;
     const char* fatal_detail = nullptr;
     std::uint32_t outstanding = 0;
@@ -481,26 +493,51 @@ struct TcpEngine::Impl {
     ~Impl() { Destroy(); }
 
     void ReleaseFixedSlot(Conn& conn) noexcept {
-#if !defined(_WIN32)
-        if (conn.fixed_slot < 0 || ring.fd < 0) {
-            conn.fixed_slot = -1;
-            return;
-        }
         const int slot = conn.fixed_slot;
         conn.fixed_slot = -1;
-        const int invalid = -1;
+        ReleaseFixedIndex(slot);
+    }
+
+    void ReleaseFixedIndex(int slot) noexcept {
+#if !defined(_WIN32)
+        if (slot < 0 || ring.fd < 0 || !fixed_files) return;
+        const bool managed = slot >= static_cast<int>(managed_off) &&
+                             static_cast<std::uint32_t>(slot) < managed_off + managed_len;
+        if (!UpdateFixedSlot(slot, -1)) return;
+        if (managed && free_managed.size() < free_managed.capacity()) free_managed.push_back(slot);
+#else
+        (void)slot;
+#endif
+    }
+
+#if !defined(_WIN32)
+    [[nodiscard]] bool UpdateFixedSlot(int slot, int fd) noexcept {
         io_uring_rsrc_update2 update{};
         update.offset = static_cast<std::uint32_t>(slot);
-        update.data = reinterpret_cast<std::uint64_t>(&invalid);
+        update.data = reinterpret_cast<std::uint64_t>(&fd);
         update.nr = 1;
         const int rc = static_cast<int>(syscall(__NR_io_uring_register, ring.fd, IORING_REGISTER_FILES_UPDATE2,
                                                 &update, sizeof(update)));
-        // 更新失败就让内核继续占着这个槽。再把它交给下一次 accept 可能指向已经关闭的文件。
-        (void)rc;
-#else
-        conn.fixed_slot = -1;
-#endif
+        return rc == 1;
     }
+
+    [[nodiscard]] Status InstallFixed(int slot, int fd) {
+        if (!UpdateFixedSlot(slot, fd)) return OsFail("fixed-file update", errno);
+        return {};
+    }
+
+    [[nodiscard]] int AllocManagedSlot() noexcept {
+        if (free_managed.empty()) return -1;
+        const int slot = free_managed.back();
+        free_managed.pop_back();
+        return slot;
+    }
+
+    void RecycleManagedSlot(int slot) noexcept {
+        if (slot < 0 || free_managed.size() >= free_managed.capacity()) return;
+        free_managed.push_back(slot);
+    }
+#endif
 
     void Destroy() noexcept {
 #if !defined(_WIN32)
@@ -543,7 +580,13 @@ struct TcpEngine::Impl {
         return {};
     }
 
-    void NoteException() noexcept { stat_exceptions.fetch_add(1, std::memory_order_relaxed); }
+    void NoteException() noexcept { stat_exceptions.Increment(); }
+
+    void NoteBytes(bool received, std::uint64_t bytes) noexcept {
+        if (bytes == 0) return;
+        if (received) stat_bytes_received.Increment(bytes);
+        else stat_bytes_sent.Increment(bytes);
+    }
 
     template <class Fn>
     bool Invoke(Fn&& fn) {
@@ -662,22 +705,29 @@ struct TcpEngine::Impl {
                 return std::unexpected(buffers.error());
             }
         }
-        if (!impl->ring.ext_arg && request.idle_timeout_ms > 0) {
+        if (!impl->ring.ext_arg && (request.idle_timeout_ms > 0 || request.write_timeout_ms > 0)) {
             return Fail(Errc::not_supported, "io_uring wait timeout");
         }
-        if (request.sqpoll && !impl->ring.sqpoll_nonfixed) {
-            return Fail(Errc::not_supported, "this SQPOLL kernel requires every descriptor to be a fixed file");
-        }
-        if (request.fixed_file_accept) {
+        impl->refs_fixed = request.sqpoll && !impl->ring.sqpoll_nonfixed;
+        if (request.fixed_file_accept || impl->refs_fixed) {
             if (Status files = impl->RegisterFixedFiles(); !files) return std::unexpected(files.error());
+            if (impl->refs_fixed) {
+                if (Status wake = impl->InstallFixed(0, impl->event_fd); !wake) {
+                    return std::unexpected(wake.error());
+                }
+                impl->event_slot = 0;
+            }
         }
 #endif
-        if (request.idle_timeout_ms > 0) {
+        if (request.idle_timeout_ms > 0 || request.write_timeout_ms > 0) {
             try {
                 impl->wheel = std::make_unique<infra::time::TimingWheel<>>();
-                for (auto& conn : impl->conns) conn.idle_timer = impl->wheel->CreateTimer();
+                for (auto& conn : impl->conns) {
+                    if (request.idle_timeout_ms > 0) conn.idle_timer = impl->wheel->CreateTimer();
+                    if (request.write_timeout_ms > 0) conn.write_timer = impl->wheel->CreateTimer();
+                }
             } catch (const std::bad_alloc&) {
-                return Fail(Errc::out_of_memory, "idle timing wheel");
+                return Fail(Errc::out_of_memory, "timing wheel");
             }
         }
         return impl;
@@ -722,6 +772,7 @@ struct TcpEngine::Impl {
         ops[index].zc_data = false;
         ops[index].zc_notif = false;
         ops[index].zc_res = 0;
+        ops[index].fixed_slot = -1;
         return index;
     }
 
@@ -730,6 +781,7 @@ struct TcpEngine::Impl {
         op.live = false;
         op.cancel_posted = false;
         op.fd = kInvalidSocket;
+        op.fixed_slot = -1;
         op.on_connect = nullptr;
         ++op.generation;
         if (op.generation == 0) op.generation = 1;
@@ -809,7 +861,7 @@ struct TcpEngine::Impl {
             conn.shutdown_inflight) {
             return;
         }
-        CancelIdle(conn);
+        CancelTimers(conn);
         ReleaseFixedSlot(conn);
         conn.close_notified = true;
         conn.used = false;
@@ -822,7 +874,7 @@ struct TcpEngine::Impl {
         ++conn.generation;
         if (conn.generation == 0) conn.generation = 1;
         free_conns.push_back(index);
-        stat_connections.fetch_sub(1, std::memory_order_relaxed);
+        stat_connections.Add(-1);
         if (close_handler != nullptr) (void)Invoke([&] { close_handler(close_user, handle, error); });
         ArmAccepts();
     }
@@ -831,7 +883,7 @@ struct TcpEngine::Impl {
         Conn& conn = conns[index];
         if (!conn.used || conn.closing) return;
         conn.closing = true;
-        CancelIdle(conn);
+        CancelTimers(conn);
         conn.want_recv = false;
         conn.close_error = std::move(error);
         if (conn.recv_inflight && !conn.recv_cancel) CancelUser(conn.recv_user, conn.recv_cancel);
@@ -848,7 +900,7 @@ struct TcpEngine::Impl {
             } else {
                 CloseSocket(fd);
             }
-            stat_dropped.fetch_add(1, std::memory_order_relaxed);
+            stat_dropped.Increment();
             return;
         }
         const std::uint32_t index = free_conns.back();
@@ -867,10 +919,22 @@ struct TcpEngine::Impl {
             } else {
                 CloseSocket(fd);
             }
-            stat_dropped.fetch_add(1, std::memory_order_relaxed);
+            stat_dropped.Increment();
             return;
         }
-        conn.fd = fixed_slot >= 0 ? kInvalidSocket : fd;
+#if !defined(_WIN32)
+        if (fixed_slot < 0 && refs_fixed) {
+            fixed_slot = AllocManagedSlot();
+            if (fixed_slot < 0 || !InstallFixed(fixed_slot, static_cast<int>(fd))) {
+                if (fixed_slot >= 0) RecycleManagedSlot(fixed_slot);
+                free_conns.push_back(index);
+                CloseSocket(fd);
+                stat_dropped.Increment();
+                return;
+            }
+        }
+#endif
+        conn.fd = fd;
         conn.fixed_slot = fixed_slot;
         conn.used = true;
         conn.closing = false;
@@ -883,15 +947,14 @@ struct TcpEngine::Impl {
         conn.write_shutdown = false;
         conn.write_shut = false;
         conn.shutdown_inflight = false;
-        conn.fixed_slot = fixed_slot;
         conn.send_offset = 0;
         conn.qhead = 0;
         conn.qtail = 0;
         conn.qsize = 0;
         conn.queued_bytes = 0;
         conn.close_error = {};
-        if (fixed_slot < 0) ApplySocketOptions(fd);
-        stat_connections.fetch_add(1, std::memory_order_relaxed);
+        if (fd != kInvalidSocket) ApplySocketOptions(fd);
+        stat_connections.Add(1);
         const std::uint32_t generation = conn.generation;
         const AcceptHandler handler = listeners[listener_index].handler;
         void* user = listeners[listener_index].user;
@@ -919,7 +982,7 @@ struct TcpEngine::Impl {
     }
 
     void ArmIdle(std::uint32_t index) {
-        if (wheel == nullptr) return;
+        if (wheel == nullptr || options.idle_timeout_ms == 0) return;
         Conn& conn = conns[index];
         if (!conn.used || conn.closing || draining) return;
         conn.idle_hook.impl = this;
@@ -930,7 +993,42 @@ struct TcpEngine::Impl {
         (void)conn.idle_timer.ArmAt(when, &TcpEngine::Impl::OnIdleFired, &conn.idle_hook);
     }
 
-    void CancelIdle(Conn& conn) noexcept { conn.idle_timer.Cancel(); }
+    static void OnWriteFired(void* arg) {
+        const auto* hook = static_cast<const IdleHook*>(arg);
+        if (hook == nullptr || hook->impl == nullptr) return;
+        static_cast<TcpEngine::Impl*>(hook->impl)->HandleWrite(hook->index, hook->generation);
+    }
+
+    void HandleWrite(std::uint32_t index, std::uint32_t generation) {
+        if (index >= conns.size() || draining) return;
+        Conn& conn = conns[index];
+        if (!conn.used || conn.closing || conn.generation != generation) return;
+        BeginClose(index, Error{Errc::closed, "write timeout"});
+    }
+
+    // 只在还有未送出的字节、在途发送，或写半关闭尚未完成时计时。进展会重新计时。
+    void ArmWrite(std::uint32_t index) {
+        if (wheel == nullptr || options.write_timeout_ms == 0) return;
+        Conn& conn = conns[index];
+        if (!conn.used || conn.closing || draining) return;
+        const bool pending = conn.queued_bytes > 0 || conn.send_inflight ||
+                             (conn.write_shutdown && !conn.write_shut) || conn.shutdown_inflight;
+        if (!pending) {
+            conn.write_timer.Cancel();
+            return;
+        }
+        conn.write_hook.impl = this;
+        conn.write_hook.index = index;
+        conn.write_hook.generation = conn.generation;
+        const auto when = std::chrono::steady_clock::now() +
+                          std::chrono::milliseconds(options.write_timeout_ms);
+        (void)conn.write_timer.ArmAt(when, &TcpEngine::Impl::OnWriteFired, &conn.write_hook);
+    }
+
+    void CancelTimers(Conn& conn) noexcept {
+        conn.idle_timer.Cancel();
+        conn.write_timer.Cancel();
+    }
 
     void AdvanceIdle() {
         if (wheel == nullptr) return;
@@ -1013,6 +1111,12 @@ void TcpEngine::Impl::RetireListeners() noexcept {
     if (!draining) return;
     for (auto& listener : listeners) {
         if (!listener.active || listener.inflight != 0) continue;
+#if !defined(_WIN32)
+        if (listener.fixed_slot >= 0) {
+            (void)UpdateFixedSlot(listener.fixed_slot, -1);
+            listener.fixed_slot = -1;
+        }
+#endif
         CloseSocket(listener.fd);
         listener.fd = kInvalidSocket;
         listener.active = false;
@@ -1123,7 +1227,12 @@ bool TcpEngine::Impl::PostAccept(std::uint32_t listener_index, bool multishot) {
     op.slot = listener_index;
     op.addr_len = sizeof(sockaddr_in);
     sqe->opcode = IORING_OP_ACCEPT;
-    sqe->fd = listener.fd;
+    if (listener.fixed_slot >= 0) {
+        sqe->fd = listener.fixed_slot;
+        sqe->flags |= IOSQE_FIXED_FILE;
+    } else {
+        sqe->fd = listener.fd;
+    }
     sqe->addr = reinterpret_cast<std::uint64_t>(&op.addr);
     sqe->off = reinterpret_cast<std::uint64_t>(&op.addr_len);
     // 接受的描述符保持阻塞。非阻塞 send 在窗口满时立刻返回 EAGAIN，引擎会把它误当成失败。
@@ -1148,15 +1257,32 @@ Status TcpEngine::Impl::SubmitConnect(Ipv4Address address, ConnectHandler handle
         need_pump = true;
         return Fail(Errc::resource_exhausted, "no operation slot");
     }
+    int slot = -1;
+    if (fixed_files) {
+        slot = AllocManagedSlot();
+        if (slot < 0) {
+            ReleaseOp(op_index);
+            return Fail(Errc::resource_exhausted, "fixed-file table is full");
+        }
+    }
     const Socket socket = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, IPPROTO_TCP);
     if (socket < 0) {
         const int err = errno;
+        RecycleManagedSlot(slot);
         ReleaseOp(op_index);
         return OsFail("socket", err);
     }
     ApplySocketOptions(socket);
+    if (slot >= 0 && !InstallFixed(slot, static_cast<int>(socket))) {
+        const int err = errno;
+        CloseSocket(socket);
+        RecycleManagedSlot(slot);
+        ReleaseOp(op_index);
+        return OsFail("fixed-file update", err);
+    }
     io_uring_sqe* sqe = ring.Next();
     if (sqe == nullptr) {
+        if (slot >= 0) ReleaseFixedIndex(slot);
         CloseSocket(socket);
         ReleaseOp(op_index);
         need_pump = true;
@@ -1164,12 +1290,19 @@ Status TcpEngine::Impl::SubmitConnect(Ipv4Address address, ConnectHandler handle
     }
     Op& op = ops[op_index];
     op.kind = OpKind::Connect;
-    op.fd = socket;
+    op.fixed_slot = slot;
+    op.fd = options.fixed_file_accept ? kInvalidSocket : socket;
+    if (options.fixed_file_accept) CloseSocket(socket);
     op.addr = ToSockaddr(address);
     op.on_connect = handler;
     op.connect_user = user;
     sqe->opcode = IORING_OP_CONNECT;
-    sqe->fd = socket;
+    if (slot >= 0) {
+        sqe->fd = slot;
+        sqe->flags |= IOSQE_FIXED_FILE;
+    } else {
+        sqe->fd = socket;
+    }
     sqe->addr = reinterpret_cast<std::uint64_t>(&op.addr);
     sqe->off = sizeof(sockaddr_in);
     sqe->user_data = UserData(op_index);
@@ -1179,8 +1312,17 @@ Status TcpEngine::Impl::SubmitConnect(Ipv4Address address, ConnectHandler handle
 }
 
 Status TcpEngine::Impl::RegisterFixedFiles() {
+    const bool direct = options.fixed_file_accept;
+    const std::uint32_t connections = options.max_connections;
+    const std::uint32_t infra = refs_fixed ? 1u + static_cast<std::uint32_t>(kMaxListeners) : 0u;
+    const std::uint32_t accept_n = direct ? connections : 0u;
+    // 主动连接，以及不能 direct accept 时的普通连接，都从这张用户态空闲表取槽。
+    // direct accept 的槽由内核在 accept 区间里分配，不进这张表。
+    const std::uint32_t managed_n = connections;
+    managed_off = infra + accept_n;
+    managed_len = managed_n;
     io_uring_rsrc_register reg{};
-    reg.nr = options.max_connections;
+    reg.nr = infra + accept_n + managed_n;
     reg.flags = IORING_RSRC_REGISTER_SPARSE;
     const int registered = static_cast<int>(syscall(__NR_io_uring_register, ring.fd, IORING_REGISTER_FILES2, &reg,
                                                     sizeof(reg)));
@@ -1195,19 +1337,37 @@ Status TcpEngine::Impl::RegisterFixedFiles() {
         return OsFail("io_uring_register_files", err);
     }
     fixed_files = true;
-    io_uring_file_index_range range{};
-    range.off = 0;
-    range.len = options.max_connections;
-    const int allocated = static_cast<int>(syscall(__NR_io_uring_register, ring.fd, IORING_REGISTER_FILE_ALLOC_RANGE,
-                                                   &range, sizeof(range)));
-    if (allocated < 0) {
-        const int err = errno;
+    auto rollback = [&]() {
         (void)syscall(__NR_io_uring_register, ring.fd, IORING_UNREGISTER_FILES, nullptr, 0);
         fixed_files = false;
-        if (err == EPERM || err == EACCES) {
-            return Fail(Errc::permission_denied, "fixed-file alloc range", std::error_code(err, std::system_category()));
+        managed_off = 0;
+        managed_len = 0;
+        free_managed.clear();
+    };
+    if (accept_n > 0) {
+        io_uring_file_index_range range{};
+        range.off = infra;
+        range.len = accept_n;
+        const int allocated = static_cast<int>(
+            syscall(__NR_io_uring_register, ring.fd, IORING_REGISTER_FILE_ALLOC_RANGE, &range, sizeof(range)));
+        if (allocated < 0) {
+            const int err = errno;
+            rollback();
+            if (err == EPERM || err == EACCES) {
+                return Fail(Errc::permission_denied, "fixed-file alloc range",
+                            std::error_code(err, std::system_category()));
+            }
+            return Fail(Errc::not_supported, "fixed-file alloc range", std::error_code(err, std::system_category()));
         }
-        return Fail(Errc::not_supported, "fixed-file alloc range", std::error_code(err, std::system_category()));
+    }
+    try {
+        free_managed.reserve(managed_n);
+        for (std::uint32_t i = 0; i < managed_n; ++i) {
+            free_managed.push_back(static_cast<int>(managed_off + i));
+        }
+    } catch (const std::bad_alloc&) {
+        rollback();
+        return Fail(Errc::out_of_memory, "fixed-file table");
     }
     return {};
 }
@@ -1287,6 +1447,7 @@ void TcpEngine::Impl::OnMultishotRecv(Op& op, int res, unsigned flags) {
         NoteCompletion(res == -ECANCELED);
     };
     if (res > 0) {
+        NoteBytes(true, static_cast<std::uint64_t>(res));
         if (same() && !conns[index].closing) ArmIdle(index);
         const unsigned bid = flags >> IORING_CQE_BUFFER_SHIFT;
         const bool bid_ok = (flags & IORING_CQE_F_BUFFER) != 0 && bid < buf_entries &&
@@ -1452,7 +1613,12 @@ bool TcpEngine::Impl::ArmWake() {
     }
     ops[op_index].kind = OpKind::Wake;
     sqe->opcode = IORING_OP_READ;
-    sqe->fd = event_fd;
+    if (event_slot >= 0) {
+        sqe->fd = event_slot;
+        sqe->flags |= IOSQE_FIXED_FILE;
+    } else {
+        sqe->fd = event_fd;
+    }
     sqe->addr = reinterpret_cast<std::uint64_t>(&wake_buf);
     sqe->len = sizeof(wake_buf);
     sqe->user_data = UserData(op_index);
@@ -1510,7 +1676,7 @@ void TcpEngine::Impl::OnAccept(Op& op, int res, bool more) {
         Adopt(op.slot, options.fixed_file_accept ? kInvalidSocket : static_cast<Socket>(res),
               options.fixed_file_accept ? res : -1);
     } else if (options.fixed_file_accept && res == -ENFILE) {
-        stat_dropped.fetch_add(1, std::memory_order_relaxed);
+        stat_dropped.Increment();
     }
     if (more) return;
     if (listener.inflight > 0) --listener.inflight;
@@ -1524,12 +1690,14 @@ void TcpEngine::Impl::OnAccept(Op& op, int res, bool more) {
 void TcpEngine::Impl::OnConnect(Op& op, int res) {
     const std::uint32_t op_index = static_cast<std::uint32_t>(&op - ops.data());
     Socket fd = op.fd;
+    const int slot = op.fixed_slot;
     const ConnectHandler handler = op.on_connect;
     void* user = op.connect_user;
     op.fd = kInvalidSocket;
     ReleaseOp(op_index);
     if (outstanding > 0) --outstanding;
     if (res < 0 || draining || free_conns.empty()) {
+        ReleaseFixedIndex(slot);
         CloseSocket(fd);
         if (handler == nullptr) return;
         Error error = res < 0 ? OsError("connect", -res) : Error{Errc::resource_exhausted, "no connection slot"};
@@ -1544,6 +1712,7 @@ void TcpEngine::Impl::OnConnect(Op& op, int res) {
         if (conn.queue.size() != options.max_queued_buffers) conn.queue.resize(options.max_queued_buffers);
     } catch (const std::bad_alloc&) {
         free_conns.push_back(index);
+        ReleaseFixedIndex(slot);
         CloseSocket(fd);
         if (handler != nullptr) {
             (void)Invoke([&] { handler(user, Fail(Errc::out_of_memory, "connection queue")); });
@@ -1562,11 +1731,11 @@ void TcpEngine::Impl::OnConnect(Op& op, int res) {
     conn.write_shutdown = false;
     conn.write_shut = false;
     conn.shutdown_inflight = false;
-    conn.fixed_slot = -1;
+    conn.fixed_slot = slot;
     conn.send_offset = 0;
     conn.qhead = conn.qtail = conn.qsize = 0;
     conn.queued_bytes = 0;
-    stat_connections.fetch_add(1, std::memory_order_relaxed);
+    stat_connections.Add(1);
     const std::uint32_t generation = conn.generation;
     bool ok = true;
     if (handler != nullptr) ok = Invoke([&] { handler(user, HandleOf(index)); });
@@ -1602,6 +1771,7 @@ Status TcpEngine::Impl::TryShutdownWrite(std::uint32_t index) {
         ring.Commit();
         conn.shutdown_inflight = true;
         ++outstanding;
+        ArmWrite(index);
         return {};
     }
 #endif
@@ -1611,6 +1781,7 @@ Status TcpEngine::Impl::TryShutdownWrite(std::uint32_t index) {
         return OsFail("shutdown", err);
     }
     conn.write_shut = true;
+    ArmWrite(index);
     return {};
 }
 
@@ -1634,6 +1805,7 @@ void TcpEngine::Impl::OnRecv(Op& op, int res, unsigned flags) {
     NoteCompletion(res == -ECANCELED);
     auto same = [&] { return conns[index].used && conns[index].generation == generation; };
     if (!same()) return;
+    if (res > 0) NoteBytes(true, static_cast<std::uint64_t>(res));
     if (res > 0 && !conn.closing) ArmIdle(index);
     if (res > 0 && !conn.closing && read_handler != nullptr) {
         const ByteView view(ReadSlot(index), static_cast<std::size_t>(res));
@@ -1692,11 +1864,13 @@ void TcpEngine::Impl::OnSend(Op& op, int res, unsigned flags) {
         return;
     }
     const auto sent = static_cast<std::uint64_t>(res);
+    NoteBytes(false, sent);
     if (sent >= conn.queued_bytes) conn.queued_bytes = 0;
     else conn.queued_bytes -= sent;
     if (conn.qsize == 0 || conn.queue.empty()) {
         if (conn.closing) Finish(index);
         else (void)TryShutdownWrite(index);
+        ArmWrite(index);
         return;
     }
     Buffer& front = conn.queue[conn.qhead];
@@ -1713,6 +1887,7 @@ void TcpEngine::Impl::OnSend(Op& op, int res, unsigned flags) {
     }
     if (conn.qsize > 0) PostSend(index);
     else (void)TryShutdownWrite(index);
+    ArmWrite(index);
 }
 
 void TcpEngine::Impl::OnShutdown(Op& op, int res) {
@@ -1729,6 +1904,7 @@ void TcpEngine::Impl::OnShutdown(Op& op, int res) {
         return;
     }
     if (res == 0) conn.write_shut = true;
+    ArmWrite(index);
     if (conn.closing) Finish(index);
 }
 
@@ -2235,10 +2411,21 @@ Result<Ipv4Address> TcpEngine::Listen(Ipv4Address address, AcceptHandler handler
     listener.multishot = false;
 #else
     listener.multishot = impl_->accept_multishot;
+    if (impl_->refs_fixed) {
+        const int slot = 1 + static_cast<int>(impl_->listeners.size());
+        if (Status installed = impl_->InstallFixed(slot, static_cast<int>(socket)); !installed) {
+            CloseSocket(socket);
+            return std::unexpected(installed.error());
+        }
+        listener.fixed_slot = slot;
+    }
 #endif
     try {
         impl_->listeners.push_back(listener);
     } catch (const std::bad_alloc&) {
+#if !defined(_WIN32)
+        if (listener.fixed_slot >= 0) (void)impl_->UpdateFixedSlot(listener.fixed_slot, -1);
+#endif
         CloseSocket(socket);
         return Fail(Errc::out_of_memory, "listener");
     }
@@ -2294,7 +2481,7 @@ Status TcpEngine::Write(Connection connection, Buffer& data) {
     }
     if (data.Empty()) return {};
     if (conn->queue.empty() || impl_->QueueWouldFill(*conn, data.Size())) {
-        impl_->stat_queue_full.fetch_add(1, std::memory_order_relaxed);
+        impl_->stat_queue_full.Increment();
         return Fail(Errc::queue_full, "write queue is full");
     }
     const auto bytes = data.Size();
@@ -2303,6 +2490,7 @@ Status TcpEngine::Write(Connection connection, Buffer& data) {
     ++conn->qsize;
     conn->queued_bytes += bytes;
     impl_->PostSend(connection.index());
+    impl_->ArmWrite(connection.index());
     return {};
 }
 
@@ -2311,7 +2499,9 @@ Status TcpEngine::ShutdownWrite(Connection connection) {
     Conn* conn = impl_->Lookup(connection);
     if (conn == nullptr || conn->closing) return Fail(Errc::closed, "connection is closed");
     if (!conn->write_shutdown) conn->write_shutdown = true;
-    return impl_->TryShutdownWrite(connection.index());
+    const Status status = impl_->TryShutdownWrite(connection.index());
+    impl_->ArmWrite(connection.index());
+    return status;
 }
 
 Status TcpEngine::Close(Connection connection) {
@@ -2361,10 +2551,13 @@ void TcpEngine::Stop() noexcept {
 
 TcpStats TcpEngine::Stats() const noexcept {
     TcpStats stats;
-    stats.queue_full = impl_->stat_queue_full.load(std::memory_order_relaxed);
-    stats.dropped_accepts = impl_->stat_dropped.load(std::memory_order_relaxed);
-    stats.callback_exceptions = impl_->stat_exceptions.load(std::memory_order_relaxed);
-    stats.connections = impl_->stat_connections.load(std::memory_order_relaxed);
+    stats.queue_full = impl_->stat_queue_full.Value();
+    stats.dropped_accepts = impl_->stat_dropped.Value();
+    stats.callback_exceptions = impl_->stat_exceptions.Value();
+    const auto connections = impl_->stat_connections.Value();
+    stats.connections = connections > 0 ? static_cast<std::uint64_t>(connections) : 0;
+    stats.bytes_received = impl_->stat_bytes_received.Value();
+    stats.bytes_sent = impl_->stat_bytes_sent.Value();
     return stats;
 }
 
@@ -2384,7 +2577,7 @@ Status TcpEngine::TestSetSendBuffer(Connection connection, int bytes) {
     if (Status admitted = impl_->Admit(); !admitted) return admitted;
     Conn* conn = impl_->Lookup(connection);
     if (conn == nullptr || conn->closing) return Fail(Errc::closed, "connection is closed");
-    if (conn->fixed_slot >= 0) return Fail(Errc::not_supported, "fixed-file connection has no process descriptor");
+    if (conn->fd == kInvalidSocket) return Fail(Errc::not_supported, "fixed-file connection has no process descriptor");
 #if defined(_WIN32)
     if (setsockopt(conn->fd, SOL_SOCKET, SO_SNDBUF, reinterpret_cast<const char*>(&bytes), sizeof(bytes)) != 0) {
         return OsFail("SO_SNDBUF", OsErrno());

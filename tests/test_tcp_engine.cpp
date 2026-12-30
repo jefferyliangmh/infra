@@ -391,6 +391,7 @@ void TestPortZeroEchoAndPeerClose() {
     runner.Stop();
     INFRA_CHECK(runner.run_ok);
     INFRA_CHECK(runner.engine->Stats().connections == 0);
+    INFRA_CHECK(runner.engine->Stats().bytes_received >= 20);
 }
 
 void TestFragmentedEcho() {
@@ -1540,6 +1541,96 @@ void TestIdleTimeout() {
     INFRA_CHECK(runner.engine->Stats().connections == 0);
 }
 
+void TestWriteTimeout() {
+    TcpEngineOptions options = Small();
+    options.write_timeout_ms = 400;
+    options.max_queued_bytes = 8ull * 1024ull * 1024ull;
+    options.max_queued_buffers = 4;
+    struct State {
+        Runner* runner = nullptr;
+        Gate gate;
+        Connection mine{};
+        bool mine_set = false;
+        int mine_closes = 0;
+        Errc mine_code = Errc::internal_error;
+    } state;
+    auto engine = TcpEngine::Create(options);
+    INFRA_CHECK(engine.has_value());
+    Runner runner(std::move(*engine));
+    state.runner = &runner;
+    INFRA_CHECK(static_cast<bool>(runner.engine->SetReadHandler(
+        [](void* user, Connection connection, ByteView bytes) {
+            auto* state = static_cast<State*>(user);
+            if (bytes.empty() || bytes[0] != std::byte{0x22}) return;
+            NoteFault(static_cast<bool>(state->runner->engine->TestSetSendBuffer(connection, 4096)),
+                      "write timeout sndbuf");
+            Buffer blob(4 * 1024 * 1024);
+            std::memset(blob.MutableView().data(), 0x5a, blob.Size());
+            NoteFault(static_cast<bool>(state->runner->engine->Write(connection, blob)), "write timeout payload");
+            std::lock_guard lock(state->gate.mu);
+            state->mine = connection;
+            state->mine_set = true;
+            state->gate.cv.notify_all();
+        },
+        &state)));
+    INFRA_CHECK(static_cast<bool>(runner.engine->SetCloseHandler(
+        [](void* user, Connection connection, const infra::Error& error) {
+            auto* state = static_cast<State*>(user);
+            std::lock_guard lock(state->gate.mu);
+            if (state->mine_set && connection == state->mine) {
+                ++state->mine_closes;
+                state->mine_code = error.code;
+            }
+            ++state->gate.closes;
+            state->gate.cv.notify_all();
+        },
+        &state)));
+    auto bound = runner.engine->Listen(
+        Loopback(0),
+        [](void* user, Connection) {
+            auto* state = static_cast<State*>(user);
+            std::lock_guard lock(state->gate.mu);
+            ++state->gate.accepts;
+            state->gate.cv.notify_all();
+        },
+        &state);
+    INFRA_CHECK(bound.has_value());
+    runner.Start();
+    const Socket fd = Dial(bound->port);
+    INFRA_CHECK(fd != kInvalid);
+    state.gate.WaitAccepts(1);
+    const std::byte ping{0x11};
+    INFRA_CHECK(SendAll(fd, &ping, 1));
+    std::this_thread::sleep_for(std::chrono::milliseconds(900));
+    {
+        std::lock_guard lock(state.gate.mu);
+        INFRA_CHECK(state.mine_closes == 0);
+    }
+    const std::byte stall{0x22};
+    INFRA_CHECK(SendAll(fd, &stall, 1));
+    {
+        std::unique_lock lock(state.gate.mu);
+        INFRA_CHECK(state.gate.cv.wait_for(lock, std::chrono::seconds(5), [&] {
+            return state.mine_closes >= 1;
+        }));
+    }
+    INFRA_CHECK(state.mine_code == Errc::closed);
+    INFRA_CHECK(state.mine_closes == 1);
+    bool eof = false;
+    std::byte buf[4096];
+    for (int i = 0; i < 2048 && !eof; ++i) {
+        const int n = RecvSome(fd, buf, sizeof(buf));
+        if (n == 0) eof = true;
+        else INFRA_CHECK(n > 0);
+    }
+    INFRA_CHECK(eof);
+    CloseSocket(fd);
+    runner.Stop();
+    INFRA_CHECK(runner.run_ok);
+    INFRA_CHECK(runner.engine->Stats().connections == 0);
+    INFRA_CHECK(runner.engine->Stats().bytes_received >= 2);
+}
+
 void TestSendZeroCopy() {
     TcpEngineOptions options = Small();
     options.send_zero_copy = true;
@@ -1685,6 +1776,119 @@ void TestFixedFileAccept() {
 #endif
 }
 
+void TestFixedFileConnect() {
+    TcpEngineOptions options = Small();
+    options.fixed_file_accept = true;
+    options.max_connections = 1;
+    options.accept_batch = 1;
+#if defined(_WIN32)
+    auto created = TcpEngine::Create(options);
+    INFRA_CHECK(!created);
+    INFRA_CHECK(created.error().code == Errc::not_supported);
+#else
+    auto engine = TcpEngine::Create(options);
+    if (!engine) {
+        INFRA_CHECK(OptionalFeature(engine.error()));
+        return;
+    }
+    const Socket listen_fd = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, IPPROTO_TCP);
+    INFRA_CHECK(listen_fd >= 0);
+    const int on = 1;
+    setsockopt(listen_fd, SOL_SOCKET, SO_REUSEADDR, &on, sizeof(on));
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    INFRA_CHECK(::bind(listen_fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0);
+    INFRA_CHECK(::listen(listen_fd, 4) == 0);
+    socklen_t len = sizeof(addr);
+    INFRA_CHECK(::getsockname(listen_fd, reinterpret_cast<sockaddr*>(&addr), &len) == 0);
+    const auto port = ntohs(addr.sin_port);
+    struct State {
+        Runner* runner = nullptr;
+        Gate gate;
+        std::uint16_t port = 0;
+    } state;
+    state.port = port;
+    Runner runner(std::move(*engine));
+    state.runner = &runner;
+    const std::vector<std::byte> payload{std::byte{7}, std::byte{8}, std::byte{9}, std::byte{1}};
+    INFRA_CHECK(static_cast<bool>(runner.engine->SetReadHandler(
+        [](void* user, Connection connection, ByteView bytes) {
+            auto* runner = static_cast<Runner*>(user);
+            Buffer out(bytes.size());
+            std::memcpy(out.MutableView().data(), bytes.data(), bytes.size());
+            NoteFault(static_cast<bool>(runner->engine->Write(connection, out)), "fixed connect echo");
+        },
+        &runner)));
+    INFRA_CHECK(static_cast<bool>(runner.engine->SetCloseHandler(
+        [](void* user, Connection, const infra::Error& error) {
+            auto* state = static_cast<State*>(user);
+            std::lock_guard lock(state->gate.mu);
+            ++state->gate.closes;
+            state->gate.close_code = error.code;
+            if (state->gate.closes == 1) {
+                NoteFault(static_cast<bool>(state->runner->engine->Connect(
+                              Loopback(state->port),
+                              [](void*, infra::Result<Connection> result) {
+                                  NoteFault(result.has_value(), "second fixed connect");
+                              },
+                              nullptr)),
+                          "reuse fixed connect slot");
+            }
+            state->gate.cv.notify_all();
+        },
+        &state)));
+    INFRA_CHECK(static_cast<bool>(runner.engine->Connect(
+        Loopback(port),
+        [](void* user, infra::Result<Connection> result) {
+            auto* gate = static_cast<Gate*>(user);
+            std::lock_guard lock(gate->mu);
+            if (result) ++gate->accepts;
+            gate->cv.notify_all();
+        },
+        &state.gate)));
+    const int before = CountFds();
+    runner.Start();
+    auto take = [&]() {
+        fd_set fds;
+        FD_ZERO(&fds);
+        FD_SET(listen_fd, &fds);
+        timeval tv{};
+        tv.tv_sec = 2;
+        INFRA_CHECK(::select(listen_fd + 1, &fds, nullptr, nullptr, &tv) == 1);
+        const Socket accepted = ::accept(listen_fd, nullptr, nullptr);
+        INFRA_CHECK(accepted >= 0);
+        SetTimeout(accepted);
+        return accepted;
+    };
+    const Socket first = take();
+    state.gate.WaitAccepts(1);
+    INFRA_CHECK(CountFds() == before + 1);
+    INFRA_CHECK(SendAll(first, payload.data(), payload.size()));
+    std::vector<std::byte> back(payload.size());
+    INFRA_CHECK(RecvExact(first, back.data(), back.size()));
+    INFRA_CHECK(back == payload);
+    ::shutdown(first, SHUT_WR);
+    state.gate.WaitCloses(1);
+    CloseSocket(first);
+    const Socket second = take();
+    INFRA_CHECK(CountFds() == before + 1);
+    INFRA_CHECK(SendAll(second, payload.data(), payload.size()));
+    INFRA_CHECK(RecvExact(second, back.data(), back.size()));
+    INFRA_CHECK(back == payload);
+    ::shutdown(second, SHUT_WR);
+    state.gate.WaitCloses(2);
+    INFRA_CHECK(state.gate.close_code == Errc::closed);
+    CloseSocket(second);
+    runner.Stop();
+    INFRA_CHECK(runner.run_ok);
+    INFRA_CHECK(runner.engine->Stats().connections == 0);
+    INFRA_CHECK(runner.engine->Stats().bytes_received >= payload.size() * 2);
+    INFRA_CHECK(runner.engine->Stats().bytes_sent >= payload.size() * 2);
+    CloseSocket(listen_fd);
+#endif
+}
+
 void TestSqpoll() {
     TcpEngineOptions options = Small();
     options.sqpoll = true;
@@ -1774,8 +1978,10 @@ int main(int argc, char** argv) {
         TestListenersReuseAndNodelayOff();
         TestShutdownWriteKeepsRead();
         TestIdleTimeout();
+        TestWriteTimeout();
         TestSendZeroCopy();
         TestFixedFileAccept();
+        TestFixedFileConnect();
         TestSqpoll();
         TestEmptyWriteOnEngineThread();
         if (const char* fault = g_fault.load()) {

@@ -48,25 +48,35 @@ struct TcpEngineOptions final {
     // 所属线程用时间轮登记，并把下一次到期传给 io_uring 或 IOCP 的等待超时。不修改时间轮。
     // 收到字节会重新计时。Linux 内核不支持带超时的 enter 时，Create 返回 not_supported。
     std::uint32_t idle_timeout_ms = 0;
+    // 0 表示关闭。非 0 时，引擎还持有未送出的字节、在途发送，或写半关闭还没完成，
+    // 并且连续这么多毫秒没有新的发送进展，就关闭连接，类别是 closed。没有待发送数据时不计时。
+    // 和空闲超时共用同一只时间轮。Linux 内核不支持带超时的 enter 时，Create 返回 not_supported。
+    std::uint32_t write_timeout_ms = 0;
     // 默认关闭，发送仍是普通 send / WSASend。打开后 Linux 使用 SEND_ZC。
     // 数据 CQE 带 IORING_CQE_F_MORE 时，缓冲一直持有到 IORING_CQE_F_NOTIF。
     // 提交成功不表示这次没有拷贝。Windows 没有这套行为，Create 返回 not_supported。
     bool send_zero_copy = false;
-    // 默认关闭。打开后 Linux 把 accept 得到的描述符直接放进固定文件表，不再进入进程 fd 表。
-    // 槽在这条连接的原始收发完成之后才释放；更新失败的槽不再复用。
-    // 注册失败返回 not_supported 或 permission_denied，不退回普通 accept。Windows 返回 not_supported。
+    // 默认关闭。打开后 Linux 把本引擎持有的连接放进固定文件表：
+    // accept 直接装入表内，不经过进程 fd；主动连接在提交 connect 前装入表并关掉进程 fd。
+    // 槽在这条连接的原始收发完成之后才释放。更新失败的槽不再交给下一条连接。
+    // 安装或注册失败返回 not_supported 或 permission_denied，不退回普通描述符。Windows 返回 not_supported。
     bool fixed_file_accept = false;
     // 默认关闭。打开后 Linux 用 SQPOLL 创建环。失败返回 not_supported 或 permission_denied，
-    // 不降级成普通环。内核不支持 SQPOLL 与非固定描述符混用时也返回 not_supported。Windows 返回 not_supported。
+    // 不降级成普通环。内核不支持 SQPOLL 与非固定描述符混用时，eventfd、监听套接字和连接都装进同一张固定文件表；
+    // 这张表注册失败同样返回 not_supported 或 permission_denied，而不是改用普通描述符。Windows 返回 not_supported。
     bool sqpoll = false;
 };
 
-// 用户态观测。内核 TCP 计数不在这里。四个字段都可从任意线程读取，不作为同步手段。
+// 用户态观测。内核 TCP 计数不在这里。字段都可从任意线程读取，不作为同步手段。
+// 计数来自 observability::Counter / Gauge，热路径只做 relaxed 原子加，不分配。
 struct TcpStats final {
     std::uint64_t queue_full = 0;
     std::uint64_t dropped_accepts = 0;
     std::uint64_t callback_exceptions = 0;
     std::uint64_t connections = 0;
+    // 内核已经交给引擎的接收字节，以及内核已经接受的发送字节。不含还在队列里的未发送字节。
+    std::uint64_t bytes_received = 0;
+    std::uint64_t bytes_sent = 0;
 };
 
 // 连接句柄是值。generation 为 0 表示无效。槽位复用后旧句柄上的操作返回 closed。

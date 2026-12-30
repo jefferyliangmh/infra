@@ -51,7 +51,7 @@
 - 默认开启 SQPOLL、固定文件表、`SEND_ZC`。这些已存在于文件/套接字后端，网络默认路径不依赖它们。
 - 跨机器的绝对吞吐或延迟门槛。
 
-写半关闭、provided-buffer multishot receive、空闲超时、`SEND_ZC`、固定文件 accept 和 SQPOLL 已按 FR-9 加入。后五项都是显式选项，默认关闭。提交 `SEND_ZC` 不表示这次没有拷贝。固定文件 accept 和 SQPOLL 失败时返回 `not_supported` 或 `permission_denied`，不降级成另一套语义。
+写半关闭、provided-buffer multishot receive、空闲超时、写超时、`SEND_ZC`、固定文件和 SQPOLL 已按 FR-9 加入。除写半关闭外都是显式选项，默认关闭。提交 `SEND_ZC` 不表示这次没有拷贝。固定文件注册或安装失败，以及 SQPOLL 失败时，返回 `not_supported` 或 `permission_denied`，不降级成另一套语义。固定文件打开时，接受的连接和主动连接都进同一张表。SQPOLL 在内核不接受非固定描述符时，改为把引擎自己的描述符装进这张表，而不是退回普通环。
 
 ## 5. 取舍
 
@@ -200,13 +200,13 @@
 
 ### FR-9 以后
 
-写半关闭、provided-buffer multishot receive、空闲超时、`SEND_ZC`、固定文件 accept 和 SQPOLL 已实现。除写半关闭外都是显式选项，默认关闭。空闲超时：`idle_timeout_ms` 为 0 时关闭。非 0 时，连接在这么多毫秒内没有收到字节就被关闭，类别是 `closed`；收到字节会重新计时。引擎线程只用时间轮的 `ArmAt(when, hook, arg)`，并把 `NextDeadline()` 传给 io_uring 的带超时 `enter` 或 `GetQueuedCompletionStatusEx`。时间轮本身不修改。`SEND_ZC` 由 `TcpEngineOptions::send_zero_copy` 打开，默认关闭。数据 CQE 带 `IORING_CQE_F_MORE` 时，缓冲留到 `IORING_CQE_F_NOTIF`。Windows 上 `Create` 返回 `not_supported`。固定文件 accept 由 `fixed_file_accept` 打开，SQPOLL 由 `sqpoll` 打开，二者默认关闭。失败返回 `not_supported` 或 `permission_denied`，不退回普通描述符或普通环。其余没有单独选项的能力仍不进入默认路径。
+写半关闭、provided-buffer multishot receive、空闲超时、写超时、`SEND_ZC`、固定文件和 SQPOLL 已实现。除写半关闭外都是显式选项，默认关闭。空闲超时：`idle_timeout_ms` 为 0 时关闭。非 0 时，连接在这么多毫秒内没有收到字节就被关闭，类别是 `closed`；收到字节会重新计时。写超时：`write_timeout_ms` 为 0 时关闭。非 0 时，还有未送出字节、在途发送或未完成的写半关闭，并且这段时间没有新的发送进展，就关闭连接，类别是 `closed`；没有待写数据时不计时。两种超时都用同一只时间轮的 `ArmAt(when, hook, arg)`，`NextDeadline()` 传给 io_uring 的带超时 `enter` 或 `GetQueuedCompletionStatusEx`。时间轮本身不修改。`SEND_ZC` 由 `TcpEngineOptions::send_zero_copy` 打开，默认关闭。数据 CQE 带 `IORING_CQE_F_MORE` 时，缓冲留到 `IORING_CQE_F_NOTIF`。Windows 上 `Create` 返回 `not_supported`。固定文件由 `fixed_file_accept` 打开，SQPOLL 由 `sqpoll` 打开，二者默认关闭。失败返回 `not_supported` 或 `permission_denied`，不退回普通描述符或普通环。固定文件打开后，accept 直接装入表内，主动连接在提交前装入并关掉进程 fd；更新失败的槽不再交给下一条连接。SQPOLL 若不能和非固定描述符混用，eventfd、监听套接字和连接都装进同一张表。其余没有单独选项的能力仍不进入默认路径。
 
 - 写半关闭：`ShutdownWrite` 只在所属线程调用。已经排队的字节发完后 `shutdown(SHUT_WR)` / `SD_SEND`，然后继续接收。成功不表示对端已经看到 FIN，也不触发关闭回调。之后的 `Write`（含空缓冲）返回 `closed` 且不取走缓冲。重复调用成功。句柄过期或全关闭进行中返回 `closed`。非所属线程返回 `busy`。全关闭仍是 `Close`。
 - provided-buffer 的 multishot receive，由 `TcpEngineOptions::provided_multishot_recv` 打开，默认关闭。还槽时机是用户回调返回之后。`-ENOBUFS` 重新武装，不能静默停收。Windows 返回 `not_supported`。
 - 显式 `SEND_ZC` 选项，由 `TcpEngineOptions::send_zero_copy` 打开，默认关闭。完成条件是数据 CQE 与通知 CQE 都到达；数据 CQE 没有 `IORING_CQE_F_MORE` 时不再等通知。Windows 返回 `not_supported`。
-- 引擎线程把下一次时间轮到期传给 io_uring 等待或 `GetQueuedCompletionStatusEx` 的超时。由 `TcpEngineOptions::idle_timeout_ms` 打开，默认 0。Linux 内核不支持 `IORING_ENTER_EXT_ARG` 时 `Create` 返回 `not_supported`。写超时还没有单独的选项。
-- 固定文件表中的 accept、SQPOLL。二者都是显式测量项，默认关闭。`fixed_file_accept` 把接受的描述符直接装进固定文件表，槽在原始收发完成前不释放、更新失败不复用。`sqpoll` 创建 SQPOLL 环。失败时返回 `not_supported` 或 `permission_denied`，不降级成另一套语义。Windows 返回 `not_supported`。
+- 引擎线程把下一次时间轮到期传给 io_uring 等待或 `GetQueuedCompletionStatusEx` 的超时。空闲超时由 `TcpEngineOptions::idle_timeout_ms` 打开，写超时由 `write_timeout_ms` 打开，默认都是 0。Linux 内核不支持 `IORING_ENTER_EXT_ARG` 时 `Create` 返回 `not_supported`。两种超时都关闭连接，类别是 `closed`。没有单独的 `timed_out` 错误类别。
+- 固定文件表。由 `fixed_file_accept` 打开，默认关闭。接受的描述符直接装进表，主动连接在 `connect` 提交前装进表并关闭进程 fd。槽在原始收发完成前不释放；更新失败的槽不再复用。`sqpoll` 创建 SQPOLL 环。内核不支持 SQPOLL 与非固定描述符混用时，eventfd、监听套接字和连接装进同一张表，而不是改用普通描述符。失败返回 `not_supported` 或 `permission_denied`。Windows 返回 `not_supported`。
 
 ## 8. 并发与生命周期
 
@@ -271,9 +271,11 @@
 | T19 | `idle_timeout_ms` 内持续收到字节，然后保持沉默 | 有字节期间不关闭；沉默之后恰好一次关闭回调，类别 `closed`；对端读到 EOF |
 | T20 | `send_zero_copy` 回环回显 | 载荷逐字节相同；关闭回调恰好一次。Windows 上 `Create` 返回 `not_supported`。通知到达前不释放缓冲 |
 | T21 | `fixed_file_accept` 回环回显两次 | 载荷逐字节相同；连接期间进程 fd 不增加被接受的套接字；两次都能关闭。内核不支持时 `Create` 返回 `not_supported` 或 `permission_denied`。Windows 返回 `not_supported` |
-| T22 | `sqpoll` 回环回显 | 载荷逐字节相同；关闭回调恰好一次。内核不支持或没有权限时 `Create` 返回 `not_supported` 或 `permission_denied`，而不是一个普通环。Windows 返回 `not_supported` |
+| T22 | `sqpoll` 回环回显 | 载荷逐字节相同；关闭回调恰好一次。内核不支持或没有权限时 `Create` 返回 `not_supported` 或 `permission_denied`，而不是一个普通环。不能混用非固定描述符时，引擎把自身描述符装进固定文件表后再创建 SQPOLL 环。Windows 返回 `not_supported` |
+| T23 | `write_timeout_ms`：先不写，再让对端停读 | 没有待发送字节时不关闭；发送停住之后恰好一次关闭回调，类别 `closed`；对端读到 EOF |
+| T24 | `fixed_file_accept` 主动连接两次 | 载荷逐字节相同；连接期间进程 fd 不增加引擎自己的套接字；`max_connections = 1` 时第二次仍能连上，说明槽已归还。失败时 `Create` 返回 `not_supported` 或 `permission_denied`。Windows 返回 `not_supported` |
 
-空闲超时见 T19。写超时还没有单独的选项。`EMFILE` 和环分配失败要有确定的注入点之后再测，不把「耗尽整个进程的描述符」当作测试方法。
+空闲超时见 T19，写超时见 T23。`EMFILE` 和环分配失败要有确定的注入点之后再测，不把「耗尽整个进程的描述符」当作测试方法。
 
 ## 11. 性能
 
