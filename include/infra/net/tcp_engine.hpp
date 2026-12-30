@@ -18,18 +18,13 @@
 #include "infra/core/buffer.hpp"
 #include "infra/core/byte_view.hpp"
 #include "infra/core/error.hpp"
+#include "infra/net/address.hpp"
 
 #include <cstddef>
 #include <cstdint>
 #include <memory>
 
 namespace infra::net {
-
-// 数值 IPv4。没有 IPv6 字段；增加地址族是以后的 API 变更。port 是主机序。
-struct Ipv4Address final {
-    std::uint8_t octets[4]{};
-    std::uint16_t port = 0;
-};
 
 // 创建后不可变。queue_depth 为 0 时使用能覆盖在途接收、发送、accept 和唤醒的最小值。
 struct TcpEngineOptions final {
