@@ -230,7 +230,9 @@ WakeHandler      void(void* user)
 
 唤醒：
 
-- 一个引擎只有一个下一次唤醒时刻，类型是 `std::chrono::steady_clock::time_point`。引擎不读墙钟，不提供每对端定时器。
+- 一个引擎只有一个下一次唤醒时刻，类型是 `std::chrono::steady_clock::time_point`。引擎不读墙钟，不提供每对端定时器。下一次阻塞等待的超时就是这个时刻：Linux 用带超时的 `io_uring_enter`，Windows 用 `GetQueuedCompletionStatusEx` 的毫秒超时。没有这个时刻时，等待不另设应用超时。
+- `Run` 开始前，创建线程就是所属线程，可以 `SetWakeAt`。第一次等待就使用已经记下的时刻。
+- 等待不能带超时（Linux 上没有 `IORING_ENTER_EXT_ARG`）时，`SetWakeAt` 返回 `not_supported`，不修改时刻。引擎仍能收发。Windows 的完成端口等待总能带超时，不走这条。
 - 未调用 `SetWakeAt`，或已经 `ClearWake`：`Run` 等到完成或 `Stop`，不空转。
 - `SetWakeAt` 替换上一个时刻。时刻已经到期时，在当前回调返回之后、下一次阻塞等待之前调用 `WakeHandler` 一次，不带数据报。不在接收回调里面嵌套。
 - 唤醒回调返回后，若时刻没有被改到将来，引擎解除这次唤醒。忘记改时刻不会变成忙等。
@@ -337,7 +339,7 @@ Linux 的段长用这一次 `sendmsg` 的 cmsg 传递，不把 `UDP_SEGMENT` 设
 | `Errc`、`Error`、`Result`、`Status`、`Fail` | 全部失败通道。异步失败只使用 `io_error`、`resource_exhausted`、`permission_denied`，并尽量填 `system_error`。同步的系统拒绝也是 `io_error` |
 | `ByteView`、`MutableByteView` | 接收回调和 `DatagramSocket` 的载荷 |
 | `Buffer` | 只用于 `Send` 的所有权。接收槽不用它 |
-| `Ipv4Address` | 挪到 `ipv4_address.hpp`。不复制，也不放进 UDP 头里的 16 字节占位 |
+| `Ipv4Address` | 挪到 `ipv4_address.hpp`。不复制，也不放进 UDP 头里的 16 字节占位。新头进入现有公开头清单和安装列表，不新增第二份地址类型 |
 | `Counter`、`Gauge` | 第 9 节的统计。不用 `Histogram` |
 | `EnsureNetworkRuntime` | `Create` 和 `DatagramSocket::Bind` 都先调它 |
 
@@ -374,7 +376,7 @@ Linux 的段长用这一次 `sendmsg` 的 cmsg 传递，不把 `UDP_SEGMENT` 设
 | U16 | 构造段长：正常切分、段长按载荷而不是载荷加 8、段长之和不符、段长为 0、截断、名字长度不够一个 IPv4 地址 | 只交付切分正确的视图；其余增加 `datagrams_truncated`。不依赖回环是否真的合并。CQE 总长度不被当成载荷长度 |
 | U17 | 零拷贝通知尚未到达 | 缓冲仍占 `max_queued_bytes`，因此可以触发 `queue_full`；通知前不复用。Windows 跳过 |
 | U18 | `reuse_port` 打开后绑定端口 0 | `invalid_argument`，进程描述符不增加。Windows 在 `Create` 即 `not_supported`，不到 `Bind` |
-| U19 | 唤醒 | 到期时所属线程进入 `WakeHandler`，本次没有数据报；其中的 `Send` 能被对端收到。回调返回后不重新武装则 100 毫秒内只有一次回调，并且另一个线程的 `Stop` 在 5 秒内返回。`Stop` 已生效时不再进入唤醒回调 |
+| U19 | 唤醒，且这次等待没有数据报到达 | 到期时所属线程进入 `WakeHandler`；其中的 `Send` 能被对端收到。回调返回后不重新武装则 100 毫秒内只有一次回调，并且另一个线程的 `Stop` 在 5 秒内返回。`Stop` 已生效时不再进入唤醒回调。等待不能带超时则 `SetWakeAt` 返回 `not_supported`，测试跳过 |
 | U20 | 接收回调里读测试钩子 | `receive_slots` 设为 4 时，回调入口的在途接收数等于 4，而不是 0 或 4 减去本批占用 |
 | U21 | `coalesce` 与 `send_zero_copy` 同时打开 | 两个平台都在 `Create` 返回 `invalid_argument`，不留下套接字 |
 | U22 | `coalesce` 打开后来回一组不等长数据报 | 全部交付，顺序和字节相同。`coalesced_completions` 为 0 |
