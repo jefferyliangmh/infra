@@ -44,7 +44,7 @@
 
 以下各项不在 `infra.net` 内，也不通过扩展 `NativeAsyncIoService` 曲线实现：
 
-- HTTP、TLS、DNS、UDP、帧格式、Modbus 或其他应用协议。
+- HTTP、TLS、DNS、帧格式、Modbus 或其他应用协议。UDP 不放进 `TcpEngine`；大量对端的数据报引擎另见 [52-infra-udp-requirements.md](52-infra-udp-requirements.md)。
 - 用户态 TCP、DPDK、AF_XDP。Seastar 自己的栈要维护拥塞窗口，那是另一项产品。
 - `RECV_ZC` / ZCRX。它要求 `CAP_NET_ADMIN`、锁页和网卡队列，接口仍在变化。
 - future、协程、工作窃取、连接在线程之间迁移。

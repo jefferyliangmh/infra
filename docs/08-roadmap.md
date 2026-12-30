@@ -31,6 +31,7 @@ P9+ 候选：
 - SQPOLL CPU affinity 与 adaptive IOCP batch size：必须先有延迟分布和 CPU 使用率证据。
 - Epoch participant 注册池、分段 epoch 和 QSBR heartbeat：需在 participant 规模及读写比例 profile 后优化。
 - database/network/serial(Modbus) 消费方适配依然在上层，不将领域模型引入 infra。
+- UDP 数据报引擎已立项，见 [UDP 引擎需求](52-infra-udp-requirements.md)。一个线程、最多 8 个未连接 IPv4 套接字；尚未实现。
 
 分层时间轮与单驱动线程定时服务已作为 `infra::time` / `infra::timer_service` 落地，见
 [高频多路定时器](49-hierarchical-timing-wheel.md)。后续只在有跨平台延迟分布证据时再考虑
