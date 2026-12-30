@@ -1551,6 +1551,7 @@ void TestWriteTimeout() {
         Gate gate;
         Connection mine{};
         bool mine_set = false;
+        bool sndbuf_ok = false;
         int mine_closes = 0;
         Errc mine_code = Errc::internal_error;
     } state;
@@ -1562,12 +1563,14 @@ void TestWriteTimeout() {
         [](void* user, Connection connection, ByteView bytes) {
             auto* state = static_cast<State*>(user);
             if (bytes.empty() || bytes[0] != std::byte{0x22}) return;
+            {
+                std::lock_guard lock(state->gate.mu);
+                state->mine = connection;
+                state->mine_set = true;
+            }
             Buffer blob(4 * 1024 * 1024);
             std::memset(blob.MutableView().data(), 0x5a, blob.Size());
             NoteFault(static_cast<bool>(state->runner->engine->Write(connection, blob)), "write timeout payload");
-            std::lock_guard lock(state->gate.mu);
-            state->mine = connection;
-            state->mine_set = true;
             state->gate.cv.notify_all();
         },
         &state)));
@@ -1587,9 +1590,10 @@ void TestWriteTimeout() {
         Loopback(0),
         [](void* user, Connection connection) {
             auto* state = static_cast<State*>(user);
-            // 连接一建立就收小发送缓冲。等读回调再收，环回已经把整块写收进内核。
-            NoteFault(static_cast<bool>(state->runner->engine->TestSetSendBuffer(connection, 4096)),
-                      "write timeout sndbuf");
+            // Windows 上非 0 的 SO_SNDBUF 只表示「已拷进内核」。环回会把 4MB 收进去，
+            // 完成随即到达，写超时被取消。0 表示完成要等对端确认；对端窗口满且不读时发送停住。
+            state->sndbuf_ok = static_cast<bool>(state->runner->engine->TestSetSendBuffer(connection, 0));
+            NoteFault(state->sndbuf_ok, "write timeout sndbuf");
             std::lock_guard lock(state->gate.mu);
             ++state->gate.accepts;
             state->gate.cv.notify_all();
@@ -1601,6 +1605,7 @@ void TestWriteTimeout() {
     const Socket fd = DialWithWindow(bound->port, 4096);
     INFRA_CHECK(fd != kInvalid);
     state.gate.WaitAccepts(1);
+    INFRA_CHECK(state.sndbuf_ok);
     const std::byte ping{0x11};
     INFRA_CHECK(SendAll(fd, &ping, 1));
     std::this_thread::sleep_for(std::chrono::milliseconds(900));
@@ -1613,8 +1618,9 @@ void TestWriteTimeout() {
     {
         std::unique_lock lock(state.gate.mu);
         INFRA_CHECK(state.gate.cv.wait_for(lock, std::chrono::seconds(5), [&] {
-            return state.mine_closes >= 1;
-        }));
+                        return state.mine_closes >= 1;
+                    }) &&
+                    "write-timeout");
     }
     INFRA_CHECK(state.mine_code == Errc::closed);
     INFRA_CHECK(state.mine_closes == 1);
