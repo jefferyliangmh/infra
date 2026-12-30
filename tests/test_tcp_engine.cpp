@@ -2402,6 +2402,590 @@ void TestStabilityUnderFaults() {
     INFRA_CHECK(CountDescriptors() == before && "stability descriptors");
 }
 
+void TestStabilityContinued() {
+    const int before = CountDescriptors();
+    struct JoinThreads {
+        std::vector<std::thread> threads;
+        ~JoinThreads() {
+            for (auto& thread : threads) {
+                if (thread.joinable()) thread.join();
+            }
+        }
+    };
+    auto pattern = [](std::byte* data, std::size_t size, std::uint32_t seed) {
+        for (std::size_t i = 0; i < size; ++i) {
+            data[i] = static_cast<std::byte>(static_cast<std::uint32_t>(seed + i * 17u));
+        }
+        if (size > 0) data[0] = std::byte{0x7A};
+    };
+
+    {
+        TcpEngineOptions options = Small();
+        options.max_connections = 32;
+        options.read_buffer_bytes = 1024;
+        options.accept_batch = 16;
+        options.max_queued_buffers = 8;
+        Gate gate;
+        Runner runner(Make(options));
+        INFRA_CHECK(static_cast<bool>(runner.engine->SetReadHandler(
+            [](void* user, Connection connection, ByteView bytes) {
+                auto* runner = static_cast<Runner*>(user);
+                if (bytes.empty()) return;
+                Buffer out(bytes.size());
+                std::memcpy(out.MutableView().data(), bytes.data(), bytes.size());
+                NoteFault(static_cast<bool>(runner->engine->Write(connection, out)), "stability survivor echo");
+            },
+            &runner)));
+        INFRA_CHECK(static_cast<bool>(runner.engine->SetCloseHandler(
+            [](void* user, Connection, const infra::Error&) {
+                auto* gate = static_cast<Gate*>(user);
+                std::lock_guard lock(gate->mu);
+                ++gate->closes;
+                gate->cv.notify_all();
+            },
+            &gate)));
+        auto bound = runner.engine->Listen(
+            Loopback(0),
+            [](void* user, Connection) {
+                auto* gate = static_cast<Gate*>(user);
+                std::lock_guard lock(gate->mu);
+                ++gate->accepts;
+                gate->cv.notify_all();
+            },
+            &gate);
+        INFRA_CHECK(bound.has_value() && "stability survivor listen");
+        runner.Start();
+        constexpr int kLive = 8;
+        constexpr int kKill = 8;
+        JoinThreads workers;
+        std::atomic<int> live_ok{0};
+        std::atomic<int> killed{0};
+        for (int i = 0; i < kLive; ++i) {
+            workers.threads.emplace_back([&, i] {
+                const Socket fd = Dial(bound->port);
+                if (fd == kInvalid) return;
+                bool ok = true;
+                for (int round = 0; round < 4 && ok; ++round) {
+                    std::byte payload[1024];
+                    pattern(payload, sizeof(payload), static_cast<std::uint32_t>(i * 32 + round + 1));
+                    std::byte back[sizeof(payload)];
+                    ok = SendAll(fd, payload, sizeof(payload)) && RecvExact(fd, back, sizeof(back)) &&
+                         std::memcmp(payload, back, sizeof(payload)) == 0;
+                }
+#if defined(_WIN32)
+                ::shutdown(fd, SD_SEND);
+#else
+                ::shutdown(fd, SHUT_WR);
+#endif
+                CloseSocket(fd);
+                if (ok) live_ok.fetch_add(1, std::memory_order_relaxed);
+            });
+        }
+        for (int i = 0; i < kKill; ++i) {
+            workers.threads.emplace_back([&] {
+                const Socket fd = Dial(bound->port);
+                if (fd == kInvalid) return;
+                std::byte junk[128];
+                std::memset(junk, 0xA5, sizeof(junk));
+                (void)SendAll(fd, junk, sizeof(junk));
+                ResetPeer(fd);
+                killed.fetch_add(1, std::memory_order_relaxed);
+            });
+        }
+        for (auto& thread : workers.threads) thread.join();
+        INFRA_CHECK(live_ok.load() == kLive && "stability survivors");
+        INFRA_CHECK(killed.load() == kKill && "stability killers");
+        gate.WaitCloses(kLive + kKill);
+        runner.Stop();
+        INFRA_CHECK(runner.run_ok && "stability survivor run");
+        INFRA_CHECK(runner.engine->Stats().connections == 0 && "stability survivor connections");
+    }
+
+    {
+        TcpEngineOptions options = Small();
+        options.max_queued_buffers = 4;
+        options.max_queued_bytes = 1024ull * 1024ull;
+        options.read_buffer_bytes = 1024;
+        struct State {
+            Runner* runner = nullptr;
+            Gate gate;
+            Errc code = Errc::internal_error;
+            int large = 0;
+        } state;
+        Runner runner(Make(options));
+        state.runner = &runner;
+        INFRA_CHECK(static_cast<bool>(runner.engine->SetReadHandler(
+            [](void* user, Connection connection, ByteView bytes) {
+                auto* state = static_cast<State*>(user);
+                if (bytes.empty()) return;
+                Buffer out(bytes.size());
+                std::memcpy(out.MutableView().data(), bytes.data(), bytes.size());
+                NoteFault(static_cast<bool>(state->runner->engine->Write(connection, out)), "stability after rst");
+            },
+            &state)));
+        INFRA_CHECK(static_cast<bool>(runner.engine->SetCloseHandler(
+            [](void* user, Connection, const infra::Error& error) {
+                auto* state = static_cast<State*>(user);
+                std::lock_guard lock(state->gate.mu);
+                state->code = error.code;
+                ++state->gate.closes;
+                state->gate.cv.notify_all();
+            },
+            &state)));
+        auto bound = runner.engine->Listen(
+            Loopback(0),
+            [](void* user, Connection connection) {
+                auto* state = static_cast<State*>(user);
+                const bool first = state->large == 0;
+                ++state->large;
+                if (first) {
+                    NoteFault(static_cast<bool>(state->runner->engine->TestSetSendBuffer(connection, 0)),
+                              "stability rst sndbuf");
+                    Buffer blob(256 * 1024);
+                    std::memset(blob.MutableView().data(), 0x5C, blob.Size());
+                    NoteFault(static_cast<bool>(state->runner->engine->Write(connection, blob)), "stability rst write");
+                }
+                std::lock_guard lock(state->gate.mu);
+                ++state->gate.accepts;
+                state->gate.cv.notify_all();
+            },
+            &state);
+        INFRA_CHECK(bound.has_value());
+        runner.Start();
+        const Socket stalled = DialWithWindow(bound->port, 4096);
+        INFRA_CHECK(stalled != kInvalid && "stability rst dial");
+        state.gate.WaitAccepts(1);
+        ResetPeer(stalled);
+        state.gate.WaitCloses(1);
+        INFRA_CHECK(state.code == Errc::io_error && "stability rst code");
+        const Socket again = Dial(bound->port);
+        INFRA_CHECK(again != kInvalid && "stability after rst dial");
+        const std::byte ping{0x7A};
+        std::byte back{};
+        INFRA_CHECK(SendAll(again, &ping, 1));
+        INFRA_CHECK(RecvExact(again, &back, 1) && back == ping && "stability after rst");
+        CloseSocket(again);
+        runner.Stop();
+        INFRA_CHECK(runner.run_ok && "stability rst run");
+        INFRA_CHECK(runner.engine->Stats().connections == 0);
+        INFRA_CHECK(runner.engine->TestState().max_send_inflight <= 1);
+        INFRA_CHECK(runner.engine->TestState().max_recv_inflight <= 1);
+    }
+
+    {
+        TcpEngineOptions options = Small();
+        options.max_queued_buffers = 3;
+        options.max_queued_bytes = 1024ull * 1024ull;
+        struct State {
+            Runner* runner = nullptr;
+            Gate gate;
+            bool kept = false;
+        } state;
+        Runner runner(Make(options));
+        state.runner = &runner;
+        INFRA_CHECK(static_cast<bool>(runner.engine->SetReadHandler(
+            [](void* user, Connection connection, ByteView bytes) {
+                auto* state = static_cast<State*>(user);
+                if (bytes.empty()) return;
+                if (bytes[0] == std::byte{0x71}) {
+                    for (int i = 0; i < 3; ++i) {
+                        Buffer part(40);
+                        std::memset(part.MutableView().data(), i + 1, part.Size());
+                        NoteFault(static_cast<bool>(state->runner->engine->Write(connection, part)),
+                                  "stability drain write");
+                    }
+                    Buffer extra(40);
+                    std::memset(extra.MutableView().data(), 0xAB, extra.Size());
+                    const auto denied = state->runner->engine->Write(connection, extra);
+                    std::lock_guard lock(state->gate.mu);
+                    state->kept = !denied && denied.error().code == Errc::queue_full && extra.Size() == 40 &&
+                                  extra.MutableView()[0] == std::byte{0xAB};
+                    state->gate.cv.notify_all();
+                    return;
+                }
+                if (bytes[0] == std::byte{0x73}) {
+                    Buffer tail(8);
+                    std::memset(tail.MutableView().data(), 0x91, tail.Size());
+                    NoteFault(static_cast<bool>(state->runner->engine->Write(connection, tail)), "stability drain tail");
+                }
+            },
+            &state)));
+        auto bound = runner.engine->Listen(Loopback(0), [](void*, Connection) {}, nullptr);
+        INFRA_CHECK(bound.has_value());
+        runner.Start();
+        const Socket fd = Dial(bound->port);
+        INFRA_CHECK(fd != kInvalid);
+        const std::byte trigger{0x71};
+        INFRA_CHECK(SendAll(fd, &trigger, 1));
+        std::byte body[120];
+        INFRA_CHECK(RecvExact(fd, body, sizeof(body)) && "stability drain body");
+        for (int i = 0; i < 3; ++i) {
+            for (int j = 0; j < 40; ++j) {
+                INFRA_CHECK(body[i * 40 + j] == static_cast<std::byte>(i + 1) && "stability drain order");
+            }
+        }
+        {
+            std::unique_lock lock(state.gate.mu);
+            INFRA_CHECK(state.gate.cv.wait_for(lock, std::chrono::seconds(2), [&] { return state.kept; }) &&
+                        "stability drain keeps buffer");
+        }
+        const std::byte more{0x73};
+        INFRA_CHECK(SendAll(fd, &more, 1));
+        std::byte tail[8];
+        INFRA_CHECK(RecvExact(fd, tail, sizeof(tail)) && "stability drain tail");
+        for (std::byte byte : tail) INFRA_CHECK(byte == std::byte{0x91});
+        CloseSocket(fd);
+        runner.Stop();
+        INFRA_CHECK(runner.run_ok && "stability drain run");
+        INFRA_CHECK(runner.engine->Stats().connections == 0);
+        INFRA_CHECK(runner.engine->Stats().queue_full >= 1);
+    }
+
+    {
+        struct State {
+            Runner* runner = nullptr;
+            Gate gate;
+            Connection peers[2]{};
+            int stored = 0;
+        } state;
+        Runner runner(Make());
+        state.runner = &runner;
+        INFRA_CHECK(static_cast<bool>(runner.engine->SetReadHandler(
+            [](void* user, Connection connection, ByteView bytes) {
+                auto* state = static_cast<State*>(user);
+                if (bytes.empty()) return;
+                if (bytes[0] == std::byte{0xCC}) {
+                    Connection other;
+                    {
+                        std::lock_guard lock(state->gate.mu);
+                        other = state->peers[1];
+                    }
+                    NoteFault(static_cast<bool>(state->runner->engine->Close(other)), "stability cross close");
+                    return;
+                }
+                Buffer out(bytes.size());
+                std::memcpy(out.MutableView().data(), bytes.data(), bytes.size());
+                NoteFault(static_cast<bool>(state->runner->engine->Write(connection, out)), "stability cross echo");
+            },
+            &state)));
+        INFRA_CHECK(static_cast<bool>(runner.engine->SetCloseHandler(
+            [](void* user, Connection, const infra::Error&) {
+                auto* state = static_cast<State*>(user);
+                std::lock_guard lock(state->gate.mu);
+                ++state->gate.closes;
+                state->gate.cv.notify_all();
+            },
+            &state)));
+        auto bound = runner.engine->Listen(
+            Loopback(0),
+            [](void* user, Connection connection) {
+                auto* state = static_cast<State*>(user);
+                std::lock_guard lock(state->gate.mu);
+                if (state->stored < 2) state->peers[state->stored++] = connection;
+                ++state->gate.accepts;
+                state->gate.cv.notify_all();
+            },
+            &state);
+        INFRA_CHECK(bound.has_value());
+        runner.Start();
+        const Socket first = Dial(bound->port);
+        INFRA_CHECK(first != kInvalid);
+        state.gate.WaitAccepts(1);
+        const Socket second = Dial(bound->port);
+        INFRA_CHECK(second != kInvalid);
+        state.gate.WaitAccepts(2);
+        const std::byte cut{0xCC};
+        INFRA_CHECK(SendAll(first, &cut, 1));
+        state.gate.WaitCloses(1);
+        const std::byte ping{0x7A};
+        std::byte back{};
+        INFRA_CHECK(SendAll(first, &ping, 1));
+        INFRA_CHECK(RecvExact(first, &back, 1) && back == ping && "stability cross echo");
+        CloseSocket(first);
+        CloseSocket(second);
+        state.gate.WaitCloses(2);
+        runner.Stop();
+        INFRA_CHECK(runner.run_ok && "stability cross run");
+        INFRA_CHECK(runner.engine->Stats().connections == 0);
+    }
+
+    {
+        struct State {
+            Runner* runner = nullptr;
+            Gate gate;
+            bool rejected = false;
+            bool saw_tail = false;
+        } state;
+        Runner runner(Make());
+        state.runner = &runner;
+        INFRA_CHECK(static_cast<bool>(runner.engine->SetReadHandler(
+            [](void* user, Connection connection, ByteView bytes) {
+                auto* state = static_cast<State*>(user);
+                if (bytes.empty()) return;
+                if (bytes[0] == std::byte{0xE1}) {
+                    Buffer out(bytes.size());
+                    std::memcpy(out.MutableView().data(), bytes.data(), bytes.size());
+                    NoteFault(static_cast<bool>(state->runner->engine->Write(connection, out)), "stability half echo");
+                    NoteFault(static_cast<bool>(state->runner->engine->ShutdownWrite(connection)), "stability half shutdown");
+                    return;
+                }
+                Buffer kept(bytes.size());
+                std::memcpy(kept.MutableView().data(), bytes.data(), bytes.size());
+                const auto denied = state->runner->engine->Write(connection, kept);
+                std::lock_guard lock(state->gate.mu);
+                state->saw_tail = true;
+                state->rejected = !denied && denied.error().code == Errc::closed && kept.Size() == bytes.size();
+                state->gate.cv.notify_all();
+            },
+            &state)));
+        INFRA_CHECK(static_cast<bool>(runner.engine->SetCloseHandler(
+            [](void* user, Connection, const infra::Error&) {
+                auto* state = static_cast<State*>(user);
+                std::lock_guard lock(state->gate.mu);
+                ++state->gate.closes;
+                state->gate.cv.notify_all();
+            },
+            &state)));
+        auto bound = runner.engine->Listen(Loopback(0), [](void*, Connection) {}, nullptr);
+        INFRA_CHECK(bound.has_value());
+        runner.Start();
+        const Socket fd = Dial(bound->port);
+        INFRA_CHECK(fd != kInvalid);
+        const std::byte head{0xE1};
+        INFRA_CHECK(SendAll(fd, &head, 1));
+        std::byte echoed{};
+        INFRA_CHECK(RecvExact(fd, &echoed, 1) && echoed == head && "stability half echo");
+        INFRA_CHECK(RecvSome(fd, &echoed, 1) == 0 && "stability half fin");
+        const std::byte tail[4]{std::byte{0xE2}, std::byte{1}, std::byte{2}, std::byte{3}};
+        INFRA_CHECK(SendAll(fd, tail, sizeof(tail)));
+        {
+            std::unique_lock lock(state.gate.mu);
+            INFRA_CHECK(state.gate.cv.wait_for(lock, std::chrono::seconds(2), [&] {
+                            return state.saw_tail && state.rejected;
+                        }) &&
+                        "stability half write rejected");
+        }
+        CloseSocket(fd);
+        state.gate.WaitCloses(1);
+        runner.Stop();
+        INFRA_CHECK(runner.run_ok && "stability half run");
+        INFRA_CHECK(runner.engine->Stats().connections == 0);
+    }
+
+    {
+        TcpEngineOptions options = Small();
+        options.max_connections = 16;
+        options.idle_timeout_ms = 30000;
+        options.write_timeout_ms = 30000;
+        options.max_queued_buffers = 4;
+        options.max_queued_bytes = 1024ull * 1024ull;
+        struct State {
+            Runner* runner = nullptr;
+            Gate gate;
+            int bad_close = 0;
+            int connects = 0;
+            int connect_ok = 0;
+            int submitted = 0;
+            std::uint16_t refused_port = 0;
+        } state;
+        const auto refused = BindWithoutListen();
+        state.refused_port = refused.port;
+        Runner runner(Make(options));
+        state.runner = &runner;
+        INFRA_CHECK(static_cast<bool>(runner.engine->TestArmFastConnectFailure()));
+        INFRA_CHECK(static_cast<bool>(runner.engine->SetReadHandler(
+            [](void*, Connection, ByteView) {}, nullptr)));
+        INFRA_CHECK(static_cast<bool>(runner.engine->SetCloseHandler(
+            [](void* user, Connection, const infra::Error& error) {
+                auto* state = static_cast<State*>(user);
+                std::lock_guard lock(state->gate.mu);
+                if (error.code != Errc::cancelled) ++state->bad_close;
+                ++state->gate.closes;
+                state->gate.cv.notify_all();
+            },
+            &state)));
+        auto bound = runner.engine->Listen(
+            Loopback(0),
+            [](void* user, Connection connection) {
+                auto* state = static_cast<State*>(user);
+                NoteFault(static_cast<bool>(state->runner->engine->TestSetSendBuffer(connection, 0)),
+                          "stability stop sndbuf");
+                Buffer blob(64 * 1024);
+                std::memset(blob.MutableView().data(), 0x44, blob.Size());
+                NoteFault(static_cast<bool>(state->runner->engine->Write(connection, blob)), "stability stop write");
+                if (state->submitted == 0) {
+                    for (int i = 0; i < 4; ++i) {
+                        const auto status = state->runner->engine->Connect(
+                            Loopback(state->refused_port),
+                            [](void* user, infra::Result<Connection> result) {
+                                auto* state = static_cast<State*>(user);
+                                std::lock_guard lock(state->gate.mu);
+                                ++state->connects;
+                                if (!result && (result.error().code == Errc::cancelled ||
+                                                result.error().code == Errc::io_error)) {
+                                    ++state->connect_ok;
+                                }
+                                state->gate.cv.notify_all();
+                            },
+                            state);
+                        if (status) ++state->submitted;
+                    }
+                }
+                std::lock_guard lock(state->gate.mu);
+                ++state->gate.accepts;
+                state->gate.cv.notify_all();
+            },
+            &state);
+        INFRA_CHECK(bound.has_value());
+        runner.Start();
+        const Socket first = DialWithWindow(bound->port, 4096);
+        const Socket second = DialWithWindow(bound->port, 4096);
+        INFRA_CHECK(first != kInvalid && second != kInvalid);
+        state.gate.WaitAccepts(2);
+        const auto started = std::chrono::steady_clock::now();
+        runner.Stop();
+        INFRA_CHECK(std::chrono::steady_clock::now() - started < std::chrono::seconds(5) && "stability stop armed");
+        INFRA_CHECK(runner.run_ok && "stability stop armed run");
+        INFRA_CHECK(state.gate.closes == 2 && state.bad_close == 0 && "stability stop closes");
+        INFRA_CHECK(state.submitted == 4 && state.connects == 4 && state.connect_ok == 4 && "stability stop connects");
+        INFRA_CHECK(runner.engine->Stats().connections == 0);
+        CloseSocket(first);
+        CloseSocket(second);
+        CloseSocket(refused.fd);
+    }
+
+    {
+        TcpEngineOptions options = Small();
+        options.max_connections = 32;
+        options.accept_batch = 8;
+        options.read_buffer_bytes = 256;
+        struct State {
+            Gate gate;
+        } state;
+        Runner runner(Make(options));
+        INFRA_CHECK(static_cast<bool>(runner.engine->SetReadHandler(
+            [](void* user, Connection connection, ByteView bytes) {
+                auto* runner = static_cast<Runner*>(user);
+                if (bytes.empty()) return;
+                Buffer out(bytes.size());
+                std::memcpy(out.MutableView().data(), bytes.data(), bytes.size());
+                (void)runner->engine->Write(connection, out);
+            },
+            &runner)));
+        INFRA_CHECK(static_cast<bool>(runner.engine->SetCloseHandler(
+            [](void* user, Connection, const infra::Error&) {
+                auto* state = static_cast<State*>(user);
+                std::lock_guard lock(state->gate.mu);
+                ++state->gate.closes;
+                state->gate.cv.notify_all();
+            },
+            &state)));
+        auto bound = runner.engine->Listen(
+            Loopback(0),
+            [](void* user, Connection) {
+                auto* state = static_cast<State*>(user);
+                std::lock_guard lock(state->gate.mu);
+                ++state->gate.accepts;
+                state->gate.cv.notify_all();
+            },
+            &state);
+        INFRA_CHECK(bound.has_value());
+        runner.Start();
+        JoinThreads churn;
+        std::atomic<int> churn_ok{0};
+        for (int i = 0; i < 4; ++i) {
+            churn.threads.emplace_back([&, i] {
+                for (int round = 0; round < 12; ++round) {
+                    const Socket fd = Dial(bound->port);
+                    if (fd == kInvalid) return;
+                    std::byte payload[64];
+                    pattern(payload, sizeof(payload), static_cast<std::uint32_t>(i * 20 + round + 3));
+                    std::byte back[sizeof(payload)];
+                    const bool ok = SendAll(fd, payload, sizeof(payload)) && RecvExact(fd, back, sizeof(back)) &&
+                                    std::memcmp(payload, back, sizeof(payload)) == 0;
+                    CloseSocket(fd);
+                    if (ok) churn_ok.fetch_add(1, std::memory_order_relaxed);
+                }
+            });
+        }
+        for (auto& thread : churn.threads) thread.join();
+        churn.threads.clear();
+        INFRA_CHECK(churn_ok.load() == 48 && "stability churn");
+        state.gate.WaitCloses(48);
+        runner.Stop();
+        INFRA_CHECK(runner.run_ok && "stability churn run");
+        INFRA_CHECK(runner.engine->Stats().connections == 0);
+        {
+            std::lock_guard lock(state.gate.mu);
+            INFRA_CHECK(state.gate.closes == state.gate.accepts && "stability churn closes");
+        }
+    }
+
+    {
+        TcpEngineOptions options = Small();
+        options.max_connections = 16;
+        options.accept_batch = 8;
+        struct State {
+            Gate gate;
+        } state;
+        Runner runner(Make(options));
+        INFRA_CHECK(static_cast<bool>(runner.engine->SetReadHandler(
+            [](void* user, Connection connection, ByteView bytes) {
+                auto* runner = static_cast<Runner*>(user);
+                if (bytes.empty()) return;
+                Buffer out(bytes.size());
+                std::memcpy(out.MutableView().data(), bytes.data(), bytes.size());
+                (void)runner->engine->Write(connection, out);
+            },
+            &runner)));
+        INFRA_CHECK(static_cast<bool>(runner.engine->SetCloseHandler(
+            [](void* user, Connection, const infra::Error&) {
+                auto* state = static_cast<State*>(user);
+                std::lock_guard lock(state->gate.mu);
+                ++state->gate.closes;
+                state->gate.cv.notify_all();
+            },
+            &state)));
+        auto bound = runner.engine->Listen(
+            Loopback(0),
+            [](void* user, Connection) {
+                auto* state = static_cast<State*>(user);
+                std::lock_guard lock(state->gate.mu);
+                ++state->gate.accepts;
+                state->gate.cv.notify_all();
+            },
+            &state);
+        INFRA_CHECK(bound.has_value());
+        runner.Start();
+        JoinThreads load;
+        for (int i = 0; i < 8; ++i) {
+            load.threads.emplace_back([&, i] {
+                const Socket fd = Dial(bound->port);
+                if (fd == kInvalid) return;
+                std::byte payload[64];
+                pattern(payload, sizeof(payload), static_cast<std::uint32_t>(i + 1));
+                (void)SendAll(fd, payload, sizeof(payload));
+                std::this_thread::sleep_for(std::chrono::milliseconds(500));
+                std::byte back[sizeof(payload)];
+                (void)RecvExact(fd, back, sizeof(back));
+                CloseSocket(fd);
+            });
+        }
+        state.gate.WaitAccepts(8);
+        const auto started = std::chrono::steady_clock::now();
+        runner.Stop();
+        INFRA_CHECK(std::chrono::steady_clock::now() - started < std::chrono::seconds(5) && "stability churn stop");
+        INFRA_CHECK(runner.run_ok && "stability churn stop run");
+        INFRA_CHECK(runner.engine->Stats().connections == 0 && "stability churn stop connections");
+        {
+            std::lock_guard lock(state.gate.mu);
+            INFRA_CHECK(state.gate.accepts == 8 && state.gate.closes == 8 && "stability churn stop closes");
+        }
+    }
+
+    INFRA_CHECK(CountDescriptors() == before && "stability continued descriptors");
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -2437,6 +3021,7 @@ int main(int argc, char** argv) {
         TestSqpoll();
         TestEmptyWriteOnEngineThread();
         TestStabilityUnderFaults();
+        TestStabilityContinued();
         if (const char* fault = g_fault.load()) {
             std::cerr << "callback check failed: " << fault << '\n';
             return 1;
