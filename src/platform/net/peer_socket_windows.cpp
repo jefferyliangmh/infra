@@ -7,7 +7,6 @@
 #include "network_runtime.hpp"
 
 #include <cstring>
-#include <mutex>
 #include <utility>
 #include <vector>
 
@@ -77,17 +76,6 @@ Status Apply(SOCKET fd, const PeerOptions& options) {
 SOCKET Open() { return ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP); }
 
 } // namespace
-
-Status EnsureNetworkRuntime() {
-    static std::once_flag once;
-    static int error = 0;
-    std::call_once(once, [] {
-        WSADATA data{};
-        error = WSAStartup(MAKEWORD(2, 2), &data);
-    });
-    if (error != 0) return Fail(Errc::io_error, "WSAStartup", std::error_code(error, std::system_category()));
-    return {};
-}
 
 PeerSocket::PeerSocket(std::intptr_t fd, PeerOptions options) noexcept : fd_(fd), options_(options) {}
 
@@ -278,34 +266,6 @@ Result<std::size_t> PeerSocket::WaitReadable(std::span<PeerSocket*> sockets, std
         ready[written++] = i;
     }
     return written;
-}
-
-int ProcessHandleCount() noexcept {
-    DWORD count = 0;
-    if (!GetProcessHandleCount(GetCurrentProcess(), &count)) return -1;
-    return static_cast<int>(count);
-}
-
-ProcessSample SampleProcess() noexcept {
-    ProcessSample sample;
-    LARGE_INTEGER counter{};
-    LARGE_INTEGER frequency{};
-    QueryPerformanceCounter(&counter);
-    QueryPerformanceFrequency(&frequency);
-    sample.wall_ns = static_cast<double>(counter.QuadPart) * 1e9 / static_cast<double>(frequency.QuadPart);
-    FILETIME created{};
-    FILETIME exited{};
-    FILETIME kernel{};
-    FILETIME user{};
-    GetProcessTimes(GetCurrentProcess(), &created, &exited, &kernel, &user);
-    ULARGE_INTEGER kernel_ticks{};
-    ULARGE_INTEGER user_ticks{};
-    kernel_ticks.LowPart = kernel.dwLowDateTime;
-    kernel_ticks.HighPart = kernel.dwHighDateTime;
-    user_ticks.LowPart = user.dwLowDateTime;
-    user_ticks.HighPart = user.dwHighDateTime;
-    sample.cpu_ns = static_cast<double>(kernel_ticks.QuadPart + user_ticks.QuadPart) * 100.0;
-    return sample;
 }
 
 } // namespace infra::net

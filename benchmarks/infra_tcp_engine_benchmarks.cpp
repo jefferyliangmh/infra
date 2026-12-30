@@ -3,6 +3,7 @@
 
 #include "infra/hash/xxh64.hpp"
 #include "infra/net/peer_socket.hpp"
+#include "infra/net/process_probe.hpp"
 #include "infra/net/tcp_engine.hpp"
 
 #include <algorithm>

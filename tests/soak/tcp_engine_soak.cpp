@@ -5,12 +5,14 @@
 // 不进入默认 ctest。示例:
 //   g++ -std=c++23 -O2 -g -I include tests/soak/tcp_engine_soak.cpp
 //       src/platform/net/tcp_engine.cpp src/platform/net/peer_socket_posix.cpp
+//       src/platform/net/network_runtime_posix.cpp src/platform/net/process_probe_posix.cpp
 //       -pthread -o tcp_engine_soak
 //   ./tcp_engine_soak 3600 /tmp/tcp_engine_soak.log
 // Windows 换成 peer_socket_windows.cpp，并链接 ws2_32 与 mswsock。
 // ============================================================================
 
 #include "infra/net/peer_socket.hpp"
+#include "infra/net/process_probe.hpp"
 #include "infra/net/tcp_engine.hpp"
 
 #include <algorithm>

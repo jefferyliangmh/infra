@@ -1,7 +1,7 @@
 # infra.net：UDP 引擎需求
 
-状态：立项规划，未实现。本文只定义问题、取舍、契约和验收，不包含实现。
-日期：2026-12-30。同日按审阅修订：补上所属线程唤醒、接收槽深度、分段失败、路径 MTU 和端口复用。
+状态：已实现。Linux x86_64 上 U1–U24 已通过 ASan/UBSan。Windows 的 IOCP 路径在同一份源码的平台分支里，此环境不能编译，不能把它说成已经在 Windows 上验证。
+日期：2026-12-30。同日按审阅修订：补上所属线程唤醒、接收槽深度、分段失败、路径 MTU 和端口复用。实现按该契约落地。
 读者：实现者。
 
 [TCP 引擎需求](51-infra-net-requirements.md) 把 UDP 排除在 `TcpEngine` 之外。那条非目标继续有效：不把数据报塞进连接引擎，也不在库里做 DNS、QUIC 或 Modbus。本文单独立项的是另一件事：一个线程要面对大量对端，而「每个数据报一次完成」成为瓶颈。
@@ -341,9 +341,9 @@ Linux 的段长用这一次 `sendmsg` 的 cmsg 传递，不把 `UDP_SEGMENT` 设
 | `Buffer` | 只用于 `Send` 的所有权。接收槽不用它 |
 | `Ipv4Address` | 挪到 `ipv4_address.hpp`。不复制，也不放进 UDP 头里的 16 字节占位。新头进入现有公开头清单和安装列表，不新增第二份地址类型 |
 | `Counter`、`Gauge` | 第 9 节的统计。不用 `Histogram` |
-| `EnsureNetworkRuntime` | `Create` 和 `DatagramSocket::Bind` 都先调它 |
+| `EnsureNetworkRuntime` | `Create` 和 `DatagramSocket::Bind` 都先调它。实现在 `network_runtime` 的平台翻译单元，不在 `PeerSocket` 里 |
 
-测试和基准另外复用 `ProcessHandleCount`、`SampleProcess` 和 `XXH64`。`XXH64` 不放进收发路径。分配不变量沿用 TCP：测试二进制在预热之后替换 `operator new`，不增加公开的分配统计 API。
+测试和基准使用下沉后的 `ProcessHandleCount`、`SampleProcess`（`process_probe.hpp`）以及 `XXH64`。前两个不属于 `TcpEngine` 或 `PeerSocket`。`XXH64` 不放进收发路径。分配不变量沿用 TCP 的测试办法：测试二进制在预热之后替换 `operator new`，不增加公开的分配统计 API。
 
 调用方在引擎外面使用，热路径不调用：
 
