@@ -66,15 +66,14 @@
 **期望仓库设置**（针对 `main` 和正式 release 分支）：
 
 1. 禁止直接 push；必须通过 Pull Request。
-2. 要求 PR 合并前通过 `infra-ci`：Linux GCC x64、Linux Clang x64、Windows MSVC x64、ASan/UBSan、TSan、Clang-Tidy、required Linux io_uring job。
-3. 要求 PR 合并前通过 `API Compatibility Gate` 的三个 x64 矩阵及 installed consumer 检查。
-4. 要求解决 review conversations；禁止 force-push 和删除受保护分支。
-5. 有独立维护者时要求至少一名非 PR 作者批准；若只有单一维护者，则先不设置会令仓库无法合并的自我审批条件，建立第二名维护者后再启用。
-6. 为减少 CI 重复，不强制要求分支在合并前与 base 完全同步；采用 merge queue 时另行评估其额外 CI 成本。紧急绕过需限制到管理员并记录原因。
+2. 要求 PR 合并前通过 `infra-ci`：Linux GCC x64、Linux Clang x64、Windows MSVC x64、ASan/UBSan、TSan、Clang-Tidy、required Linux io_uring job。这三个 Build 任务同时编译公开头清单、头文件自包含和 API contract，并跑 installed consumer。
+3. 要求解决 review conversations；禁止 force-push 和删除受保护分支。
+4. 有独立维护者时要求至少一名非 PR 作者批准；若只有单一维护者，则先不设置会令仓库无法合并的自我审批条件，建立第二名维护者后再启用。
+5. 为减少 CI 重复，不强制要求分支在合并前与 base 完全同步；采用 merge queue 时另行评估其额外 CI 成本。紧急绕过需限制到管理员并记录原因。
 
 注意：Fuzz、Soak、Benchmarks 和 Release package 工作流在 integration 分支 push 时运行，不是 PR 事件必需检查；可作为发布候选 SHA 的额外门禁，但不要把不会在 PR 事件触发的检查设为 PR required status。
 
-**当前状态**：仓库 Ruleset `禁止删除或强制推送` 已处于 Active。已保存禁止删除、禁止 force-push、必须 PR、解决 review conversations，以及 10 个独立必需检查（3 个 x64 Build、ASan/UBSan、TSan、Clang-Tidy、Linux io_uring、3 个 x64 API Compatibility）。`strict_required_status_checks_policy=false`，不强制 PR 分支始终与 base 同步。规则页面：https://github.com/jefferyliangmh/infra/rules/29976854。
+**当前状态**：仓库 Ruleset `禁止删除或强制推送` 已处于 Active。已保存禁止删除、禁止 force-push、必须 PR、解决 review conversations，以及 7 个独立必需检查（3 个 x64 Build、ASan/UBSan、TSan、Clang-Tidy、Linux io_uring）。公开头和 installed consumer 检查含在这三个 Build 里，不再单独作为必需状态。`strict_required_status_checks_policy=false`，不强制 PR 分支始终与 base 同步。规则页面：https://github.com/jefferyliangmh/infra/rules/29976854。
 
 ## 3. P0 之后的生产验证（不属于本轮 P0 代码提交）
 
@@ -89,7 +88,7 @@
 
 一个 P0 逻辑批次只生成一个 commit。该提交由以下事件触发必要的工作流：
 
-- PR 事件：主 CI、API compatibility gate。
+- PR 事件：主 CI。
 - integration 分支 push：Fuzz、Soak、Benchmarks、Release package。
 
 不为每个文档或代码文件单独提交，不在每个小修复后重复触发 CI。先完成全部 P0 变更，再集中验证最终 SHA。工作流失败时先分类原因，修复必须形成新 commit，新 SHA 必须重新跑受影响的矩阵。
