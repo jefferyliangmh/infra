@@ -2290,11 +2290,29 @@ void TcpEngine::Impl::HandleWindows(const OVERLAPPED_ENTRY& entry) {
             if (outstanding > 0) --outstanding;
             Adopt(slot, accepted);
         } else {
-            CloseSocket(op->fd);
-            op->fd = kInvalidSocket;
-            if (listener.inflight > 0) --listener.inflight;
-            ReleaseOp(op_index);
-            if (outstanding > 0) --outstanding;
+            // 对端在 AcceptEx 完成前已经复位或关闭。这次握手在 Linux 上仍会 accept 成功，
+            // 随后由 recv 的 EOF 或错误关掉。这里同样交付，不能把套接字直接丢掉。
+            const int err = -res;
+            const bool peer_gone = err == WSAECONNRESET || err == WSAECONNABORTED || err == WSAENETRESET ||
+                                   err == WSAESHUTDOWN || err == ERROR_NETNAME_DELETED ||
+                                   err == ERROR_CONNECTION_ABORTED;
+            if (peer_gone && op->fd != kInvalidSocket) {
+                const Socket listen_fd = listener.fd;
+                setsockopt(op->fd, SOL_SOCKET, SO_UPDATE_ACCEPT_CONTEXT,
+                           reinterpret_cast<const char*>(&listen_fd), sizeof(listen_fd));
+                const Socket accepted = op->fd;
+                op->fd = kInvalidSocket;
+                if (listener.inflight > 0) --listener.inflight;
+                ReleaseOp(op_index);
+                if (outstanding > 0) --outstanding;
+                Adopt(slot, accepted);
+            } else {
+                CloseSocket(op->fd);
+                op->fd = kInvalidSocket;
+                if (listener.inflight > 0) --listener.inflight;
+                ReleaseOp(op_index);
+                if (outstanding > 0) --outstanding;
+            }
         }
         if (draining) RetireListeners();
         else ArmAccepts();

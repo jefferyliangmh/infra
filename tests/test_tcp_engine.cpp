@@ -2031,6 +2031,8 @@ void TestStabilityUnderFaults() {
         constexpr int kRounds = 3;
         JoinThreads echo;
         std::atomic<int> echo_ok{0};
+        std::atomic<int> resets{0};
+        std::atomic<int> drops{0};
         for (int i = 0; i < kEcho; ++i) {
             echo.threads.emplace_back([&, i] {
                 const Socket fd = Dial(bound->port);
@@ -2055,22 +2057,26 @@ void TestStabilityUnderFaults() {
         echo.threads.emplace_back([&] {
             for (int i = 0; i < 8; ++i) {
                 const Socket fd = Dial(bound->port);
-                if (fd == kInvalid) return;
+                if (fd == kInvalid) continue;
                 const std::byte ping{0x7A};
                 (void)SendAll(fd, &ping, 1);
                 ResetPeer(fd);
+                resets.fetch_add(1, std::memory_order_relaxed);
             }
         });
         echo.threads.emplace_back([&] {
             for (int i = 0; i < 8; ++i) {
                 const Socket fd = Dial(bound->port);
-                if (fd == kInvalid) return;
+                if (fd == kInvalid) continue;
                 CloseSocket(fd);
+                drops.fetch_add(1, std::memory_order_relaxed);
             }
         });
         for (auto& thread : echo.threads) thread.join();
         echo.threads.clear();
         INFRA_CHECK(echo_ok.load() == kEcho && "stability echo");
+        INFRA_CHECK(resets.load() == 8 && "stability resets");
+        INFRA_CHECK(drops.load() == 8 && "stability drops");
         gate.WaitCloses(kEcho + 16);
         runner.Stop();
         INFRA_CHECK(runner.run_ok && "stability echo run");
@@ -2107,7 +2113,11 @@ void TestStabilityUnderFaults() {
                     Buffer kept(2000);
                     std::memset(kept.MutableView().data(), 0x51, kept.Size());
                     const auto denied = state->runner->engine->Write(connection, kept);
-                    state->queue_kept = !denied && denied.error().code == Errc::queue_full && kept.Size() == 2000;
+                    {
+                        std::lock_guard lock(state->gate.mu);
+                        state->queue_kept = !denied && denied.error().code == Errc::queue_full && kept.Size() == 2000;
+                        state->gate.cv.notify_all();
+                    }
                     return;
                 }
                 Buffer out(bytes.size());
@@ -2148,7 +2158,11 @@ void TestStabilityUnderFaults() {
         INFRA_CHECK(SendAll(probe, &stall, 1));
         std::byte ack{};
         INFRA_CHECK(RecvExact(probe, &ack, 1) && ack == std::byte{0x51} && "stability backpressure");
-        INFRA_CHECK(state.queue_kept && "stability queue_full keeps buffer");
+        {
+            std::unique_lock lock(state.gate.mu);
+            INFRA_CHECK(state.gate.cv.wait_for(lock, std::chrono::seconds(2), [&] { return state.queue_kept; }) &&
+                        "stability queue_full keeps buffer");
+        }
         CloseSocket(probe);
 
         const Socket again = Dial(bound->port);

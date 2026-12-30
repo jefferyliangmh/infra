@@ -18,6 +18,7 @@ project version and tagged as `vX.Y.Z`.
 
 ### Fixed
 
+- Windows 上对端在 `AcceptEx` 完成前复位或关闭时，这次握手仍作为连接交付，再由接收结束关掉。先前直接丢掉预投递套接字，和 Linux 上 accept 成功后再看到 EOF 或复位不一致，并发复位时关闭回调会少掉。
 - Count a timer in `Size()` before the overflow insert, not after. An allocation failure runs the error callback while the node is already on the due list; `Cancel` or `AdvanceTo` there used to drop a count that `Arm` then added back, so `Size()` stayed at 1 after the timer was gone.
 - Drop a deferred timer from the driver's held list before releasing its slot. Destroying that timer on the driver thread, after the callback queue had refused it, freed the slot and the next `FlushHeld` read it (`heap-use-after-free` in `Find`).
 - Keep a separate epoch participant per skip-list domain on each thread. One shared participant terminated the process when a comparator entered another list of the same type while the outer guard was still active.
