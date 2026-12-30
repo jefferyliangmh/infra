@@ -1562,8 +1562,6 @@ void TestWriteTimeout() {
         [](void* user, Connection connection, ByteView bytes) {
             auto* state = static_cast<State*>(user);
             if (bytes.empty() || bytes[0] != std::byte{0x22}) return;
-            NoteFault(static_cast<bool>(state->runner->engine->TestSetSendBuffer(connection, 4096)),
-                      "write timeout sndbuf");
             Buffer blob(4 * 1024 * 1024);
             std::memset(blob.MutableView().data(), 0x5a, blob.Size());
             NoteFault(static_cast<bool>(state->runner->engine->Write(connection, blob)), "write timeout payload");
@@ -1587,8 +1585,11 @@ void TestWriteTimeout() {
         &state)));
     auto bound = runner.engine->Listen(
         Loopback(0),
-        [](void* user, Connection) {
+        [](void* user, Connection connection) {
             auto* state = static_cast<State*>(user);
+            // 连接一建立就收小发送缓冲。等读回调再收，环回已经把整块写收进内核。
+            NoteFault(static_cast<bool>(state->runner->engine->TestSetSendBuffer(connection, 4096)),
+                      "write timeout sndbuf");
             std::lock_guard lock(state->gate.mu);
             ++state->gate.accepts;
             state->gate.cv.notify_all();
@@ -1596,7 +1597,8 @@ void TestWriteTimeout() {
         &state);
     INFRA_CHECK(bound.has_value());
     runner.Start();
-    const Socket fd = Dial(bound->port);
+    // 对端窗口也要小。Windows 环回的默认窗口能吞下 4MB，发送会做完，超时不会发生。
+    const Socket fd = DialWithWindow(bound->port, 4096);
     INFRA_CHECK(fd != kInvalid);
     state.gate.WaitAccepts(1);
     const std::byte ping{0x11};
@@ -1616,14 +1618,14 @@ void TestWriteTimeout() {
     }
     INFRA_CHECK(state.mine_code == Errc::closed);
     INFRA_CHECK(state.mine_closes == 1);
-    bool eof = false;
+    bool ended = false;
     std::byte buf[4096];
-    for (int i = 0; i < 2048 && !eof; ++i) {
+    for (int i = 0; i < 2048 && !ended; ++i) {
         const int n = RecvSome(fd, buf, sizeof(buf));
-        if (n == 0) eof = true;
-        else INFRA_CHECK(n > 0);
+        // 取消在途发送再关闭，Linux 给出 EOF，Windows 可能给出连接重置。
+        if (n <= 0) ended = true;
     }
-    INFRA_CHECK(eof);
+    INFRA_CHECK(ended);
     CloseSocket(fd);
     runner.Stop();
     INFRA_CHECK(runner.run_ok);

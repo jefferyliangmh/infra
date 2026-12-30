@@ -272,7 +272,7 @@
 | T20 | `send_zero_copy` 回环回显 | 载荷逐字节相同；关闭回调恰好一次。Windows 上 `Create` 返回 `not_supported`。通知到达前不释放缓冲 |
 | T21 | `fixed_file_accept` 回环回显两次 | 载荷逐字节相同；连接期间进程 fd 不增加被接受的套接字；两次都能关闭。内核不支持时 `Create` 返回 `not_supported` 或 `permission_denied`。Windows 返回 `not_supported` |
 | T22 | `sqpoll` 回环回显 | 载荷逐字节相同；关闭回调恰好一次。内核不支持或没有权限时 `Create` 返回 `not_supported` 或 `permission_denied`，而不是一个普通环。不能混用非固定描述符时，引擎把自身描述符装进固定文件表后再创建 SQPOLL 环。Windows 返回 `not_supported` |
-| T23 | `write_timeout_ms`：先不写，再让对端停读 | 没有待发送字节时不关闭；发送停住之后恰好一次关闭回调，类别 `closed`；对端读到 EOF |
+| T23 | `write_timeout_ms`：先不写，再让对端停读 | 没有待发送字节时不关闭；发送停住之后恰好一次关闭回调，类别 `closed`；对端观察到连接结束（EOF，或取消在途发送后的重置） |
 | T24 | `fixed_file_accept` 主动连接两次 | 载荷逐字节相同；连接期间进程 fd 不增加引擎自己的套接字；`max_connections = 1` 时第二次仍能连上，说明槽已归还。失败时 `Create` 返回 `not_supported` 或 `permission_denied`。Windows 返回 `not_supported` |
 
 空闲超时见 T19，写超时见 T23。`EMFILE` 和环分配失败要有确定的注入点之后再测，不把「耗尽整个进程的描述符」当作测试方法。
