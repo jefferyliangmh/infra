@@ -4,15 +4,17 @@
 //       回调异常和 queue_full，并记录吞吐、延迟、连接数和描述符。
 // 不进入默认 ctest。示例:
 //   g++ -std=c++23 -O2 -g -I include tests/soak/tcp_engine_soak.cpp
-//       src/platform/net/tcp_engine.cpp -pthread -o tcp_engine_soak
+//       src/platform/net/tcp_engine.cpp src/platform/net/peer_socket_posix.cpp
+//       -pthread -o tcp_engine_soak
 //   ./tcp_engine_soak 3600 /tmp/tcp_engine_soak.log
+// Windows 换成 peer_socket_windows.cpp，并链接 ws2_32 与 mswsock。
 // ============================================================================
 
+#include "infra/net/peer_socket.hpp"
 #include "infra/net/tcp_engine.hpp"
 
 #include <algorithm>
 #include <atomic>
-#include <cerrno>
 #include <chrono>
 #include <cstdint>
 #include <cstring>
@@ -24,34 +26,10 @@
 #include <thread>
 #include <vector>
 
-#if defined(_WIN32)
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#include <winsock2.h>
-#include <ws2tcpip.h>
-#include <windows.h>
-#else
-#include <arpa/inet.h>
-#include <dirent.h>
-#include <fcntl.h>
-#include <netinet/in.h>
-#include <netinet/tcp.h>
-#include <sys/socket.h>
-#include <unistd.h>
-#endif
-
 namespace {
 
 using Clock = std::chrono::steady_clock;
-using Socket =
-#if defined(_WIN32)
-    SOCKET;
-constexpr Socket kInvalid = INVALID_SOCKET;
-#else
-    int;
-constexpr Socket kInvalid = -1;
-#endif
+using infra::net::PeerSocket;
 
 constexpr int kMaxConnections = 64;
 constexpr int kPersistent = 12;
@@ -124,48 +102,11 @@ void Fail(Shared& shared, const char* why) {
     shared.stop.store(true, std::memory_order_relaxed);
 }
 
-void CloseSocket(Socket socket) {
-    if (socket == kInvalid) return;
-#if defined(_WIN32)
-    closesocket(socket);
-#else
-    ::close(socket);
-#endif
-}
+void CloseSocket(PeerSocket& socket) { socket.Close(); }
 
-struct Closer {
-    Socket fd = kInvalid;
-    ~Closer() { CloseSocket(fd); }
-    void Release() { fd = kInvalid; }
-};
+void ResetPeer(PeerSocket& socket) { socket.Reset(); }
 
-void ResetPeer(Socket socket) {
-    if (socket == kInvalid) return;
-    linger lin{};
-    lin.l_onoff = 1;
-    lin.l_linger = 0;
-#if defined(_WIN32)
-    setsockopt(socket, SOL_SOCKET, SO_LINGER, reinterpret_cast<const char*>(&lin), sizeof(lin));
-#else
-    setsockopt(socket, SOL_SOCKET, SO_LINGER, &lin, sizeof(lin));
-#endif
-    CloseSocket(socket);
-}
-
-int CountDescriptors() {
-#if defined(_WIN32)
-    DWORD count = 0;
-    if (!GetProcessHandleCount(GetCurrentProcess(), &count)) return -1;
-    return static_cast<int>(count);
-#else
-    DIR* dir = opendir("/proc/self/fd");
-    if (dir == nullptr) return -1;
-    int count = 0;
-    while (readdir(dir) != nullptr) ++count;
-    closedir(dir);
-    return count - 2;
-#endif
-}
+int CountDescriptors() { return infra::net::ProcessHandleCount(); }
 
 infra::net::Ipv4Address Loopback(std::uint16_t port) {
     infra::net::Ipv4Address address;
@@ -175,171 +116,28 @@ infra::net::Ipv4Address Loopback(std::uint16_t port) {
     return address;
 }
 
-void SetBlocking(Socket socket, bool blocking) {
-#if defined(_WIN32)
-    u_long mode = blocking ? 0UL : 1UL;
-    ioctlsocket(socket, FIONBIO, &mode);
-#else
-    int flags = fcntl(socket, F_GETFL, 0);
-    if (flags < 0) return;
-    if (blocking) flags &= ~O_NONBLOCK;
-    else flags |= O_NONBLOCK;
-    fcntl(socket, F_SETFL, flags);
-#endif
+PeerSocket Dial(std::uint16_t port, int recv_buffer) {
+    infra::net::PeerOptions options;
+    options.receive_buffer_bytes = recv_buffer;
+    options.connect_timeout = std::chrono::seconds(1);
+    options.io_timeout = std::chrono::seconds(2);
+    auto connected = PeerSocket::Connect(Loopback(port), options);
+    if (!connected) return {};
+    return std::move(*connected);
 }
 
-void SetTimeout(Socket socket) {
-#if defined(_WIN32)
-    const DWORD ms = 2000;
-    setsockopt(socket, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&ms), sizeof(ms));
-    setsockopt(socket, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char*>(&ms), sizeof(ms));
-#else
-    timeval tv{};
-    tv.tv_sec = 2;
-    setsockopt(socket, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-    setsockopt(socket, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
-#endif
-    const int on = 1;
-#if defined(_WIN32)
-    setsockopt(socket, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&on), sizeof(on));
-#else
-    setsockopt(socket, IPPROTO_TCP, TCP_NODELAY, &on, sizeof(on));
-#endif
+bool SendAll(PeerSocket& socket, const std::byte* data, std::size_t size) {
+    return static_cast<bool>(socket.Send(infra::ByteView(data, size)));
 }
 
-Socket Dial(std::uint16_t port, int recv_buffer) {
-#if defined(_WIN32)
-    const Socket fd = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-#else
-    const Socket fd = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, IPPROTO_TCP);
-#endif
-    if (fd == kInvalid) return kInvalid;
-    if (recv_buffer > 0) {
-#if defined(_WIN32)
-        setsockopt(fd, SOL_SOCKET, SO_RCVBUF, reinterpret_cast<const char*>(&recv_buffer), sizeof(recv_buffer));
-#else
-        setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &recv_buffer, sizeof(recv_buffer));
-#endif
-    }
-    SetBlocking(fd, false);
-    sockaddr_in addr{};
-    addr.sin_family = AF_INET;
-    addr.sin_port = htons(port);
-    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    const int rc = ::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr));
-#if defined(_WIN32)
-    const bool pending = rc != 0 && WSAGetLastError() == WSAEWOULDBLOCK;
-#else
-    const bool pending = rc != 0 && errno == EINPROGRESS;
-#endif
-    if (rc != 0 && !pending) {
-        CloseSocket(fd);
-        return kInvalid;
-    }
-    if (pending) {
-        fd_set write_set;
-        FD_ZERO(&write_set);
-        FD_SET(fd, &write_set);
-        timeval tv{};
-        tv.tv_sec = 1;
-        const int selected =
-#if defined(_WIN32)
-            select(0, nullptr, &write_set, nullptr, &tv);
-#else
-            select(static_cast<int>(fd) + 1, nullptr, &write_set, nullptr, &tv);
-#endif
-        int err = 0;
-        socklen_t len = sizeof(err);
-        if (selected <= 0 ||
-            getsockopt(fd, SOL_SOCKET, SO_ERROR,
-#if defined(_WIN32)
-                       reinterpret_cast<char*>(&err),
-#else
-                       &err,
-#endif
-                       &len) != 0 ||
-            err != 0) {
-            CloseSocket(fd);
-            return kInvalid;
-        }
-    }
-    SetBlocking(fd, true);
-    SetTimeout(fd);
-    return fd;
+bool RecvExact(PeerSocket& socket, std::byte* data, std::size_t size) {
+    return static_cast<bool>(socket.Receive(infra::MutableByteView(data, size)));
 }
 
-bool SendAll(Socket fd, const std::byte* data, std::size_t size) {
-    std::size_t sent = 0;
-    while (sent < size) {
-#if defined(_WIN32)
-        const int n = ::send(fd, reinterpret_cast<const char*>(data + sent), static_cast<int>(size - sent), 0);
-        if (n == SOCKET_ERROR || n == 0) return false;
-#else
-        const ssize_t n = ::send(fd, data + sent, size - sent, MSG_NOSIGNAL);
-        if (n < 0) {
-            if (errno == EINTR) continue;
-            return false;
-        }
-        if (n == 0) return false;
-#endif
-        sent += static_cast<std::size_t>(n);
-    }
-    return true;
-}
-
-bool RecvExact(Socket fd, std::byte* data, std::size_t size) {
-    std::size_t got = 0;
-    while (got < size) {
-#if defined(_WIN32)
-        const int n = ::recv(fd, reinterpret_cast<char*>(data + got), static_cast<int>(size - got), 0);
-        if (n == SOCKET_ERROR || n == 0) return false;
-#else
-        const ssize_t n = ::recv(fd, data + got, size - got, 0);
-        if (n < 0) {
-            if (errno == EINTR) continue;
-            return false;
-        }
-        if (n == 0) return false;
-#endif
-        got += static_cast<std::size_t>(n);
-    }
-    return true;
-}
-
-int RecvSome(Socket fd, std::byte* data, std::size_t size) {
-#if defined(_WIN32)
-    return ::recv(fd, reinterpret_cast<char*>(data), static_cast<int>(size), 0);
-#else
-    for (;;) {
-        const ssize_t n = ::recv(fd, data, size, 0);
-        if (n < 0 && errno == EINTR) continue;
-        return static_cast<int>(n);
-    }
-#endif
-}
-
-Socket BindWithoutListen() {
-#if defined(_WIN32)
-    const Socket fd = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-#else
-    const Socket fd = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, IPPROTO_TCP);
-#endif
-    if (fd == kInvalid) return kInvalid;
-    sockaddr_in addr{};
-    addr.sin_family = AF_INET;
-    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    if (::bind(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
-        CloseSocket(fd);
-        return kInvalid;
-    }
-    return fd;
-}
-
-std::uint16_t SocketPort(Socket fd) {
-    sockaddr_in addr{};
-    socklen_t len = sizeof(addr);
-    if (getsockname(fd, reinterpret_cast<sockaddr*>(&addr), &len) != 0) return 0;
-    return ntohs(addr.sin_port);
+int RecvSome(PeerSocket& socket, std::byte* data, std::size_t size) {
+    auto got = socket.ReceiveSome(infra::MutableByteView(data, size));
+    if (!got) return -1;
+    return static_cast<int>(*got);
 }
 
 void FillPayload(std::byte* data, std::size_t size, std::uint32_t seed) {
@@ -362,7 +160,7 @@ void NoteLatency(Shared& shared, std::uint64_t us) {
     shared.hist[bucket].fetch_add(1, std::memory_order_relaxed);
 }
 
-bool EchoOnce(Shared& shared, Socket fd, std::uint32_t seed, std::size_t size) {
+bool EchoOnce(Shared& shared, PeerSocket& fd, std::uint32_t seed, std::size_t size) {
     std::vector<std::byte> payload(size);
     std::vector<std::byte> back(size);
     FillPayload(payload.data(), size, seed);
@@ -458,9 +256,8 @@ void PersistentLoop(Shared& shared, int id) {
     Rng rng(static_cast<std::uint32_t>(id * 97 + 11));
     std::uint32_t seed = static_cast<std::uint32_t>(id * 1000 + 1);
     while (!shared.stop.load(std::memory_order_relaxed)) {
-        Closer held;
-        held.fd = Dial(shared.port, 0);
-        if (held.fd == kInvalid) {
+        PeerSocket held = Dial(shared.port, 0);
+        if (!held) {
             shared.dial_fail.fetch_add(1, std::memory_order_relaxed);
             std::this_thread::sleep_for(std::chrono::milliseconds(20));
             continue;
@@ -468,13 +265,12 @@ void PersistentLoop(Shared& shared, int id) {
         int messages = 0;
         while (!shared.stop.load(std::memory_order_relaxed)) {
             if (++messages > 64 && (rng.Next() % 32u) == 0u) {
-                ResetPeer(held.fd);
-                held.fd = kInvalid;
+                ResetPeer(held);
                 shared.rst.fetch_add(1, std::memory_order_relaxed);
                 break;
             }
             const std::size_t size = 128u + static_cast<std::size_t>(rng.Next() % 8u) * 128u;
-            if (!EchoOnce(shared, held.fd, seed++, size)) {
+            if (!EchoOnce(shared, held, seed++, size)) {
                 if (!shared.failed.load(std::memory_order_relaxed)) {
                     shared.echo_fail.fetch_add(1, std::memory_order_relaxed);
                 }
@@ -492,15 +288,14 @@ void FaultLoop(Shared& shared, int id) {
         const bool storm = elapsed % 60 < 10;
         const std::uint32_t roll = rng.Next() % 100u;
         const std::uint32_t kind = storm ? (roll % 5u) : (roll < 15u ? roll % 5u : 5u);
-        Closer held;
-        held.fd = Dial(shared.port, kind == 2u ? 4096 : 0);
-        if (held.fd == kInvalid) {
+        PeerSocket held = Dial(shared.port, kind == 2u ? 4096 : 0);
+        if (!held) {
             shared.dial_fail.fetch_add(1, std::memory_order_relaxed);
             std::this_thread::sleep_for(std::chrono::milliseconds(20));
             continue;
         }
         if (!storm && kind == 5u) {
-            if (!EchoOnce(shared, held.fd, rng.Next(), 256) &&
+            if (!EchoOnce(shared, held, rng.Next(), 256) &&
                 !shared.failed.load(std::memory_order_relaxed)) {
                 shared.echo_fail.fetch_add(1, std::memory_order_relaxed);
             }
@@ -509,26 +304,24 @@ void FaultLoop(Shared& shared, int id) {
         }
         if (kind == 0u) {
             const std::byte junk[128]{};
-            (void)SendAll(held.fd, junk, sizeof(junk));
-            ResetPeer(held.fd);
-            held.fd = kInvalid;
+            (void)SendAll(held, junk, sizeof(junk));
+            ResetPeer(held);
             shared.rst.fetch_add(1, std::memory_order_relaxed);
         } else if (kind == 1u) {
             shared.abort_close.fetch_add(1, std::memory_order_relaxed);
         } else if (kind == 2u) {
             std::vector<std::byte> blob(32 * 1024, std::byte{0x5C});
-            (void)SendAll(held.fd, blob.data(), blob.size());
+            (void)SendAll(held, blob.data(), blob.size());
             std::this_thread::sleep_for(std::chrono::milliseconds(100));
-            ResetPeer(held.fd);
-            held.fd = kInvalid;
+            ResetPeer(held);
             shared.pressure.fetch_add(1, std::memory_order_relaxed);
         } else if (kind == 3u) {
             const std::byte head{0xE1};
             std::byte echoed{};
-            if (SendAll(held.fd, &head, 1) && RecvExact(held.fd, &echoed, 1) && echoed == head &&
-                RecvSome(held.fd, &echoed, 1) == 0) {
+            if (SendAll(held, &head, 1) && RecvExact(held, &echoed, 1) && echoed == head &&
+                RecvSome(held, &echoed, 1) == 0) {
                 const std::byte tail[4]{std::byte{0xE2}, std::byte{1}, std::byte{2}, std::byte{3}};
-                (void)SendAll(held.fd, tail, sizeof(tail));
+                (void)SendAll(held, tail, sizeof(tail));
                 std::this_thread::sleep_for(std::chrono::milliseconds(30));
             } else {
                 shared.half_transport.fetch_add(1, std::memory_order_relaxed);
@@ -536,13 +329,13 @@ void FaultLoop(Shared& shared, int id) {
         } else if (kind == 4u) {
             if ((rng.Next() % 2u) == 0u) {
                 const std::byte boom{0xEE};
-                (void)SendAll(held.fd, &boom, 1);
+                (void)SendAll(held, &boom, 1);
                 shared.throws_sent.fetch_add(1, std::memory_order_relaxed);
                 std::byte back{};
-                if (RecvExact(held.fd, &back, 1)) Fail(shared, "exception payload was echoed");
+                if (RecvExact(held, &back, 1)) Fail(shared, "exception payload was echoed");
             } else {
                 const std::byte marker{0x51};
-                (void)SendAll(held.fd, &marker, 1);
+                (void)SendAll(held, &marker, 1);
                 std::this_thread::sleep_for(std::chrono::milliseconds(30));
             }
         }
@@ -583,18 +376,14 @@ void LogLine(std::ostream& log, const std::string& line) {
 }
 
 int Run(unsigned seconds, const std::string& log_path) {
-#if defined(_WIN32)
-    WSADATA data{};
-    if (WSAStartup(MAKEWORD(2, 2), &data) != 0) return 1;
-#endif
     const int baseline = CountDescriptors();
-    const Socket refused = BindWithoutListen();
-    if (refused == kInvalid || baseline < 0) {
+    auto refused = PeerSocket::Bind(Loopback(0));
+    if (!refused || baseline < 0) {
         std::cerr << "soak setup failed\n";
         return 1;
     }
     Shared shared;
-    shared.refused_port = SocketPort(refused);
+    shared.refused_port = refused->LocalAddress().port;
 
     infra::net::TcpEngineOptions options;
     options.max_connections = kMaxConnections;
@@ -607,7 +396,6 @@ int Run(unsigned seconds, const std::string& log_path) {
     auto created = infra::net::TcpEngine::Create(options);
     if (!created) {
         std::cerr << "create failed\n";
-        CloseSocket(refused);
         return 1;
     }
     auto engine = std::move(*created);
@@ -709,7 +497,7 @@ int Run(unsigned seconds, const std::string& log_path) {
     const bool run_clean = run_ok.load(std::memory_order_relaxed);
     const auto connections = stats.connections;
     engine.reset();
-    CloseSocket(refused);
+    refused->Close();
     log.close();
     const int end_fds = CountDescriptors();
     log.open(log_path, std::ios::app);

@@ -131,9 +131,13 @@ set_target_properties(infra_native_async_io PROPERTIES
     CXX_STANDARD 23 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
 
 if(WIN32)
-    set(INFRA_NET_SOURCE src/platform/net/tcp_engine.cpp)
+    set(INFRA_NET_SOURCE
+        src/platform/net/tcp_engine.cpp
+        src/platform/net/peer_socket_windows.cpp)
 else()
-    set(INFRA_NET_SOURCE src/platform/net/tcp_engine.cpp)
+    set(INFRA_NET_SOURCE
+        src/platform/net/tcp_engine.cpp
+        src/platform/net/peer_socket_posix.cpp)
 endif()
 add_library(infra_net STATIC ${INFRA_NET_SOURCE})
 if(INFRA_BUILD_TESTS)
@@ -299,6 +303,11 @@ if(INFRA_BUILD_TESTS)
         set_tests_properties(infra_native_async_io_tests PROPERTIES SKIP_RETURN_CODE 77)
     endif()
     infra_add_component_test(infra_net_tests infra::net tests/test_tcp_engine.cpp)
+    if(WIN32)
+        target_sources(infra_net_tests PRIVATE tests/child_abort_windows.cpp)
+    else()
+        target_sources(infra_net_tests PRIVATE tests/child_abort_posix.cpp)
+    endif()
     target_compile_definitions(infra_net_tests PRIVATE INFRA_ENABLE_TEST_HOOKS)
     infra_add_component_test(infra_observability_tests infra::observability tests/test_observability.cpp)
     target_include_directories(infra_observability_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/platform)

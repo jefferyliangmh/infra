@@ -13,6 +13,7 @@
 #include "infra/net/tcp_engine.hpp"
 #include "infra/observability/metrics.hpp"
 #include "infra/time/timing_wheel.hpp"
+#include "network_runtime.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -2336,14 +2337,7 @@ void TcpEngine::Impl::HandleWindows(const OVERLAPPED_ENTRY& entry) {
 TcpEngine::TcpEngine(std::unique_ptr<Impl> impl) noexcept : impl_(std::move(impl)) {}
 
 Result<std::unique_ptr<TcpEngine>> TcpEngine::Create(TcpEngineOptions options) {
-#if defined(_WIN32)
-    static bool started = false;
-    if (!started) {
-        WSADATA data{};
-        if (WSAStartup(MAKEWORD(2, 2), &data) != 0) return OsFail("WSAStartup", WSAGetLastError());
-        started = true;
-    }
-#endif
+    if (Status ready = EnsureNetworkRuntime(); !ready) return std::unexpected(ready.error());
     auto impl = Impl::Open(std::move(options));
     if (!impl) return std::unexpected(impl.error());
     return std::unique_ptr<TcpEngine>(new TcpEngine(std::move(*impl)));

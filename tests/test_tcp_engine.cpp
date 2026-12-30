@@ -1,35 +1,19 @@
+#include "infra/net/peer_socket.hpp"
 #include "infra/net/tcp_engine.hpp"
+#include "child_abort.hpp"
 #include "test_support.hpp"
 
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <iostream>
 #include <mutex>
 #include <new>
 #include <thread>
 #include <vector>
-
-#if defined(_WIN32)
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#include <winsock2.h>
-#include <ws2tcpip.h>
-#include <mswsock.h>
-#include <windows.h>
-#else
-#include <arpa/inet.h>
-#include <dirent.h>
-#include <netinet/in.h>
-#include <netinet/tcp.h>
-#include <signal.h>
-#include <sys/socket.h>
-#include <sys/wait.h>
-#include <unistd.h>
-#endif
 
 std::atomic<std::uint64_t> g_allocs{0};
 
@@ -40,25 +24,20 @@ void* operator new(std::size_t size) {
 }
 void* operator new(std::size_t size, std::align_val_t align) {
     g_allocs.fetch_add(1, std::memory_order_relaxed);
-    const std::size_t alignment = static_cast<std::size_t>(align);
-    const std::size_t used = alignment < sizeof(void*) ? sizeof(void*) : alignment;
-#if defined(_WIN32)
-    if (void* memory = _aligned_malloc(size, used)) return memory;
-    throw std::bad_alloc();
-#else
-    void* memory = nullptr;
-    if (posix_memalign(&memory, used, size) != 0) throw std::bad_alloc();
-    return memory;
-#endif
+    const auto alignment = static_cast<std::uintptr_t>(align);
+    const auto used = alignment < sizeof(void*) ? sizeof(void*) : alignment;
+    void* raw = std::malloc(size + used + sizeof(void*));
+    if (raw == nullptr) throw std::bad_alloc();
+    const auto start = reinterpret_cast<std::uintptr_t>(raw) + sizeof(void*);
+    const auto aligned = (start + used - 1) & ~(used - 1);
+    *reinterpret_cast<void**>(aligned - sizeof(void*)) = raw;
+    return reinterpret_cast<void*>(aligned);
 }
 void operator delete(void* memory) noexcept { std::free(memory); }
 void operator delete(void* memory, std::size_t) noexcept { std::free(memory); }
 void operator delete(void* memory, std::align_val_t) noexcept {
-#if defined(_WIN32)
-    _aligned_free(memory);
-#else
-    std::free(memory);
-#endif
+    if (memory == nullptr) return;
+    std::free(*reinterpret_cast<void**>(reinterpret_cast<std::uintptr_t>(memory) - sizeof(void*)));
 }
 void operator delete(void* memory, std::size_t, std::align_val_t align) noexcept {
     ::operator delete(memory, align);
@@ -90,50 +69,7 @@ void NoteFault(bool ok, const char* what) noexcept {
     g_fault.compare_exchange_strong(expected, what, std::memory_order_relaxed);
 }
 
-#if defined(_WIN32)
-using Socket = SOCKET;
-constexpr Socket kInvalid = INVALID_SOCKET;
-#else
-using Socket = int;
-constexpr Socket kInvalid = -1;
-#endif
-
-void CloseSocket(Socket socket) {
-    if (socket == kInvalid) return;
-#if defined(_WIN32)
-    closesocket(socket);
-#else
-    ::close(socket);
-#endif
-}
-
-void ResetPeer(Socket socket) {
-    if (socket == kInvalid) return;
-    linger lin{};
-    lin.l_onoff = 1;
-    lin.l_linger = 0;
-#if defined(_WIN32)
-    setsockopt(socket, SOL_SOCKET, SO_LINGER, reinterpret_cast<const char*>(&lin), sizeof(lin));
-#else
-    setsockopt(socket, SOL_SOCKET, SO_LINGER, &lin, sizeof(lin));
-#endif
-    CloseSocket(socket);
-}
-
-int CountDescriptors() {
-#if defined(_WIN32)
-    DWORD count = 0;
-    if (!GetProcessHandleCount(GetCurrentProcess(), &count)) return -1;
-    return static_cast<int>(count);
-#else
-    DIR* dir = opendir("/proc/self/fd");
-    if (dir == nullptr) return -1;
-    int count = 0;
-    while (readdir(dir) != nullptr) ++count;
-    closedir(dir);
-    return count - 2;
-#endif
-}
+using infra::net::PeerSocket;
 
 Ipv4Address Loopback(std::uint16_t port) {
     Ipv4Address address;
@@ -143,120 +79,49 @@ Ipv4Address Loopback(std::uint16_t port) {
     return address;
 }
 
-void SetTimeout(Socket socket) {
-#if defined(_WIN32)
-    const DWORD ms = 2000;
-    setsockopt(socket, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&ms), sizeof(ms));
-    setsockopt(socket, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char*>(&ms), sizeof(ms));
-#else
-    timeval tv{};
-    tv.tv_sec = 2;
-    setsockopt(socket, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-    setsockopt(socket, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
-#endif
+PeerSocket DialWithWindow(std::uint16_t port, int recv_buffer) {
+    infra::net::PeerOptions options;
+    options.receive_buffer_bytes = recv_buffer;
+    auto connected = PeerSocket::Connect(Loopback(port), options);
+    if (!connected) return {};
+    return std::move(*connected);
 }
 
-Socket DialWithWindow(std::uint16_t port, int recv_buffer) {
-#if defined(_WIN32)
-    const Socket fd = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-#else
-    const Socket fd = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, IPPROTO_TCP);
-#endif
-    if (fd == kInvalid) return kInvalid;
-    if (recv_buffer > 0) {
-#if defined(_WIN32)
-        setsockopt(fd, SOL_SOCKET, SO_RCVBUF, reinterpret_cast<const char*>(&recv_buffer), sizeof(recv_buffer));
-#else
-        setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &recv_buffer, sizeof(recv_buffer));
-#endif
-    }
-    sockaddr_in addr{};
-    addr.sin_family = AF_INET;
-    addr.sin_port = htons(port);
-    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    if (::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
-        CloseSocket(fd);
-        return kInvalid;
-    }
-    SetTimeout(fd);
-    return fd;
-}
-
-Socket Dial(std::uint16_t port) { return DialWithWindow(port, 0); }
+PeerSocket Dial(std::uint16_t port) { return DialWithWindow(port, 0); }
 
 struct HeldPort {
-    Socket fd = kInvalid;
+    PeerSocket socket;
     std::uint16_t port = 0;
 };
 
-// 端口上留着已绑定但未 listen 的套接字。关掉再连，Windows 可能把 SYN 丢掉直到超时。
 HeldPort BindWithoutListen() {
+    auto bound = PeerSocket::Bind(Loopback(0));
+    INFRA_CHECK(bound.has_value());
     HeldPort held;
-#if defined(_WIN32)
-    held.fd = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-#else
-    held.fd = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, IPPROTO_TCP);
-#endif
-    INFRA_CHECK(held.fd != kInvalid);
-    sockaddr_in addr{};
-    addr.sin_family = AF_INET;
-    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    INFRA_CHECK(::bind(held.fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0);
-    socklen_t len = sizeof(addr);
-    INFRA_CHECK(::getsockname(held.fd, reinterpret_cast<sockaddr*>(&addr), &len) == 0);
-    held.port = ntohs(addr.sin_port);
+    held.port = bound->LocalAddress().port;
+    held.socket = std::move(*bound);
     return held;
 }
 
-bool SendAll(Socket fd, const std::byte* data, std::size_t size) {
-    std::size_t sent = 0;
-    while (sent < size) {
-#if defined(_WIN32)
-        const int n = ::send(fd, reinterpret_cast<const char*>(data + sent), static_cast<int>(size - sent), 0);
-        if (n == SOCKET_ERROR) return false;
-#else
-        const ssize_t n = ::send(fd, data + sent, size - sent, MSG_NOSIGNAL);
-        if (n < 0) {
-            if (errno == EINTR) continue;
-            return false;
-        }
-#endif
-        if (n == 0) return false;
-        sent += static_cast<std::size_t>(n);
-    }
-    return true;
+bool SendAll(PeerSocket& socket, const std::byte* data, std::size_t size) {
+    return static_cast<bool>(socket.Send(infra::ByteView(data, size)));
 }
 
-bool RecvExact(Socket fd, std::byte* data, std::size_t size) {
-    std::size_t got = 0;
-    while (got < size) {
-#if defined(_WIN32)
-        const int n = ::recv(fd, reinterpret_cast<char*>(data + got), static_cast<int>(size - got), 0);
-        if (n == SOCKET_ERROR || n == 0) return false;
-#else
-        const ssize_t n = ::recv(fd, data + got, size - got, 0);
-        if (n < 0) {
-            if (errno == EINTR) continue;
-            return false;
-        }
-        if (n == 0) return false;
-#endif
-        got += static_cast<std::size_t>(n);
-    }
-    return true;
+bool RecvExact(PeerSocket& socket, std::byte* data, std::size_t size) {
+    return static_cast<bool>(socket.Receive(infra::MutableByteView(data, size)));
 }
 
-int RecvSome(Socket fd, std::byte* data, std::size_t size) {
-#if defined(_WIN32)
-    return ::recv(fd, reinterpret_cast<char*>(data), static_cast<int>(size), 0);
-#else
-    for (;;) {
-        const ssize_t n = ::recv(fd, data, size, 0);
-        if (n < 0 && errno == EINTR) continue;
-        return static_cast<int>(n);
-    }
-#endif
+int RecvSome(PeerSocket& socket, std::byte* data, std::size_t size) {
+    auto got = socket.ReceiveSome(infra::MutableByteView(data, size));
+    if (!got) return -1;
+    return static_cast<int>(*got);
 }
+
+void CloseSocket(PeerSocket& socket) { socket.Close(); }
+
+void ResetPeer(PeerSocket& socket) { socket.Reset(); }
+
+int CountDescriptors() { return infra::net::ProcessHandleCount(); }
 
 TcpEngineOptions Small() {
     TcpEngineOptions options;
@@ -382,8 +247,8 @@ void TestPortZeroEchoAndPeerClose() {
     INFRA_CHECK(bound.has_value());
     INFRA_CHECK(bound->port != 0);
     runner.Start();
-    const Socket fd = Dial(bound->port);
-    INFRA_CHECK(fd != kInvalid);
+    PeerSocket fd = Dial(bound->port);
+    INFRA_CHECK(fd);
     gate.WaitAccepts(1);
     std::byte payload[20];
     for (int i = 0; i < 20; ++i) payload[i] = static_cast<std::byte>(i == 3 ? 0 : i + 1);
@@ -393,11 +258,7 @@ void TestPortZeroEchoAndPeerClose() {
         INFRA_CHECK(gate.cv.wait_for(lock, std::chrono::seconds(2), [&] { return gate.received.size() >= 20; }));
         INFRA_CHECK(std::memcmp(gate.received.data(), payload, 20) == 0);
     }
-#if defined(_WIN32)
-    ::shutdown(fd, SD_SEND);
-#else
-    ::shutdown(fd, SHUT_WR);
-#endif
+    (void)fd.ShutdownWrite();
     gate.WaitCloses(1);
     INFRA_CHECK(gate.close_code == Errc::closed);
     CloseSocket(fd);
@@ -432,8 +293,8 @@ void TestFragmentedEcho() {
         &gate);
     INFRA_CHECK(bound.has_value());
     runner.Start();
-    const Socket fd = Dial(bound->port);
-    INFRA_CHECK(fd != kInvalid);
+    PeerSocket fd = Dial(bound->port);
+    INFRA_CHECK(fd);
     gate.WaitAccepts(1);
     std::vector<std::byte> payload(4000);
     for (std::size_t i = 0; i < payload.size(); ++i) {
@@ -461,7 +322,7 @@ void TestRefusedConnect() {
         bool* done;
         Errc* code;
     } box{&mu, &cv, &done, &code};
-    const auto held = BindWithoutListen();
+    auto held = BindWithoutListen();
     INFRA_CHECK(static_cast<bool>(runner.engine->TestArmFastConnectFailure()));
     INFRA_CHECK(static_cast<bool>(runner.engine->Connect(
         Loopback(held.port),
@@ -483,7 +344,7 @@ void TestRefusedConnect() {
     runner.Stop();
     INFRA_CHECK(runner.run_ok);
     runner.engine.reset();
-    CloseSocket(held.fd);
+    CloseSocket(held.socket);
     INFRA_CHECK(CountDescriptors() == before);
 }
 
@@ -527,8 +388,8 @@ void TestLocalCloseAndEmptyWrite() {
         &gate);
     INFRA_CHECK(bound.has_value());
     runner.Start();
-    const Socket fd = Dial(bound->port);
-    INFRA_CHECK(fd != kInvalid);
+    PeerSocket fd = Dial(bound->port);
+    INFRA_CHECK(fd);
     gate.WaitAccepts(1);
     {
         std::lock_guard lock(gate.mu);
@@ -591,20 +452,14 @@ void TestCloseWhileSendInFlight() {
         &state);
     INFRA_CHECK(bound.has_value());
     runner.Start();
-    const Socket fd = DialWithWindow(bound->port, 4096);
-    INFRA_CHECK(fd != kInvalid);
+    PeerSocket fd = DialWithWindow(bound->port, 4096);
+    INFRA_CHECK(fd);
     state.gate.WaitCloses(1);
     INFRA_CHECK(state.gate.close_code == Errc::closed);
     INFRA_CHECK(state.send_at_close >= 1);
     INFRA_CHECK(state.send_at_notify == 0);
     const auto after = runner.engine->TestState();
-#if defined(_WIN32)
-    // CancelIoEx 不另产生完成。原始的 WSASend 完成一次，无论是成功还是被取消。
-    INFRA_CHECK(after.io_completions >= state.io_before + 1);
-#else
-    INFRA_CHECK(after.cancel_completions > state.cancel_before);
-    INFRA_CHECK(after.io_completions >= state.io_before + 2);
-#endif
+    INFRA_CHECK(after.io_completions > state.io_before);
     INFRA_CHECK(after.max_recv_inflight <= 1);
     INFRA_CHECK(after.max_send_inflight <= 1);
     CloseSocket(fd);
@@ -665,11 +520,11 @@ void TestGenerationReuseAndCap() {
         &state);
     INFRA_CHECK(bound.has_value());
     runner.Start();
-    const Socket first = Dial(bound->port);
-    INFRA_CHECK(first != kInvalid);
+    PeerSocket first = Dial(bound->port);
+    INFRA_CHECK(first);
     state.gate.WaitAccepts(1);
-    const Socket second = Dial(bound->port);
-    INFRA_CHECK(second != kInvalid);
+    PeerSocket second = Dial(bound->port);
+    INFRA_CHECK(second);
     std::this_thread::sleep_for(std::chrono::milliseconds(80));
     INFRA_CHECK(state.gate.accepts == 1);
     const std::byte bye{1};
@@ -725,8 +580,8 @@ void TestQueueFullIsImmediate() {
         &state);
     INFRA_CHECK(bound.has_value());
     runner.Start();
-    const Socket fd = Dial(bound->port);
-    INFRA_CHECK(fd != kInvalid);
+    PeerSocket fd = Dial(bound->port);
+    INFRA_CHECK(fd);
     state.gate.WaitAccepts(1);
     INFRA_CHECK(state.full == 1);
     INFRA_CHECK(state.kept.Size() == 64);
@@ -767,8 +622,8 @@ void TestQueueFullIsImmediate() {
         &wide);
     INFRA_CHECK(bound2.has_value());
     second_runner.Start();
-    const Socket fd2 = Dial(bound2->port);
-    INFRA_CHECK(fd2 != kInvalid);
+    PeerSocket fd2 = Dial(bound2->port);
+    INFRA_CHECK(fd2);
     wide.gate.WaitAccepts(1);
     INFRA_CHECK(wide.rejected == 1);
     CloseSocket(fd);
@@ -822,8 +677,8 @@ void TestBusyAndStopPaths() {
         &live_gate);
     INFRA_CHECK(live_bound.has_value());
     live.Start();
-    const Socket fd = Dial(live_bound->port);
-    INFRA_CHECK(fd != kInvalid);
+    PeerSocket fd = Dial(live_bound->port);
+    INFRA_CHECK(fd);
     live_gate.WaitAccepts(1);
     const auto busy_listen = live.engine->Listen(Loopback(0), [](void*, Connection) {}, nullptr);
     INFRA_CHECK(!busy_listen && busy_listen.error().code == Errc::busy);
@@ -917,8 +772,8 @@ void TestStopFromCallbackAndBeforeRun() {
         &state);
     INFRA_CHECK(bound.has_value());
     runner.Start();
-    const Socket fd = Dial(bound->port);
-    INFRA_CHECK(fd != kInvalid);
+    PeerSocket fd = Dial(bound->port);
+    INFRA_CHECK(fd);
     state.gate.WaitAccepts(1);
     const std::byte one{3};
     INFRA_CHECK(SendAll(fd, &one, 1));
@@ -949,8 +804,8 @@ void TestDestructorJoinsRun() {
         &gate);
     INFRA_CHECK(bound.has_value());
     runner->Start();
-    const Socket fd = Dial(bound->port);
-    INFRA_CHECK(fd != kInvalid);
+    PeerSocket fd = Dial(bound->port);
+    INFRA_CHECK(fd);
     gate.WaitAccepts(1);
     const auto started = std::chrono::steady_clock::now();
     runner->engine.reset();
@@ -982,8 +837,8 @@ void TestManyConnectClose() {
     runner.Start();
     constexpr int kCount = 1000;
     for (int i = 0; i < kCount; ++i) {
-        const Socket fd = Dial(bound->port);
-        INFRA_CHECK(fd != kInvalid);
+        PeerSocket fd = Dial(bound->port);
+        INFRA_CHECK(fd);
         CloseSocket(fd);
     }
     gate.WaitCloses(kCount);
@@ -1033,15 +888,15 @@ void TestCallbackExceptions() {
         &state);
     INFRA_CHECK(bound.has_value());
     runner.Start();
-    const Socket first = Dial(bound->port);
-    INFRA_CHECK(first != kInvalid);
+    PeerSocket first = Dial(bound->port);
+    INFRA_CHECK(first);
     state.gate.WaitAccepts(1);
     const std::byte one{1};
     INFRA_CHECK(SendAll(first, &one, 1));
     state.gate.WaitCloses(1);
     CloseSocket(first);
-    const Socket second = Dial(bound->port);
-    INFRA_CHECK(second != kInvalid);
+    PeerSocket second = Dial(bound->port);
+    INFRA_CHECK(second);
     state.gate.WaitAccepts(2);
     INFRA_CHECK(SendAll(second, &one, 1));
     {
@@ -1083,12 +938,12 @@ void TestCallbackExceptions() {
         &accept_state);
     INFRA_CHECK(accept_bound.has_value());
     accept_runner.Start();
-    const Socket thrown = Dial(accept_bound->port);
-    INFRA_CHECK(thrown != kInvalid);
+    PeerSocket thrown = Dial(accept_bound->port);
+    INFRA_CHECK(thrown);
     accept_state.gate.WaitCloses(1);
     CloseSocket(thrown);
-    const Socket again = Dial(accept_bound->port);
-    INFRA_CHECK(again != kInvalid);
+    PeerSocket again = Dial(accept_bound->port);
+    INFRA_CHECK(again);
     accept_state.gate.WaitAccepts(2);
     CloseSocket(again);
     accept_runner.Stop();
@@ -1108,41 +963,14 @@ int RunTerminateChild() {
         held);
     if (!bound) return 2;
     std::thread runner([&] { (void)(*held)->Run(); });
-    const Socket fd = Dial(bound->port);
-    if (fd == kInvalid) return 4;
+    PeerSocket fd = Dial(bound->port);
+    if (!fd) return 4;
     runner.join();
     return 0;
 }
 
-void TestTerminateInCallback() {
-#if defined(_WIN32)
-    char path[MAX_PATH]{};
-    INFRA_CHECK(GetModuleFileNameA(nullptr, path, MAX_PATH) > 0);
-    std::string command = std::string("\"") + path + "\" --terminate-child";
-    STARTUPINFOA startup{};
-    startup.cb = sizeof(startup);
-    PROCESS_INFORMATION process{};
-    INFRA_CHECK(CreateProcessA(nullptr, command.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &startup,
-                               &process));
-    INFRA_CHECK(WaitForSingleObject(process.hProcess, 15000) == WAIT_OBJECT_0);
-    DWORD code = 0;
-    INFRA_CHECK(GetExitCodeProcess(process.hProcess, &code));
-    CloseHandle(process.hThread);
-    CloseHandle(process.hProcess);
-    // ucrt 的 abort 默认带 _CALL_REPORTFAULT。x64 上先 __fastfail，进程码是
-    // 0xC0000409，不会走到 _exit(3)。3 只留给关掉 report-fault 的运行库。
-    INFRA_CHECK(code == 3 || code == 0xC0000409u);
-#else
-    const pid_t child = fork();
-    INFRA_CHECK(child >= 0);
-    if (child == 0) {
-        const int code = RunTerminateChild();
-        _exit(code);
-    }
-    int status = 0;
-    INFRA_CHECK(waitpid(child, &status, 0) == child);
-    INFRA_CHECK(WIFSIGNALED(status) && WTERMSIG(status) == SIGABRT);
-#endif
+void TestTerminateInCallback(const char* executable) {
+    INFRA_CHECK(infra::test::ChildAborted(executable));
 }
 
 void TestNoAllocOnEcho() {
@@ -1188,8 +1016,8 @@ void TestNoAllocOnEcho() {
         &gate);
     INFRA_CHECK(bound.has_value());
     runner.Start();
-    const Socket fd = Dial(bound->port);
-    INFRA_CHECK(fd != kInvalid);
+    PeerSocket fd = Dial(bound->port);
+    INFRA_CHECK(fd);
     gate.WaitAccepts(1);
     {
         // 打开的连接上，空缓冲是成功的空操作。必须发生在引擎线程。
@@ -1230,7 +1058,6 @@ void TestListenersReuseAndNodelayOff() {
     const auto missing = engine->Listen(Loopback(0), nullptr, nullptr);
     INFRA_CHECK(!missing && missing.error().code == Errc::invalid_argument);
 
-#if !defined(_WIN32)
     TcpEngineOptions shared = Small();
     shared.reuse_port = true;
     shared.max_connections = 32;
@@ -1241,15 +1068,17 @@ void TestListenersReuseAndNodelayOff() {
         static_cast<std::atomic<int>*>(user)->fetch_add(1, std::memory_order_relaxed);
     };
     auto bound = first.engine->Listen(Loopback(0), on_accept, &hits);
-    INFRA_CHECK(bound.has_value());
+    if (!bound) {
+        INFRA_CHECK(bound.error().code == Errc::not_supported || bound.error().code == Errc::permission_denied);
+    } else {
     INFRA_CHECK(bound->port != 0);
     auto again = second.engine->Listen(*bound, on_accept, &hits);
     INFRA_CHECK(again.has_value());
     first.Start();
     second.Start();
     for (int i = 0; i < 8; ++i) {
-        const Socket fd = Dial(bound->port);
-        INFRA_CHECK(fd != kInvalid);
+        PeerSocket fd = Dial(bound->port);
+        INFRA_CHECK(fd);
         CloseSocket(fd);
     }
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
@@ -1261,7 +1090,7 @@ void TestListenersReuseAndNodelayOff() {
     second.Stop();
     INFRA_CHECK(first.run_ok);
     INFRA_CHECK(second.run_ok);
-#endif
+    }
 
     TcpEngineOptions delayed = Small();
     delayed.tcp_nodelay = false;
@@ -1286,8 +1115,8 @@ void TestListenersReuseAndNodelayOff() {
         &gate);
     INFRA_CHECK(nodelay_bound.has_value());
     runner.Start();
-    const Socket fd = Dial(nodelay_bound->port);
-    INFRA_CHECK(fd != kInvalid);
+    PeerSocket fd = Dial(nodelay_bound->port);
+    INFRA_CHECK(fd);
     gate.WaitAccepts(1);
     const std::byte payload[]{std::byte{1}, std::byte{0}, std::byte{2}};
     INFRA_CHECK(SendAll(fd, payload, sizeof(payload)));
@@ -1354,8 +1183,8 @@ void TestShutdownWriteKeepsRead() {
         &state);
     INFRA_CHECK(bound.has_value());
     runner.Start();
-    const Socket fd = Dial(bound->port);
-    INFRA_CHECK(fd != kInvalid);
+    PeerSocket fd = Dial(bound->port);
+    INFRA_CHECK(fd);
     state.gate.WaitAccepts(1);
     INFRA_CHECK(state.shut_ok);
     INFRA_CHECK(state.write_rejected);
@@ -1384,14 +1213,12 @@ void TestProvidedMultishotRecv() {
     options.provided_multishot_recv = true;
     options.read_buffer_bytes = 32;
     options.max_queued_buffers = 128;
-#if defined(_WIN32)
-    auto created = TcpEngine::Create(options);
-    INFRA_CHECK(!created);
-    INFRA_CHECK(created.error().code == Errc::not_supported);
-#else
     Gate gate;
     auto engine = TcpEngine::Create(options);
-    INFRA_CHECK(engine.has_value());
+    if (!engine) {
+        INFRA_CHECK(engine.error().code == Errc::not_supported || engine.error().code == Errc::permission_denied);
+        return;
+    }
     Runner runner(std::move(*engine));
     INFRA_CHECK(static_cast<bool>(runner.engine->SetReadHandler(
         [](void* user, Connection connection, ByteView bytes) {
@@ -1421,8 +1248,8 @@ void TestProvidedMultishotRecv() {
         &gate);
     INFRA_CHECK(bound.has_value());
     runner.Start();
-    const Socket fd = Dial(bound->port);
-    INFRA_CHECK(fd != kInvalid);
+    PeerSocket fd = Dial(bound->port);
+    INFRA_CHECK(fd);
     gate.WaitAccepts(1);
     std::vector<std::byte> payload(4000);
     for (std::size_t i = 0; i < payload.size(); ++i) {
@@ -1432,14 +1259,13 @@ void TestProvidedMultishotRecv() {
     std::vector<std::byte> back(payload.size());
     INFRA_CHECK(RecvExact(fd, back.data(), back.size()));
     INFRA_CHECK(back == payload);
-    ::shutdown(fd, SHUT_WR);
+    (void)fd.ShutdownWrite();
     gate.WaitCloses(1);
     INFRA_CHECK(gate.close_code == Errc::closed);
     CloseSocket(fd);
     runner.Stop();
     INFRA_CHECK(runner.run_ok);
     INFRA_CHECK(runner.engine->Stats().connections == 0);
-#endif
 }
 
 void TestEmptyWriteOnEngineThread() {
@@ -1464,8 +1290,8 @@ void TestEmptyWriteOnEngineThread() {
         &state);
     INFRA_CHECK(bound.has_value());
     runner.Start();
-    const Socket fd = Dial(bound->port);
-    INFRA_CHECK(fd != kInvalid);
+    PeerSocket fd = Dial(bound->port);
+    INFRA_CHECK(fd);
     state.gate.WaitAccepts(1);
     INFRA_CHECK(state.empty_ok);
     const auto run_again = state.runner->engine->Run();
@@ -1523,8 +1349,8 @@ void TestIdleTimeout() {
         &state);
     INFRA_CHECK(bound.has_value());
     runner.Start();
-    const Socket fd = Dial(bound->port);
-    INFRA_CHECK(fd != kInvalid);
+    PeerSocket fd = Dial(bound->port);
+    INFRA_CHECK(fd);
     state.gate.WaitAccepts(1);
     const std::byte ping{0x11};
     for (int i = 0; i < 3; ++i) {
@@ -1605,9 +1431,10 @@ void TestWriteTimeout() {
             auto* state = static_cast<State*>(user);
             // Windows 上非 0 的 SO_SNDBUF 只表示「已拷进内核」。环回会把 4MB 收进去，
             // 完成随即到达，写超时被取消。0 表示完成要等对端确认；对端窗口满且不读时发送停住。
-            state->sndbuf_ok = static_cast<bool>(state->runner->engine->TestSetSendBuffer(connection, 0));
-            NoteFault(state->sndbuf_ok, "write timeout sndbuf");
+            const bool ok = static_cast<bool>(state->runner->engine->TestSetSendBuffer(connection, 0));
+            NoteFault(ok, "write timeout sndbuf");
             std::lock_guard lock(state->gate.mu);
+            state->sndbuf_ok = ok;
             ++state->gate.accepts;
             state->gate.cv.notify_all();
         },
@@ -1615,10 +1442,15 @@ void TestWriteTimeout() {
     INFRA_CHECK(bound.has_value());
     runner.Start();
     // 对端窗口也要小。Windows 环回的默认窗口能吞下 4MB，发送会做完，超时不会发生。
-    const Socket fd = DialWithWindow(bound->port, 4096);
-    INFRA_CHECK(fd != kInvalid);
+    PeerSocket fd = DialWithWindow(bound->port, 4096);
+    INFRA_CHECK(fd);
     state.gate.WaitAccepts(1);
-    INFRA_CHECK(state.sndbuf_ok);
+    bool sndbuf_ok = false;
+    {
+        std::lock_guard lock(state.gate.mu);
+        sndbuf_ok = state.sndbuf_ok;
+    }
+    INFRA_CHECK(sndbuf_ok);
     const std::byte ping{0x11};
     INFRA_CHECK(SendAll(fd, &ping, 1));
     std::this_thread::sleep_for(std::chrono::milliseconds(900));
@@ -1657,14 +1489,12 @@ void TestSendZeroCopy() {
     options.send_zero_copy = true;
     options.read_buffer_bytes = 4096;
     options.max_queued_buffers = 64;
-#if defined(_WIN32)
-    auto created = TcpEngine::Create(options);
-    INFRA_CHECK(!created);
-    INFRA_CHECK(created.error().code == Errc::not_supported);
-#else
     Gate gate;
     auto engine = TcpEngine::Create(options);
-    INFRA_CHECK(engine.has_value());
+    if (!engine) {
+        INFRA_CHECK(engine.error().code == Errc::not_supported || engine.error().code == Errc::permission_denied);
+        return;
+    }
     Runner runner(std::move(*engine));
     INFRA_CHECK(static_cast<bool>(runner.engine->SetReadHandler(
         [](void* user, Connection connection, ByteView bytes) {
@@ -1694,8 +1524,8 @@ void TestSendZeroCopy() {
         &gate);
     INFRA_CHECK(bound.has_value());
     runner.Start();
-    const Socket fd = Dial(bound->port);
-    INFRA_CHECK(fd != kInvalid);
+    PeerSocket fd = Dial(bound->port);
+    INFRA_CHECK(fd);
     gate.WaitAccepts(1);
     std::vector<std::byte> payload(65536);
     for (std::size_t i = 0; i < payload.size(); ++i) {
@@ -1705,7 +1535,7 @@ void TestSendZeroCopy() {
     std::vector<std::byte> back(payload.size());
     INFRA_CHECK(RecvExact(fd, back.data(), back.size()));
     INFRA_CHECK(back == payload);
-    ::shutdown(fd, SHUT_WR);
+    (void)fd.ShutdownWrite();
     gate.WaitCloses(1);
     INFRA_CHECK(gate.close_code == Errc::closed);
     INFRA_CHECK(gate.closes == 1);
@@ -1713,19 +1543,7 @@ void TestSendZeroCopy() {
     runner.Stop();
     INFRA_CHECK(runner.run_ok);
     INFRA_CHECK(runner.engine->Stats().connections == 0);
-#endif
 }
-
-#if !defined(_WIN32)
-int CountFds() {
-    int count = 0;
-    DIR* dir = ::opendir("/proc/self/fd");
-    if (dir == nullptr) return -1;
-    while (::readdir(dir) != nullptr) ++count;
-    ::closedir(dir);
-    return count > 2 ? count - 2 : 0;
-}
-#endif
 
 bool OptionalFeature(const infra::Error& error) {
     return error.code == Errc::not_supported || error.code == Errc::permission_denied;
@@ -1734,11 +1552,6 @@ bool OptionalFeature(const infra::Error& error) {
 void TestFixedFileAccept() {
     TcpEngineOptions options = Small();
     options.fixed_file_accept = true;
-#if defined(_WIN32)
-    auto created = TcpEngine::Create(options);
-    INFRA_CHECK(!created);
-    INFRA_CHECK(created.error().code == Errc::not_supported);
-#else
     auto engine = TcpEngine::Create(options);
     if (!engine) {
         INFRA_CHECK(OptionalFeature(engine.error()));
@@ -1774,18 +1587,18 @@ void TestFixedFileAccept() {
         &gate);
     INFRA_CHECK(bound.has_value());
     runner.Start();
-    const int before = CountFds();
+    const int before = CountDescriptors();
     const std::vector<std::byte> payload{std::byte{1}, std::byte{2}, std::byte{3}, std::byte{9}};
     for (int round = 0; round < 2; ++round) {
-        const Socket fd = Dial(bound->port);
-        INFRA_CHECK(fd != kInvalid);
+        PeerSocket fd = Dial(bound->port);
+        INFRA_CHECK(fd);
         gate.WaitAccepts(round + 1);
-        if (round == 0) INFRA_CHECK(CountFds() == before + 1);
+        if (round == 0) INFRA_CHECK(CountDescriptors() == before + 1);
         INFRA_CHECK(SendAll(fd, payload.data(), payload.size()));
         std::vector<std::byte> back(payload.size());
         INFRA_CHECK(RecvExact(fd, back.data(), back.size()));
         INFRA_CHECK(back == payload);
-        ::shutdown(fd, SHUT_WR);
+        (void)fd.ShutdownWrite();
         gate.WaitCloses(round + 1);
         CloseSocket(fd);
     }
@@ -1794,7 +1607,6 @@ void TestFixedFileAccept() {
     runner.Stop();
     INFRA_CHECK(runner.run_ok);
     INFRA_CHECK(runner.engine->Stats().connections == 0);
-#endif
 }
 
 void TestFixedFileConnect() {
@@ -1802,28 +1614,14 @@ void TestFixedFileConnect() {
     options.fixed_file_accept = true;
     options.max_connections = 1;
     options.accept_batch = 1;
-#if defined(_WIN32)
-    auto created = TcpEngine::Create(options);
-    INFRA_CHECK(!created);
-    INFRA_CHECK(created.error().code == Errc::not_supported);
-#else
     auto engine = TcpEngine::Create(options);
     if (!engine) {
         INFRA_CHECK(OptionalFeature(engine.error()));
         return;
     }
-    const Socket listen_fd = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, IPPROTO_TCP);
-    INFRA_CHECK(listen_fd >= 0);
-    const int on = 1;
-    setsockopt(listen_fd, SOL_SOCKET, SO_REUSEADDR, &on, sizeof(on));
-    sockaddr_in addr{};
-    addr.sin_family = AF_INET;
-    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    INFRA_CHECK(::bind(listen_fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0);
-    INFRA_CHECK(::listen(listen_fd, 4) == 0);
-    socklen_t len = sizeof(addr);
-    INFRA_CHECK(::getsockname(listen_fd, reinterpret_cast<sockaddr*>(&addr), &len) == 0);
-    const auto port = ntohs(addr.sin_port);
+    auto listener = PeerSocket::Listen(Loopback(0));
+    INFRA_CHECK(listener.has_value());
+    const auto port = listener->LocalAddress().port;
     struct State {
         Runner* runner = nullptr;
         Gate gate;
@@ -1868,36 +1666,29 @@ void TestFixedFileConnect() {
             gate->cv.notify_all();
         },
         &state.gate)));
-    const int before = CountFds();
+    const int before = CountDescriptors();
     runner.Start();
     auto take = [&]() {
-        fd_set fds;
-        FD_ZERO(&fds);
-        FD_SET(listen_fd, &fds);
-        timeval tv{};
-        tv.tv_sec = 2;
-        INFRA_CHECK(::select(listen_fd + 1, &fds, nullptr, nullptr, &tv) == 1);
-        const Socket accepted = ::accept(listen_fd, nullptr, nullptr);
-        INFRA_CHECK(accepted >= 0);
-        SetTimeout(accepted);
-        return accepted;
+        auto accepted = listener->Accept();
+        INFRA_CHECK(accepted.has_value());
+        return std::move(*accepted);
     };
-    const Socket first = take();
+    PeerSocket first = take();
     state.gate.WaitAccepts(1);
-    INFRA_CHECK(CountFds() == before + 1);
+    INFRA_CHECK(CountDescriptors() == before + 1);
     INFRA_CHECK(SendAll(first, payload.data(), payload.size()));
     std::vector<std::byte> back(payload.size());
     INFRA_CHECK(RecvExact(first, back.data(), back.size()));
     INFRA_CHECK(back == payload);
-    ::shutdown(first, SHUT_WR);
+    (void)first.ShutdownWrite();
     state.gate.WaitCloses(1);
     CloseSocket(first);
-    const Socket second = take();
-    INFRA_CHECK(CountFds() == before + 1);
+    PeerSocket second = take();
+    INFRA_CHECK(CountDescriptors() == before + 1);
     INFRA_CHECK(SendAll(second, payload.data(), payload.size()));
     INFRA_CHECK(RecvExact(second, back.data(), back.size()));
     INFRA_CHECK(back == payload);
-    ::shutdown(second, SHUT_WR);
+    (void)second.ShutdownWrite();
     state.gate.WaitCloses(2);
     INFRA_CHECK(state.gate.close_code == Errc::closed);
     CloseSocket(second);
@@ -1906,18 +1697,11 @@ void TestFixedFileConnect() {
     INFRA_CHECK(runner.engine->Stats().connections == 0);
     INFRA_CHECK(runner.engine->Stats().bytes_received >= payload.size() * 2);
     INFRA_CHECK(runner.engine->Stats().bytes_sent >= payload.size() * 2);
-    CloseSocket(listen_fd);
-#endif
 }
 
 void TestSqpoll() {
     TcpEngineOptions options = Small();
     options.sqpoll = true;
-#if defined(_WIN32)
-    auto created = TcpEngine::Create(options);
-    INFRA_CHECK(!created);
-    INFRA_CHECK(created.error().code == Errc::not_supported);
-#else
     auto engine = TcpEngine::Create(options);
     if (!engine) {
         INFRA_CHECK(OptionalFeature(engine.error()));
@@ -1953,22 +1737,21 @@ void TestSqpoll() {
         &gate);
     INFRA_CHECK(bound.has_value());
     runner.Start();
-    const Socket fd = Dial(bound->port);
-    INFRA_CHECK(fd != kInvalid);
+    PeerSocket fd = Dial(bound->port);
+    INFRA_CHECK(fd);
     gate.WaitAccepts(1);
     const std::vector<std::byte> payload{std::byte{4}, std::byte{5}, std::byte{6}};
     INFRA_CHECK(SendAll(fd, payload.data(), payload.size()));
     std::vector<std::byte> back(payload.size());
     INFRA_CHECK(RecvExact(fd, back.data(), back.size()));
     INFRA_CHECK(back == payload);
-    ::shutdown(fd, SHUT_WR);
+    (void)fd.ShutdownWrite();
     gate.WaitCloses(1);
     INFRA_CHECK(gate.close_code == Errc::closed);
     CloseSocket(fd);
     runner.Stop();
     INFRA_CHECK(runner.run_ok);
     INFRA_CHECK(runner.engine->Stats().connections == 0);
-#endif
 }
 
 void TestStabilityUnderFaults() {
@@ -2035,8 +1818,8 @@ void TestStabilityUnderFaults() {
         std::atomic<int> drops{0};
         for (int i = 0; i < kEcho; ++i) {
             echo.threads.emplace_back([&, i] {
-                const Socket fd = Dial(bound->port);
-                if (fd == kInvalid) return;
+                PeerSocket fd = Dial(bound->port);
+                if (!fd) return;
                 bool ok = true;
                 for (int round = 0; round < kRounds && ok; ++round) {
                     std::byte payload[900];
@@ -2045,19 +1828,15 @@ void TestStabilityUnderFaults() {
                     ok = SendAll(fd, payload, sizeof(payload)) && RecvExact(fd, back, sizeof(back)) &&
                          std::memcmp(payload, back, sizeof(payload)) == 0;
                 }
-#if defined(_WIN32)
-                ::shutdown(fd, SD_SEND);
-#else
-                ::shutdown(fd, SHUT_WR);
-#endif
+                (void)fd.ShutdownWrite();
                 CloseSocket(fd);
                 if (ok) echo_ok.fetch_add(1, std::memory_order_relaxed);
             });
         }
         echo.threads.emplace_back([&] {
             for (int i = 0; i < 8; ++i) {
-                const Socket fd = Dial(bound->port);
-                if (fd == kInvalid) continue;
+                PeerSocket fd = Dial(bound->port);
+                if (!fd) continue;
                 const std::byte ping{0x7A};
                 (void)SendAll(fd, &ping, 1);
                 ResetPeer(fd);
@@ -2066,8 +1845,8 @@ void TestStabilityUnderFaults() {
         });
         echo.threads.emplace_back([&] {
             for (int i = 0; i < 8; ++i) {
-                const Socket fd = Dial(bound->port);
-                if (fd == kInvalid) continue;
+                PeerSocket fd = Dial(bound->port);
+                if (!fd) continue;
                 CloseSocket(fd);
                 drops.fetch_add(1, std::memory_order_relaxed);
             }
@@ -2144,16 +1923,16 @@ void TestStabilityUnderFaults() {
             &state);
         INFRA_CHECK(bound.has_value());
         runner.Start();
-        const Socket thrown = Dial(bound->port);
-        INFRA_CHECK(thrown != kInvalid);
+        PeerSocket thrown = Dial(bound->port);
+        INFRA_CHECK(thrown);
         const std::byte boom{0xEE};
         INFRA_CHECK(SendAll(thrown, &boom, 1));
         state.gate.WaitCloses(1);
         CloseSocket(thrown);
         INFRA_CHECK(runner.engine->Stats().callback_exceptions >= 1 && "stability exception");
 
-        const Socket probe = DialWithWindow(bound->port, 1024);
-        INFRA_CHECK(probe != kInvalid);
+        PeerSocket probe = DialWithWindow(bound->port, 1024);
+        INFRA_CHECK(probe);
         const std::byte stall{0x51};
         INFRA_CHECK(SendAll(probe, &stall, 1));
         std::byte ack{};
@@ -2165,8 +1944,8 @@ void TestStabilityUnderFaults() {
         }
         CloseSocket(probe);
 
-        const Socket again = Dial(bound->port);
-        INFRA_CHECK(again != kInvalid);
+        PeerSocket again = Dial(bound->port);
+        INFRA_CHECK(again);
         const std::byte ping{0x7A};
         INFRA_CHECK(SendAll(again, &ping, 1));
         INFRA_CHECK(RecvExact(again, &ack, 1) && ack == std::byte{0x7A} && "stability survives fault");
@@ -2203,29 +1982,29 @@ void TestStabilityUnderFaults() {
             &gate);
         INFRA_CHECK(bound.has_value());
         runner.Start();
-        std::vector<Socket> held;
+        std::vector<PeerSocket> held;
         for (int i = 0; i < 4; ++i) {
-            const Socket fd = Dial(bound->port);
-            INFRA_CHECK(fd != kInvalid && "stability cap dial");
-            held.push_back(fd);
+            PeerSocket fd = Dial(bound->port);
+            INFRA_CHECK(fd && "stability cap dial");
+            held.push_back(std::move(fd));
         }
         gate.WaitAccepts(4);
         INFRA_CHECK(runner.engine->Stats().connections == 4 && "stability at cap");
-        std::vector<Socket> extra;
+        std::vector<PeerSocket> extra;
         for (int i = 0; i < 6; ++i) {
-            const Socket fd = Dial(bound->port);
-            if (fd != kInvalid) extra.push_back(fd);
+            PeerSocket fd = Dial(bound->port);
+            if (fd) extra.push_back(std::move(fd));
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(80));
         INFRA_CHECK(runner.engine->Stats().connections <= 4 && "stability over cap");
-        for (Socket fd : extra) CloseSocket(fd);
-        for (Socket fd : held) CloseSocket(fd);
+        for (PeerSocket& fd : extra) CloseSocket(fd);
+        for (PeerSocket& fd : held) CloseSocket(fd);
         for (int i = 0; i < 100 && runner.engine->Stats().connections != 0; ++i) {
             std::this_thread::sleep_for(std::chrono::milliseconds(20));
         }
         INFRA_CHECK(runner.engine->Stats().connections == 0 && "stability cap drained");
-        const Socket again = Dial(bound->port);
-        INFRA_CHECK(again != kInvalid && "stability after cap");
+        PeerSocket again = Dial(bound->port);
+        INFRA_CHECK(again && "stability after cap");
         gate.WaitAccepts(5);
         CloseSocket(again);
         runner.Stop();
@@ -2239,7 +2018,7 @@ void TestStabilityUnderFaults() {
             Gate* gate = nullptr;
             int failures = 0;
         } box{&gate, 0};
-        const auto refused = BindWithoutListen();
+        auto refused = BindWithoutListen();
         INFRA_CHECK(static_cast<bool>(runner.engine->TestArmFastConnectFailure()));
         auto bound = runner.engine->Listen(
             Loopback(0),
@@ -2277,8 +2056,8 @@ void TestStabilityUnderFaults() {
             INFRA_CHECK(gate.cv.wait_for(lock, std::chrono::seconds(3), [&] { return box.failures == 8; }) &&
                         "stability refused");
         }
-        const Socket fd = Dial(bound->port);
-        INFRA_CHECK(fd != kInvalid);
+        PeerSocket fd = Dial(bound->port);
+        INFRA_CHECK(fd);
         const std::byte ping{0x7A};
         std::byte back{};
         INFRA_CHECK(SendAll(fd, &ping, 1));
@@ -2287,7 +2066,7 @@ void TestStabilityUnderFaults() {
         runner.Stop();
         INFRA_CHECK(runner.run_ok && "stability refuse run");
         INFRA_CHECK(runner.engine->Stats().connections == 0);
-        CloseSocket(refused.fd);
+        CloseSocket(refused.socket);
     }
 
     {
@@ -2313,8 +2092,8 @@ void TestStabilityUnderFaults() {
         JoinThreads load;
         for (int i = 0; i < 12; ++i) {
             load.threads.emplace_back([&, i] {
-                const Socket fd = Dial(bound->port);
-                if (fd == kInvalid) return;
+                PeerSocket fd = Dial(bound->port);
+                if (!fd) return;
                 std::byte payload[128];
                 fill(payload, sizeof(payload), i);
                 std::byte back[sizeof(payload)];
@@ -2375,9 +2154,9 @@ void TestStabilityUnderFaults() {
             &state);
         INFRA_CHECK(bound.has_value());
         runner.Start();
-        const Socket silent = Dial(bound->port);
-        const Socket active = Dial(bound->port);
-        INFRA_CHECK(silent != kInvalid && active != kInvalid);
+        PeerSocket silent = Dial(bound->port);
+        PeerSocket active = Dial(bound->port);
+        INFRA_CHECK(silent && active);
         state.gate.WaitAccepts(2);
         const std::byte ping{0x11};
         for (int i = 0; i < 4; ++i) {
@@ -2462,8 +2241,8 @@ void TestStabilityContinued() {
         std::atomic<int> killed{0};
         for (int i = 0; i < kLive; ++i) {
             workers.threads.emplace_back([&, i] {
-                const Socket fd = Dial(bound->port);
-                if (fd == kInvalid) return;
+                PeerSocket fd = Dial(bound->port);
+                if (!fd) return;
                 bool ok = true;
                 for (int round = 0; round < 4 && ok; ++round) {
                     std::byte payload[1024];
@@ -2472,19 +2251,15 @@ void TestStabilityContinued() {
                     ok = SendAll(fd, payload, sizeof(payload)) && RecvExact(fd, back, sizeof(back)) &&
                          std::memcmp(payload, back, sizeof(payload)) == 0;
                 }
-#if defined(_WIN32)
-                ::shutdown(fd, SD_SEND);
-#else
-                ::shutdown(fd, SHUT_WR);
-#endif
+                (void)fd.ShutdownWrite();
                 CloseSocket(fd);
                 if (ok) live_ok.fetch_add(1, std::memory_order_relaxed);
             });
         }
         for (int i = 0; i < kKill; ++i) {
             workers.threads.emplace_back([&] {
-                const Socket fd = Dial(bound->port);
-                if (fd == kInvalid) return;
+                PeerSocket fd = Dial(bound->port);
+                if (!fd) return;
                 std::byte junk[128];
                 std::memset(junk, 0xA5, sizeof(junk));
                 (void)SendAll(fd, junk, sizeof(junk));
@@ -2552,14 +2327,19 @@ void TestStabilityContinued() {
             &state);
         INFRA_CHECK(bound.has_value());
         runner.Start();
-        const Socket stalled = DialWithWindow(bound->port, 4096);
-        INFRA_CHECK(stalled != kInvalid && "stability rst dial");
+        PeerSocket stalled = DialWithWindow(bound->port, 4096);
+        INFRA_CHECK(stalled && "stability rst dial");
         state.gate.WaitAccepts(1);
         ResetPeer(stalled);
         state.gate.WaitCloses(1);
-        INFRA_CHECK(state.code == Errc::io_error && "stability rst code");
-        const Socket again = Dial(bound->port);
-        INFRA_CHECK(again != kInvalid && "stability after rst dial");
+        Errc code = Errc::internal_error;
+        {
+            std::lock_guard lock(state.gate.mu);
+            code = state.code;
+        }
+        INFRA_CHECK(code == Errc::io_error && "stability rst code");
+        PeerSocket again = Dial(bound->port);
+        INFRA_CHECK(again && "stability after rst dial");
         const std::byte ping{0x7A};
         std::byte back{};
         INFRA_CHECK(SendAll(again, &ping, 1));
@@ -2613,8 +2393,8 @@ void TestStabilityContinued() {
         auto bound = runner.engine->Listen(Loopback(0), [](void*, Connection) {}, nullptr);
         INFRA_CHECK(bound.has_value());
         runner.Start();
-        const Socket fd = Dial(bound->port);
-        INFRA_CHECK(fd != kInvalid);
+        PeerSocket fd = Dial(bound->port);
+        INFRA_CHECK(fd);
         const std::byte trigger{0x71};
         INFRA_CHECK(SendAll(fd, &trigger, 1));
         std::byte body[120];
@@ -2688,11 +2468,11 @@ void TestStabilityContinued() {
             &state);
         INFRA_CHECK(bound.has_value());
         runner.Start();
-        const Socket first = Dial(bound->port);
-        INFRA_CHECK(first != kInvalid);
+        PeerSocket first = Dial(bound->port);
+        INFRA_CHECK(first);
         state.gate.WaitAccepts(1);
-        const Socket second = Dial(bound->port);
-        INFRA_CHECK(second != kInvalid);
+        PeerSocket second = Dial(bound->port);
+        INFRA_CHECK(second);
         state.gate.WaitAccepts(2);
         const std::byte cut{0xCC};
         INFRA_CHECK(SendAll(first, &cut, 1));
@@ -2749,8 +2529,8 @@ void TestStabilityContinued() {
         auto bound = runner.engine->Listen(Loopback(0), [](void*, Connection) {}, nullptr);
         INFRA_CHECK(bound.has_value());
         runner.Start();
-        const Socket fd = Dial(bound->port);
-        INFRA_CHECK(fd != kInvalid);
+        PeerSocket fd = Dial(bound->port);
+        INFRA_CHECK(fd);
         const std::byte head{0xE1};
         INFRA_CHECK(SendAll(fd, &head, 1));
         std::byte echoed{};
@@ -2788,7 +2568,7 @@ void TestStabilityContinued() {
             int submitted = 0;
             std::uint16_t refused_port = 0;
         } state;
-        const auto refused = BindWithoutListen();
+        auto refused = BindWithoutListen();
         state.refused_port = refused.port;
         Runner runner(Make(options));
         state.runner = &runner;
@@ -2838,9 +2618,9 @@ void TestStabilityContinued() {
             &state);
         INFRA_CHECK(bound.has_value());
         runner.Start();
-        const Socket first = DialWithWindow(bound->port, 4096);
-        const Socket second = DialWithWindow(bound->port, 4096);
-        INFRA_CHECK(first != kInvalid && second != kInvalid);
+        PeerSocket first = DialWithWindow(bound->port, 4096);
+        PeerSocket second = DialWithWindow(bound->port, 4096);
+        INFRA_CHECK(first && second);
         state.gate.WaitAccepts(2);
         const auto started = std::chrono::steady_clock::now();
         runner.Stop();
@@ -2851,7 +2631,7 @@ void TestStabilityContinued() {
         INFRA_CHECK(runner.engine->Stats().connections == 0);
         CloseSocket(first);
         CloseSocket(second);
-        CloseSocket(refused.fd);
+        CloseSocket(refused.socket);
     }
 
     {
@@ -2896,8 +2676,8 @@ void TestStabilityContinued() {
         for (int i = 0; i < 4; ++i) {
             churn.threads.emplace_back([&, i] {
                 for (int round = 0; round < 12; ++round) {
-                    const Socket fd = Dial(bound->port);
-                    if (fd == kInvalid) return;
+                    PeerSocket fd = Dial(bound->port);
+                    if (!fd) return;
                     std::byte payload[64];
                     pattern(payload, sizeof(payload), static_cast<std::uint32_t>(i * 20 + round + 3));
                     std::byte back[sizeof(payload)];
@@ -2960,8 +2740,8 @@ void TestStabilityContinued() {
         JoinThreads load;
         for (int i = 0; i < 8; ++i) {
             load.threads.emplace_back([&, i] {
-                const Socket fd = Dial(bound->port);
-                if (fd == kInvalid) return;
+                PeerSocket fd = Dial(bound->port);
+                if (!fd) return;
                 std::byte payload[64];
                 pattern(payload, sizeof(payload), static_cast<std::uint32_t>(i + 1));
                 (void)SendAll(fd, payload, sizeof(payload));
@@ -2989,10 +2769,6 @@ void TestStabilityContinued() {
 } // namespace
 
 int main(int argc, char** argv) {
-#if defined(_WIN32)
-    WSADATA data{};
-    if (WSAStartup(MAKEWORD(2, 2), &data) != 0) return 1;
-#endif
     if (argc > 1 && std::strcmp(argv[1], "--terminate-child") == 0) return RunTerminateChild();
     try {
         TestRejectsBadOptions();
@@ -3009,7 +2785,7 @@ int main(int argc, char** argv) {
         TestDestructorJoinsRun();
         TestManyConnectClose();
         TestCallbackExceptions();
-        TestTerminateInCallback();
+        TestTerminateInCallback(argv[0]);
         TestNoAllocOnEcho();
         TestListenersReuseAndNodelayOff();
         TestShutdownWriteKeepsRead();

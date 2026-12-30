@@ -38,6 +38,8 @@
 - 关闭路径在 ASan 下不出现释放后使用。
 - Linux 与 Windows 的公开行为和错误类别一致。零拷贝和 multishot receive 不是 Windows 的公开行为。
 
+调用方、测试和基准还要用一个阻塞对端。这是 `PeerSocket`，外加 `ProcessHandleCount` 和 `SampleProcess`。它不进入引擎线程，也不提交 io_uring 或 IOCP。句柄是实现里的 `intptr_t`。半关闭、复位、轮询、描述符计数和 Winsock 初始化分别写在 `peer_socket_posix.cpp` 与 `peer_socket_windows.cpp`，构建系统只编译其中一个。公开头、测试、浸泡和基准不写平台 `#ifdef`，也不出现 `SOCKET`、`closesocket`、`SHUT_WR` 或 `SD_SEND`。平台没有的能力用 `not_supported` 或 `permission_denied` 表示，调用方按 `Errc` 分支，不按操作系统分支。
+
 ## 4. 非目标
 
 以下各项不在 `infra.net` 内，也不通过扩展 `NativeAsyncIoService` 曲线实现：
@@ -263,7 +265,7 @@
 | T11 | 其他线程调用 `Listen` 或 `Write` | 在 `Run` 已经开始派发之后返回 `busy`，连接状态不变 |
 | T12 | 其他线程 `Stop` | `Run` 在 5 秒内返回。空闲引擎也必须返回。已在栈上的回调仍可 `Close` |
 | T13 | 析构时另一个线程正在 `Run` | 5 秒内返回，ASan 干净 |
-| T14 | 连续 1000 次连接并关闭 | 引擎连接数为 0；Linux 上 `/proc/self/fd` 回到基线 |
+| T14 | 连续 1000 次连接并关闭 | 引擎连接数为 0；进程描述符或句柄数回到基线 |
 | T15 | 读回调抛出异常 | `Run` 不结束；该连接关闭；监听器仍接受新连接 |
 | T16 | `Stop` 发生在 `Run` 之前 | 随后的 `Run` 返回，不丢失这次唤醒 |
 | T17 | 回调中销毁引擎 | 进程因 `std::terminate` 结束。不要求这条路径在 ASan 下「干净通过」 |
@@ -295,7 +297,7 @@
 
 单独基准，21 轮。输出中位数、最近秩 P95、P99、次/秒、MiB/秒、进程 CPU 时间除以墙钟，以及接收字节的 XXH64。XXH64 必须等于发送载荷的 XXH64。比对和哈希在计时之外。CI 只要求矩阵行存在、数值为正、哈希一致。这与现有 P9 基准约定相同。
 
-同一进程内用单线程阻塞 `send`/`recv` 回环做对照，载荷相同。64 KiB 那一行要记两遍：默认 `TCP_NODELAY` 开启，以及显式关闭。Nagle 和延迟 ACK 会改变大块吞吐，不能只用开启的一行去解释引擎比原始回环慢。
+同一进程内用 `PeerSocket` 的单线程阻塞收发做对照，载荷相同。64 KiB 那一行要记两遍：默认 `TCP_NODELAY` 开启，以及显式关闭。Nagle 和延迟 ACK 会改变大块吞吐，不能只用开启的一行去解释引擎比原始回环慢。
 
 | 负载 | 记录 |
 |---|---|
@@ -317,7 +319,7 @@
 3. TSan 下 `Stop` 与 `Run` 没有数据竞争。
 4. 第 11.1 节的结构不变量有测试，分配计数和在途计数使用测试钩子。
 5. 第 11.2 节的基准能产出规定列，包含 Nagle 开关的 64 KiB 两行，并且不引入绝对阈值。
-6. 公开头文件进入 API 清单；Windows 构建不引用 Linux 专有类型。
+6. 公开头文件进入 API 清单；公开头、测试、浸泡和基准不引用平台套接字类型，也不用 `#ifdef` 区分 Linux 与 Windows。引擎实现仍按平台翻译，能力不存在时返回 `not_supported` 或 `permission_denied`。
 7. 没有修改 `NativeAsyncIoService` 的现有签名和所有权。
 
 ## 13. 审阅后的决定
