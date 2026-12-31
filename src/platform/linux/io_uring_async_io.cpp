@@ -13,8 +13,10 @@
 // 平台边界: 仅 Linux；Windows 对应实现位于 iocp_async_io.cpp。
 // ============================================================================
 
+#include "append_cursor.hpp"
 #include "native_async_io_backend.hpp"
 #include "open_failure_injection.hpp"
+#include "posix_error.hpp"
 
 #include <liburing.h>
 
@@ -49,18 +51,7 @@ namespace infra::io::detail {
 namespace {
 
 Errc MapErrno(int value) noexcept {
-    if (value == ENOENT || value == ENOTDIR) return Errc::not_found;
-    if (value == EACCES || value == EPERM) return Errc::permission_denied;
-    if (value == EEXIST) return Errc::already_exists;
-    if (value == ECANCELED) return Errc::cancelled;
-#ifdef EOPNOTSUPP
-    if (value == EOPNOTSUPP) return Errc::not_supported;
-#endif
-#ifdef ENOTSUP
-    if (value == ENOTSUP) return Errc::not_supported;
-#endif
-    if (value == EINVAL || value == EOVERFLOW) return Errc::out_of_range;
-    return Errc::io_error;
+    return MapErrnoToErrc(value);
 }
 
 std::unexpected<Error> LinuxError(const char* operation, int value) {
@@ -260,30 +251,13 @@ public:
     // 完成后若游标仍停在这次预留的末尾，收回未提交的尾部。已经再向前预留的不动。
     void ReleasePositionedTail(std::uint64_t reserved_end,
                                std::uint64_t committed_end) noexcept {
-        if (committed_end > reserved_end) return;
-        auto current = append_offset_.load(std::memory_order_relaxed);
-        while (current == reserved_end && committed_end < current) {
-            if (append_offset_.compare_exchange_weak(
-                    current, committed_end, std::memory_order_release,
-                    std::memory_order_relaxed))
-                return;
-        }
+        ReclaimTail(append_offset_, reserved_end, committed_end);
     }
     [[nodiscard]] int Descriptor() const noexcept { return descriptor_; }
     [[nodiscard]] int FixedSlot() const noexcept { return fixed_slot_; }
     [[nodiscard]] std::mutex& AppendMutex() noexcept { return append_mutex_; }
 
 private:
-    // 并发完成可能乱序到达，文件长度只能单调增加，不能被较早/较小的完成覆盖。
-    // CAS 循环以 release 发布新上界；读取方使用 acquire 观察更新后的 Size/AppendOffset。
-    static void AdvanceMaximum(
-        std::atomic<std::uint64_t>& target, std::uint64_t candidate) noexcept {
-        auto current = target.load(std::memory_order_relaxed);
-        while (current < candidate &&
-               !target.compare_exchange_weak(current, candidate,
-                   std::memory_order_release, std::memory_order_relaxed)) {}
-    }
-
 private:
     int descriptor_{-1};
     std::atomic<std::uint64_t> size_{0};

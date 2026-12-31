@@ -148,7 +148,8 @@ set_target_properties(infra_net PROPERTIES EXPORT_NAME net)
 target_include_directories(infra_net PUBLIC
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
     $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>)
-target_link_libraries(infra_net PUBLIC infra::core Threads::Threads)
+target_link_libraries(infra_net PUBLIC infra::core Threads::Threads
+    PRIVATE infra::time infra::observability)
 if(WIN32)
     target_link_libraries(infra_net PUBLIC ws2_32 mswsock)
 endif()
@@ -204,7 +205,7 @@ set_target_properties(infra_filter PROPERTIES EXPORT_NAME filter)
 target_include_directories(infra_filter PUBLIC
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
     $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>)
-target_link_libraries(infra_filter PUBLIC infra::core infra::hash)
+target_link_libraries(infra_filter PUBLIC infra::core PRIVATE infra::hash)
 target_compile_features(infra_filter PUBLIC cxx_std_23)
 set_target_properties(infra_filter PROPERTIES
     CXX_STANDARD 23 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
@@ -234,6 +235,7 @@ set_target_properties(infra_encoding PROPERTIES EXPORT_NAME encoding)
 target_include_directories(infra_encoding INTERFACE
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
     $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>)
+target_link_libraries(infra_encoding INTERFACE infra::core)
 target_compile_features(infra_encoding INTERFACE cxx_std_23)
 
 add_library(infra_compression STATIC src/compression/registry.cpp)

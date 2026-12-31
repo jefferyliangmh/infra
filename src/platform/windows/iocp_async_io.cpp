@@ -17,9 +17,10 @@
 #ifndef _WIN32_WINNT
 #define _WIN32_WINNT 0x0601
 #endif
+#include "append_cursor.hpp"
 #include "native_async_io_backend.hpp"
 #include "open_failure_injection.hpp"
-#include "open_failure_injection.hpp"
+#include "windows_error.hpp"
 
 #include <Windows.h>
 
@@ -46,17 +47,7 @@ namespace {
 
 // 将 Win32 错误码映射为跨平台 Errc；原始 DWORD 通过 system_category error_code 保留。
 Errc MapWindowsError(DWORD value) noexcept {
-    if (value == ERROR_FILE_NOT_FOUND || value == ERROR_PATH_NOT_FOUND)
-        return Errc::not_found;
-    if (value == ERROR_ACCESS_DENIED) return Errc::permission_denied;
-    if (value == ERROR_ALREADY_EXISTS || value == ERROR_FILE_EXISTS)
-        return Errc::already_exists;
-    if (value == ERROR_OPERATION_ABORTED) return Errc::cancelled;
-    if (value == ERROR_NOT_SUPPORTED || value == ERROR_INVALID_FUNCTION)
-        return Errc::not_supported;
-    if (value == ERROR_INVALID_PARAMETER || value == ERROR_ARITHMETIC_OVERFLOW)
-        return Errc::out_of_range;
-    return Errc::io_error;
+    return MapWindowsErrorToErrc(value);
 }
 
 std::unexpected<Error> WinError(const char* operation, DWORD value) {
@@ -143,27 +134,10 @@ public:
     // 定位写只在自己仍占着尾部预留时收回未提交的部分。后来的预留不回退。
     void ReleasePositionedTail(std::uint64_t reserved_end,
                                std::uint64_t committed_end) noexcept {
-        if (committed_end > reserved_end) return;
-        auto current = append_offset_.load(std::memory_order_relaxed);
-        while (current == reserved_end && committed_end < current) {
-            if (append_offset_.compare_exchange_weak(
-                    current, committed_end, std::memory_order_release,
-                    std::memory_order_relaxed))
-                return;
-        }
+        ReclaimTail(append_offset_, reserved_end, committed_end);
     }
 
 private:
-    // 并发写请求的完成顺序可能不同，文件长度与 Append 游标只能单调增加，不能被旧完成回退。
-    // release CAS 与 Size/AppendOffset 的 acquire load 配对，发布每次更新的最大 end offset。
-    static void AdvanceMaximum(
-        std::atomic<std::uint64_t>& target, std::uint64_t candidate) noexcept {
-        auto current = target.load(std::memory_order_relaxed);
-        while (current < candidate &&
-               !target.compare_exchange_weak(current, candidate,
-                   std::memory_order_release, std::memory_order_relaxed)) {}
-    }
-
     HANDLE handle_{INVALID_HANDLE_VALUE};
     std::atomic<std::uint64_t> size_{0};
     std::atomic<std::uint64_t> append_offset_{0};

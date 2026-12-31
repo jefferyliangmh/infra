@@ -11,6 +11,8 @@
 
 #include "infra/hash/xxh64.hpp"
 
+#include "infra/core/endian.hpp"
+
 #include <bit>
 #include <cstddef>
 #include <cstdint>
@@ -27,22 +29,12 @@ constexpr std::uint64_t kPrime5 = 0x27D4EB2F165667C5ULL;
 
 // 显式读取 4 字节 little-endian 值。逐字节组合避免未对齐 load、严格别名和宿主端序问题。
 [[nodiscard]] std::uint32_t Read32LE(const std::byte* p) noexcept {
-    return std::to_integer<std::uint32_t>(p[0])
-        | (std::to_integer<std::uint32_t>(p[1]) << 8)
-        | (std::to_integer<std::uint32_t>(p[2]) << 16)
-        | (std::to_integer<std::uint32_t>(p[3]) << 24);
+    return endian::LoadU32LE(p);
 }
 
 // 显式读取 8 字节 little-endian 值；与 Read32LE 相同，不假设输入地址有机器字对齐。
 [[nodiscard]] std::uint64_t Read64LE(const std::byte* p) noexcept {
-    return std::to_integer<std::uint64_t>(p[0])
-        | (std::to_integer<std::uint64_t>(p[1]) << 8)
-        | (std::to_integer<std::uint64_t>(p[2]) << 16)
-        | (std::to_integer<std::uint64_t>(p[3]) << 24)
-        | (std::to_integer<std::uint64_t>(p[4]) << 32)
-        | (std::to_integer<std::uint64_t>(p[5]) << 40)
-        | (std::to_integer<std::uint64_t>(p[6]) << 48)
-        | (std::to_integer<std::uint64_t>(p[7]) << 56);
+    return endian::LoadU64LE(p);
 }
 
 // XXH64 的 lane round：乘以 Prime2 混合当前输入块，循环左移 31 bit，再乘 Prime1。
