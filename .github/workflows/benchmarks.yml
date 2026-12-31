@@ -23,9 +23,11 @@ jobs:
       - name: Configure release benchmark build
         run: cmake -S . -B build-bench -DCMAKE_CXX_COMPILER=g++ -DCMAKE_BUILD_TYPE=Release -DINFRA_BUILD_TESTS=OFF -DINFRA_BUILD_EXAMPLES=OFF -DINFRA_BUILD_BENCHMARKS=ON
       - name: Build benchmark executables
-        run: cmake --build build-bench --target infra_benchmarks infra_workload_benchmarks infra_business_workload_benchmarks infra_concurrency_benchmarks infra_core_contention_benchmarks infra_native_async_io_benchmarks --parallel 2
+        run: cmake --build build-bench --target infra_benchmarks infra_workload_benchmarks infra_business_workload_benchmarks infra_concurrency_benchmarks infra_core_contention_benchmarks infra_native_async_io_benchmarks infra_udp_engine_benchmarks --parallel 2
       - name: Run microbenchmarks
         run: ./build-bench/infra_benchmarks
+      - name: Run UDP engine benchmark matrix
+        run: ./build-bench/infra_udp_engine_benchmarks
       - name: Smoke test configurable microbenchmark statistics
         run: |
           ./build-bench/infra_benchmarks --rounds 2 --serial-iterations 5 --parallel-iterations 5 --raw-samples build-bench/raw-samples.csv > build-bench/configurable-run.csv

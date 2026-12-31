@@ -6,7 +6,8 @@
 // 职责: 给调用方、测试和基准一个平台无关的阻塞 TCP 对端。
 // 设计要点:
 //   - 公开接口不出现 SOCKET、文件描述符或 Winsock/POSIX 常量。
-//   - 句柄、半关闭、复位、非阻塞轮询和进程描述符计数都在平台源文件里。
+//   - 句柄、半关闭、复位和非阻塞轮询都在平台源文件里。
+//   - 描述符计数和时间采样在 process_probe.hpp，不属于这个对端。
 //   - 这不是引擎。它不进入 TcpEngine 的所属线程，也不提交 io_uring 或 IOCP。
 // 线程安全与生命周期: 一个 PeerSocket 不同时被两个线程使用。移动后原对象为空。
 // ============================================================================
@@ -28,12 +29,6 @@ struct PeerOptions final {
     bool no_delay = true;
     std::chrono::milliseconds io_timeout{2000};
     std::chrono::milliseconds connect_timeout{2000};
-};
-
-// 进程级采样。wall 是单调时钟，cpu 是本进程用户态加内核态。给基准比较用，不是引擎统计。
-struct ProcessSample final {
-    double wall_ns = 0;
-    double cpu_ns = 0;
 };
 
 // 阻塞 TCP 对端。Connect、Listen、Bind 失败时不留下套接字。
@@ -82,11 +77,5 @@ private:
     std::intptr_t fd_ = -1;
     PeerOptions options_{};
 };
-
-// 当前进程打开的描述符或句柄数。失败返回 -1。只比较同一进程里的前后差值。
-// Linux 上这次探测自己打开的目录也算在内，所以基线要在同一次调用方式下取得。
-[[nodiscard]] int ProcessHandleCount() noexcept;
-
-[[nodiscard]] ProcessSample SampleProcess() noexcept;
 
 } // namespace infra::net

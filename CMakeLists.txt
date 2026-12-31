@@ -133,11 +133,21 @@ set_target_properties(infra_native_async_io PROPERTIES
 if(WIN32)
     set(INFRA_NET_SOURCE
         src/platform/net/tcp_engine.cpp
-        src/platform/net/peer_socket_windows.cpp)
+        src/platform/net/peer_socket_windows.cpp
+        src/platform/net/network_runtime_windows.cpp
+        src/platform/net/process_probe_windows.cpp
+        src/platform/net/udp_engine.cpp
+        src/platform/net/udp_socket.cpp
+        src/platform/net/datagram_socket_windows.cpp)
 else()
     set(INFRA_NET_SOURCE
         src/platform/net/tcp_engine.cpp
-        src/platform/net/peer_socket_posix.cpp)
+        src/platform/net/peer_socket_posix.cpp
+        src/platform/net/network_runtime_posix.cpp
+        src/platform/net/process_probe_posix.cpp
+        src/platform/net/udp_engine.cpp
+        src/platform/net/udp_socket.cpp
+        src/platform/net/datagram_socket_posix.cpp)
 endif()
 add_library(infra_net STATIC ${INFRA_NET_SOURCE})
 if(INFRA_BUILD_TESTS)
@@ -311,6 +321,14 @@ if(INFRA_BUILD_TESTS)
         target_sources(infra_net_tests PRIVATE tests/child_abort_posix.cpp)
     endif()
     target_compile_definitions(infra_net_tests PRIVATE INFRA_ENABLE_TEST_HOOKS)
+    infra_add_component_test(infra_udp_tests infra::net tests/test_udp_engine.cpp)
+    if(WIN32)
+        target_sources(infra_udp_tests PRIVATE tests/child_abort_windows.cpp)
+    else()
+        target_sources(infra_udp_tests PRIVATE tests/child_abort_posix.cpp)
+    endif()
+    target_compile_definitions(infra_udp_tests PRIVATE INFRA_ENABLE_TEST_HOOKS)
+    target_include_directories(infra_udp_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/platform/net)
     infra_add_component_test(infra_observability_tests infra::observability tests/test_observability.cpp)
     target_include_directories(infra_observability_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/platform)
     target_compile_definitions(infra_observability_tests PRIVATE INFRA_ENABLE_TEST_HOOKS)
@@ -410,6 +428,13 @@ if(INFRA_BUILD_BENCHMARKS)
     target_link_libraries(infra_tcp_engine_benchmarks PRIVATE infra::net infra::hash)
     target_compile_features(infra_tcp_engine_benchmarks PRIVATE cxx_std_23)
     set_target_properties(infra_tcp_engine_benchmarks PROPERTIES
+        CXX_STANDARD 23 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
+
+    add_executable(infra_udp_engine_benchmarks
+        benchmarks/infra_udp_engine_benchmarks.cpp)
+    target_link_libraries(infra_udp_engine_benchmarks PRIVATE infra::net infra::hash)
+    target_compile_features(infra_udp_engine_benchmarks PRIVATE cxx_std_23)
+    set_target_properties(infra_udp_engine_benchmarks PROPERTIES
         CXX_STANDARD 23 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
 endif()
 

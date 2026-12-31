@@ -38,13 +38,13 @@
 - 关闭路径在 ASan 下不出现释放后使用。
 - Linux 与 Windows 的公开行为和错误类别一致。零拷贝和 multishot receive 不是 Windows 的公开行为。
 
-调用方、测试和基准还要用一个阻塞对端。这是 `PeerSocket`，外加 `ProcessHandleCount` 和 `SampleProcess`。它不进入引擎线程，也不提交 io_uring 或 IOCP。句柄是实现里的 `intptr_t`。半关闭、复位、轮询、描述符计数和 Winsock 初始化分别写在 `peer_socket_posix.cpp` 与 `peer_socket_windows.cpp`，构建系统只编译其中一个。公开头、测试、浸泡和基准不写平台 `#ifdef`，也不出现 `SOCKET`、`closesocket`、`SHUT_WR` 或 `SD_SEND`。平台没有的能力用 `not_supported` 或 `permission_denied` 表示，调用方按 `Errc` 分支，不按操作系统分支。
+调用方、测试和基准还要用一个阻塞对端。这是 `PeerSocket`。它不进入引擎线程，也不提交 io_uring 或 IOCP。句柄是实现里的 `intptr_t`。半关闭、复位和轮询分别写在 `peer_socket_posix.cpp` 与 `peer_socket_windows.cpp`，构建系统只编译其中一个。描述符计数和时间采样是 `process_probe.hpp`，Winsock 初始化是 `network_runtime` 的平台翻译单元；这两处也被 UDP 使用，所以不放在 TCP 对端里。公开头、测试、浸泡和基准不写平台 `#ifdef`，也不出现 `SOCKET`、`closesocket`、`SHUT_WR` 或 `SD_SEND`。平台没有的能力用 `not_supported` 或 `permission_denied` 表示，调用方按 `Errc` 分支，不按操作系统分支。
 
 ## 4. 非目标
 
 以下各项不在 `infra.net` 内，也不通过扩展 `NativeAsyncIoService` 曲线实现：
 
-- HTTP、TLS、DNS、UDP、帧格式、Modbus 或其他应用协议。
+- HTTP、TLS、DNS、帧格式、Modbus 或其他应用协议。UDP 不放进 `TcpEngine`；大量对端的数据报引擎另见 [52-infra-udp-requirements.md](52-infra-udp-requirements.md)。
 - 用户态 TCP、DPDK、AF_XDP。Seastar 自己的栈要维护拥塞窗口，那是另一项产品。
 - `RECV_ZC` / ZCRX。它要求 `CAP_NET_ADMIN`、锁页和网卡队列，接口仍在变化。
 - future、协程、工作窃取、连接在线程之间迁移。

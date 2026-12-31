@@ -29,8 +29,11 @@ infra/io/native_file_system.hpp
 infra/io/write_mode.hpp
 infra/memory/arena.hpp
 infra/net/address.hpp
+infra/net/datagram_socket.hpp
 infra/net/peer_socket.hpp
+infra/net/process_probe.hpp
 infra/net/tcp_engine.hpp
+infra/net/udp_engine.hpp
 infra/observability/logger.hpp
 infra/observability/metrics.hpp
 infra/observability/trace_context.hpp

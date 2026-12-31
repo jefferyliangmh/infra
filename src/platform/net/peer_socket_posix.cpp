@@ -12,14 +12,11 @@
 #include <vector>
 
 #include <arpa/inet.h>
-#include <dirent.h>
 #include <fcntl.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <poll.h>
-#include <sys/resource.h>
 #include <sys/socket.h>
-#include <time.h>
 #include <unistd.h>
 
 namespace infra::net {
@@ -78,8 +75,6 @@ Status Apply(int fd, const PeerOptions& options) {
 int Open() { return ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, IPPROTO_TCP); }
 
 } // namespace
-
-Status EnsureNetworkRuntime() { return {}; }
 
 PeerSocket::PeerSocket(std::intptr_t fd, PeerOptions options) noexcept : fd_(fd), options_(options) {}
 
@@ -278,27 +273,6 @@ Result<std::size_t> PeerSocket::WaitReadable(std::span<PeerSocket*> sockets, std
         ready[written++] = i;
     }
     return written;
-}
-
-int ProcessHandleCount() noexcept {
-    DIR* dir = ::opendir("/proc/self/fd");
-    if (dir == nullptr) return -1;
-    int count = 0;
-    while (::readdir(dir) != nullptr) ++count;
-    ::closedir(dir);
-    return count - 2;
-}
-
-ProcessSample SampleProcess() noexcept {
-    ProcessSample sample;
-    timespec wall{};
-    ::clock_gettime(CLOCK_MONOTONIC, &wall);
-    sample.wall_ns = static_cast<double>(wall.tv_sec) * 1e9 + static_cast<double>(wall.tv_nsec);
-    rusage usage{};
-    ::getrusage(RUSAGE_SELF, &usage);
-    sample.cpu_ns = (static_cast<double>(usage.ru_utime.tv_sec) + static_cast<double>(usage.ru_stime.tv_sec)) * 1e9 +
-                    (static_cast<double>(usage.ru_utime.tv_usec) + static_cast<double>(usage.ru_stime.tv_usec)) * 1e3;
-    return sample;
 }
 
 } // namespace infra::net

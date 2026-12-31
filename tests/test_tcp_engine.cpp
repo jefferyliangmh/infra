@@ -1,4 +1,5 @@
 #include "infra/net/peer_socket.hpp"
+#include "infra/net/process_probe.hpp"
 #include "infra/net/tcp_engine.hpp"
 #include "child_abort.hpp"
 #include "test_support.hpp"
