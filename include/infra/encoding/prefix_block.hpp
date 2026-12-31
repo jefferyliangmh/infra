@@ -14,6 +14,7 @@
 
 
 #include "infra/encoding/byte_codec.hpp"
+#include "infra/core/endian.hpp"
 
 #include <algorithm>
 #include <cstddef>
@@ -24,7 +25,7 @@
 
 namespace infra::encoding {
 
-// 文件格式私有的小端整数、Varint 和字节序比较原语；不暴露为公共序列化协议 API。
+// 文件格式私有的字节序比较原语；小端整数与 Varint 编解码统一到 infra/core/endian.hpp。
 namespace detail {
 inline bool ByteLess(std::span<const std::byte> a,
                      std::span<const std::byte> b) noexcept {
@@ -33,25 +34,6 @@ inline bool ByteLess(std::span<const std::byte> a,
 inline bool ByteEqual(std::span<const std::byte> a,
                       std::span<const std::byte> b) noexcept {
     return a.size() == b.size() && std::equal(a.begin(), a.end(), b.begin());
-}
-inline void AppendU32LE(std::vector<std::byte>& out, std::uint32_t value) {
-    for (unsigned i = 0; i < 4; ++i)
-        out.push_back(static_cast<std::byte>((value >> (8 * i)) & 0xffu));
-}
-inline void AppendVarint32(std::vector<std::byte>& out, std::uint32_t value) {
-    while (value >= 0x80u) {
-        out.push_back(static_cast<std::byte>((value & 0x7fu) | 0x80u));
-        value >>= 7;
-    }
-    out.push_back(static_cast<std::byte>(value));
-}
-inline std::uint32_t LoadU32LE(std::span<const std::byte> bytes,
-                               std::size_t offset) noexcept {
-    std::uint32_t value = 0;
-    for (unsigned i = 0; i < 4; ++i)
-        value |= static_cast<std::uint32_t>(
-            std::to_integer<std::uint8_t>(bytes[offset + i])) << (8 * i);
-    return value;
 }
 } // namespace detail
 
@@ -80,8 +62,9 @@ public:
         const auto suffix = static_cast<std::uint32_t>(key.size() - shared);
         const auto value_size = static_cast<std::uint32_t>(value.size());
         const std::uint64_t entry_bytes =
-            static_cast<std::uint64_t>(VarintSize(shared)) + VarintSize(suffix) +
-            VarintSize(value_size) + suffix + value_size;
+            static_cast<std::uint64_t>(varint::Varint32Size(shared)) +
+            varint::Varint32Size(suffix) +
+            varint::Varint32Size(value_size) + suffix + value_size;
         if (static_cast<std::uint64_t>(entries_.size()) + entry_bytes > kMax)
             return false;
 
@@ -99,9 +82,9 @@ public:
         previous_key_.reserve(key.size());
 
         if (restart) restart_offsets_.push_back(static_cast<std::uint32_t>(entries_.size()));
-        detail::AppendVarint32(entries_, shared);
-        detail::AppendVarint32(entries_, suffix);
-        detail::AppendVarint32(entries_, value_size);
+        varint::AppendVarint32(entries_, shared);
+        varint::AppendVarint32(entries_, suffix);
+        varint::AppendVarint32(entries_, value_size);
         entries_.insert(entries_.end(), key.begin() + shared, key.end());
         entries_.insert(entries_.end(), value.begin(), value.end());
 
@@ -118,8 +101,8 @@ public:
     [[nodiscard]] std::vector<std::byte> Finish() const {
         auto result = entries_;
         for (const auto offset : restart_offsets_)
-            detail::AppendU32LE(result, offset);
-        detail::AppendU32LE(result, static_cast<std::uint32_t>(restart_offsets_.size()));
+            endian::AppendU32LE(result, offset);
+        endian::AppendU32LE(result, static_cast<std::uint32_t>(restart_offsets_.size()));
         return result;
     }
 
@@ -137,12 +120,6 @@ public:
     }
 
 private:
-    static std::uint32_t VarintSize(std::uint32_t value) noexcept {
-        std::uint32_t size = 1;
-        while (value >= 0x80u) { value >>= 7; ++size; }
-        return size;
-    }
-
     static std::uint32_t CommonPrefix(std::span<const std::byte> a,
                                       std::span<const std::byte> b) noexcept {
         std::size_t n = 0;
@@ -244,7 +221,7 @@ private:
     // 都精确落在记录边界上。校验完成后 Find 才能安全依赖 restart 元数据。
     void Validate() {
         if (block_.size() < 4) return;
-        const auto count = detail::LoadU32LE(block_, block_.size() - 4);
+        const auto count = endian::LoadU32LE(block_, block_.size() - 4);
         if (count > (block_.size() - 4) / 4) return;
         entries_end_ = block_.size() - 4 - static_cast<std::size_t>(count) * 4;
         if (count == 0) {
@@ -257,7 +234,7 @@ private:
         restart_keys_.reserve((std::min)(static_cast<std::size_t>(count),
                                          std::size_t{64}));
         for (std::uint32_t i = 0; i < count; ++i) {
-            const auto offset = detail::LoadU32LE(block_, entries_end_ +
+            const auto offset = endian::LoadU32LE(block_, entries_end_ +
                 static_cast<std::size_t>(i) * 4);
             if (offset >= entries_end_ ||
                 (i == 0 ? offset != 0 : offset <= restart_offsets_.back())) return;

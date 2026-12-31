@@ -10,7 +10,7 @@
 //   - 发送合并不重排。同一槽、同一目的地址、等长前缀，末尾可以更短，最多 64 段。
 // ============================================================================
 
-#include "infra/net/ipv4_address.hpp"
+#include "infra/net/address.hpp"
 
 #include <cstddef>
 #include <cstdint>

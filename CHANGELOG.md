@@ -8,7 +8,7 @@ project version and tagged as `vX.Y.Z`.
 
 ### Added
 
-- 实现 `UdpEngine` 和 `DatagramSocket`。一个线程、最多 8 个未连接 IPv4 套接字。接收按批交付并保持数据报边界；发送失败带回调用方标记，且不关闭套接字。所属线程用一个 `steady_clock` 时刻作为下一次等待的超时。`Ipv4Address` 下沉到 `ipv4_address.hpp`，TCP 头继续导出原名。`ProcessHandleCount` 与 `SampleProcess` 下沉到 `process_probe.hpp`。`EnsureNetworkRuntime` 单独成翻译单元。不与 `TcpEngine` 共享完成环，也不调用 `TcpEngine` 或 `PeerSocket`。游戏可靠层，以及 1376.1、DLMS、DNP3、BACnet 这类采集规约，都不进库。契约见 `docs/52-infra-udp-requirements.md`。
+- 实现 `UdpEngine` 和 `DatagramSocket`。一个线程、最多 8 个未连接 IPv4 套接字。接收按批交付并保持数据报边界；发送失败带回调用方标记，且不关闭套接字。所属线程用一个 `steady_clock` 时刻作为下一次等待的超时。地址用已下沉的 `address.hpp`，不另建一份。`ProcessHandleCount` 与 `SampleProcess` 下沉到 `process_probe.hpp`。`EnsureNetworkRuntime` 单独成翻译单元。不与 `TcpEngine` 共享完成环，也不调用 `TcpEngine` 或 `PeerSocket`。游戏可靠层，以及 1376.1、DLMS、DNP3、BACnet 这类采集规约，都不进库。契约见 `docs/52-infra-udp-requirements.md`。
 - 阻塞 TCP 对端 `PeerSocket`。句柄、半关闭、复位和非阻塞轮询放在平台翻译单元里，由构建系统选择 `peer_socket_posix.cpp` 或 `peer_socket_windows.cpp`。公开头、功能测试、长时浸泡和基准不再出现 `SOCKET`、`closesocket` 或平台 `#ifdef`。平台没有的能力仍返回 `not_supported` 或 `permission_denied`。
 - `TcpEngine` 的写超时和固定文件补全到和已有组件同一套契约。`write_timeout_ms` 默认 0；非 0 时，未送出的字节、在途发送或未完成的写半关闭若在这段时间内没有进展，连接以 `closed` 关闭。它和空闲超时共用同一只 `TimingWheel`，下一次到期仍然是 io_uring 或 IOCP 的等待超时。`fixed_file_accept` 同时覆盖主动连接：套接字装进固定文件表后才提交 connect，进程 fd 随即关闭，更新失败的槽不再复用。SQPOLL 在内核不接受非固定描述符时，把 eventfd、监听套接字和连接装进同一张表，而不是退回普通环。连接数、队列满、丢弃、异常以及收发字节改用 `observability::Counter` 和 `Gauge`。
 - `TcpEngine` 稳定性测试覆盖并发回显、对端复位、立即断开、读回调异常后的继续服务、`queue_full` 不拿走缓冲、超过连接上限、拒绝连接、负载中 `Stop`，以及沉默连接超时而活跃连接保留。续测要求旁路复位不改其他连接的字节、在途发送被复位后仍能服务、背压之后按序排空、跨连接关闭、写半关闭后拒绝再写、以及 `Stop` 时关闭数等于接入数。结束后连接数为 0，进程描述符回到基线。长时浸泡在 `tests/soak/tcp_engine_soak.cpp`，不进入默认 ctest。

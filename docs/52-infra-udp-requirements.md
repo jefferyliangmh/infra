@@ -212,7 +212,7 @@ WakeHandler      void(void* user)
 
 `Datagram` 里的视图在回调返回后全部失效。要留下字节，调用方自己拷贝。同一批的视图可以指向同一块缓冲。批的个数至少为 1，不超过 `batch_limit`。载荷长度 0 是一个数据报：不关闭套接字，不结束 multishot，也不当成 TCP 那种对端关闭。
 
-`Ipv4Address` 定义在 `include/infra/net/ipv4_address.hpp`。`tcp_engine.hpp` 包含它并继续导出原名，已有调用方不用改包含路径。UDP 公开头只包含这个小头，不包含 `tcp_engine.hpp`。不复制地址类型。
+`Ipv4Address` 定义在 `include/infra/net/address.hpp`。`tcp_engine.hpp` 包含它并继续导出原名，已有调用方不用改包含路径。UDP 公开头只包含这个小头，不包含 `tcp_engine.hpp`。不复制地址类型。
 
 线程模型与 `TcpEngine` 相同：
 
@@ -339,7 +339,7 @@ Linux 的段长用这一次 `sendmsg` 的 cmsg 传递，不把 `UDP_SEGMENT` 设
 | `Errc`、`Error`、`Result`、`Status`、`Fail` | 全部失败通道。异步失败只使用 `io_error`、`resource_exhausted`、`permission_denied`，并尽量填 `system_error`。同步的系统拒绝也是 `io_error` |
 | `ByteView`、`MutableByteView` | 接收回调和 `DatagramSocket` 的载荷 |
 | `Buffer` | 只用于 `Send` 的所有权。接收槽不用它 |
-| `Ipv4Address` | 挪到 `ipv4_address.hpp`。不复制，也不放进 UDP 头里的 16 字节占位。新头进入现有公开头清单和安装列表，不新增第二份地址类型 |
+| `Ipv4Address` | 用 main 上已经下沉的 `address.hpp`。不复制，也不放进 UDP 头里的 16 字节占位。不新增第二份地址类型 |
 | `Counter`、`Gauge` | 第 9 节的统计。不用 `Histogram` |
 | `EnsureNetworkRuntime` | `Create` 和 `DatagramSocket::Bind` 都先调它。实现在 `network_runtime` 的平台翻译单元，不在 `PeerSocket` 里 |
 

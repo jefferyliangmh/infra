@@ -13,6 +13,7 @@
 
 #include "infra/io/native_file_system.hpp"
 #include "open_failure_injection.hpp"
+#include "windows_error.hpp"
 
 #include <Windows.h>
 
@@ -34,13 +35,7 @@ namespace {
 
 // 将 Win32 错误码映射为库内稳定 Errc；原始 DWORD 通过 system_category error_code 保留。
 Errc MapWindowsError(DWORD value) noexcept {
-    if (value == ERROR_FILE_NOT_FOUND || value == ERROR_PATH_NOT_FOUND) return Errc::not_found;
-    if (value == ERROR_ALREADY_EXISTS || value == ERROR_FILE_EXISTS) return Errc::already_exists;
-    if (value == ERROR_ACCESS_DENIED) return Errc::permission_denied;
-    if (value == ERROR_LOCK_VIOLATION || value == ERROR_SHARING_VIOLATION) return Errc::busy;
-    if (value == ERROR_NOT_SUPPORTED || value == ERROR_INVALID_FUNCTION) return Errc::not_supported;
-    if (value == ERROR_INVALID_PARAMETER || value == ERROR_ARITHMETIC_OVERFLOW) return Errc::out_of_range;
-    return Errc::io_error;
+    return detail::MapWindowsErrorToErrc(value);
 }
 
 std::unexpected<Error> WindowsError(const char* operation, DWORD value) {

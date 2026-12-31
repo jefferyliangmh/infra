@@ -12,6 +12,7 @@
 
 #include "infra/io/native_file_system.hpp"
 #include "open_failure_injection.hpp"
+#include "posix_error.hpp"
 
 #include <algorithm>
 #include <cerrno>
@@ -41,22 +42,7 @@ struct DirectoryCloser final {
 
 // 将 POSIX errno 映射为库内稳定错误类别。system_error 仍保留原始 errno，便于诊断和平台特定处理。
 Errc MapErrno(int value) noexcept {
-    if (value == ENOENT || value == ENOTDIR) return Errc::not_found;
-    if (value == EEXIST) return Errc::already_exists;
-    if (value == EACCES || value == EPERM) return Errc::permission_denied;
-    if (value == EAGAIN
-#if EWOULDBLOCK != EAGAIN
-        || value == EWOULDBLOCK
-#endif
-    ) return Errc::busy;
-#ifdef ENOTSUP
-    if (value == ENOTSUP) return Errc::not_supported;
-#endif
-#ifdef EOPNOTSUPP
-    if (value == EOPNOTSUPP) return Errc::not_supported;
-#endif
-    if (value == EINVAL || value == EOVERFLOW) return Errc::out_of_range;
-    return Errc::io_error;
+    return detail::MapErrnoToErrc(value);
 }
 
 std::unexpected<Error> PosixError(

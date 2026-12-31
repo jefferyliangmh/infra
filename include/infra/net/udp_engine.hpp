@@ -18,7 +18,7 @@
 #include "infra/core/buffer.hpp"
 #include "infra/core/byte_view.hpp"
 #include "infra/core/error.hpp"
-#include "infra/net/ipv4_address.hpp"
+#include "infra/net/address.hpp"
 
 #include <chrono>
 #include <cstddef>

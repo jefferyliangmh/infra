@@ -350,7 +350,8 @@ void TestStopAndDestroyWhileSending() {
         [](void* user) { static_cast<std::atomic<int>*>(user)->fetch_add(1, std::memory_order_relaxed); }, &entered)));
     INFRA_CHECK(static_cast<bool>(second->SetWakeAt(Clock::now())));
     INFRA_CHECK(second->Bind(Loopback(0)).has_value());
-    std::thread worker([&] { (void)second->Run(); });
+    UdpEngine* raw = second.get();
+    std::thread worker([raw] { (void)raw->Run(); });
     WaitUntil([&] { return entered.load(std::memory_order_relaxed) >= 1; });
     const auto destroy_started = Clock::now();
     second.reset();

@@ -44,6 +44,7 @@
 #include <ws2tcpip.h>
 #include <mswsock.h>
 #include <windows.h>
+#include <malloc.h>
 #ifndef UDP_SEND_MSG_SIZE
 #define UDP_SEND_MSG_SIZE 2
 #endif
@@ -125,8 +126,15 @@ std::unexpected<Error> OsFail(const char* what, int value) {
 
 bool CoalesceRejected(int value) noexcept {
 #if defined(_WIN32)
-    return value == WSAEINVAL || value == WSAEOPNOTSUPP || value == WSAEPROTONOSUPPORT || value == WSAENOPROTOOPT ||
-           value == WSAEMSGSIZE || value == WSAEPERM;
+    if (value == WSAEINVAL || value == WSAEOPNOTSUPP || value == WSAEPROTONOSUPPORT || value == WSAENOPROTOOPT ||
+        value == WSAEMSGSIZE || value == WSAEACCES) {
+        return true;
+    }
+#ifdef WSAEPERM
+    return value == WSAEPERM;
+#else
+    return false;
+#endif
 #else
     return value == EINVAL || value == EOPNOTSUPP || value == ENOTSUP || value == EIO || value == EMSGSIZE ||
            value == EPERM;
@@ -473,8 +481,12 @@ struct UdpEngine::Impl {
         if (event_fd >= 0) ::close(event_fd);
         ring.Reset();
 #endif
-        std::free(pool);
         std::free(buf_ring);
+#if defined(_WIN32)
+        _aligned_free(pool);
+#else
+        std::free(pool);
+#endif
         pool = nullptr;
         buf_ring = nullptr;
     }
@@ -575,7 +587,12 @@ struct UdpEngine::Impl {
             for (auto& slot : impl->slots) {
                 slot.tx.resize(request.max_queued_datagrams);
             }
-            void* memory = std::aligned_alloc(4096, static_cast<std::size_t>((bytes + 4095u) & ~4095u));
+            const std::size_t pool_bytes = static_cast<std::size_t>((bytes + 4095u) & ~4095u);
+#if defined(_WIN32)
+            void* memory = _aligned_malloc(pool_bytes, 4096);
+#else
+            void* memory = std::aligned_alloc(4096, pool_bytes);
+#endif
             if (memory == nullptr) return Fail(Errc::out_of_memory, "receive buffers");
             impl->pool = static_cast<std::byte*>(memory);
             std::memset(impl->pool, 0, static_cast<std::size_t>(bytes));

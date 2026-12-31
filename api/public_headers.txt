@@ -11,6 +11,7 @@ infra/concurrency/thread_pool.hpp
 infra/containers/skip_list.hpp
 infra/core/buffer.hpp
 infra/core/byte_view.hpp
+infra/core/endian.hpp
 infra/core/error.hpp
 infra/encoding/byte_codec.hpp
 infra/encoding/prefix_block.hpp
@@ -27,8 +28,8 @@ infra/io/native_async_io_service.hpp
 infra/io/native_file_system.hpp
 infra/io/write_mode.hpp
 infra/memory/arena.hpp
+infra/net/address.hpp
 infra/net/datagram_socket.hpp
-infra/net/ipv4_address.hpp
 infra/net/peer_socket.hpp
 infra/net/process_probe.hpp
 infra/net/tcp_engine.hpp
